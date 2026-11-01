@@ -66,21 +66,18 @@ const DEFAULT_MODBUS_POINTS = {
 };
 
 function cleanProtocol(value?: string | null): HvacPointMappingProtocol {
-  const protocol = (value || "SIMULATOR").trim().toUpperCase();
-
-  if (protocol === "BACNET") return "BACNET";
-  if (protocol === "MODBUS") return "MODBUS";
-
-  return "SIMULATOR";
+  return (value ?? "UNKNOWN").trim().toUpperCase();
 }
 
 function getDefaultPointsForProtocol(protocol: HvacPointMappingProtocol) {
   const p = cleanProtocol(protocol);
 
-  if (p === "BACNET") return DEFAULT_BACNET_POINTS;
-  if (p === "MODBUS") return DEFAULT_MODBUS_POINTS;
+  if (["BACNET", "BACNET_IP"].includes(p)) return DEFAULT_BACNET_POINTS;
+  if (["MODBUS", "MODBUS_TCP", "MODBUS_RTU"].includes(p)) return DEFAULT_MODBUS_POINTS;
 
-  return DEFAULT_SIMULATOR_POINTS;
+  return p === "SIMULATOR" ? DEFAULT_SIMULATOR_POINTS : Object.fromEntries(
+    Object.keys(DEFAULT_SIMULATOR_POINTS).map((key) => [key, ""])
+  ) as typeof DEFAULT_SIMULATOR_POINTS;
 }
 
 function getDefaultWritableForProtocol(protocol: HvacPointMappingProtocol) {
@@ -108,7 +105,7 @@ function getDefaultWritableForProtocol(protocol: HvacPointMappingProtocol) {
 function getProtocolInfo(protocol: HvacPointMappingProtocol) {
   const p = cleanProtocol(protocol);
 
-  if (p === "BACNET") {
+  if (["BACNET", "BACNET_IP"].includes(p)) {
     return {
       title: "BACnet point references",
       description:
@@ -122,7 +119,7 @@ function getProtocolInfo(protocol: HvacPointMappingProtocol) {
     };
   }
 
-  if (p === "MODBUS") {
+  if (["MODBUS", "MODBUS_TCP", "MODBUS_RTU"].includes(p)) {
     return {
       title: "Modbus register/coil references",
       description:
@@ -135,6 +132,12 @@ function getProtocolInfo(protocol: HvacPointMappingProtocol) {
       ],
     };
   }
+
+  if (p !== "SIMULATOR") return {
+    title: "Unsupported protocol",
+    description: "Select a supported protocol before configuring or saving points.",
+    examples: [],
+  };
 
   return {
     title: "Simulator point references",
@@ -299,15 +302,14 @@ export default function HvacPointMappingPanel({
       setExisting(data);
       setForm(responseToForm(data, defaultForm));
     } catch (error: any) {
-      const status = error?.response?.status;
+      const status = error?.status;
 
       if (status === 204 || status === 404) {
         setExisting(null);
         setForm(defaultForm);
       } else {
         setErrorMessage(
-          error?.response?.data?.message ||
-            error?.message ||
+          error?.message ||
             "Failed to load point mapping."
         );
       }
@@ -322,6 +324,10 @@ export default function HvacPointMappingPanel({
   }, [tenantId, siteId, mapping.hvacId]);
 
   const saveManual = async () => {
+    if (!["SIMULATOR", "BACNET", "BACNET_IP", "MODBUS", "MODBUS_TCP", "MODBUS_RTU"].includes(currentProtocol)) {
+      setErrorMessage("Select a supported protocol before saving.");
+      return;
+    }
     setSaving(true);
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -340,8 +346,7 @@ export default function HvacPointMappingPanel({
       onSaved?.();
     } catch (error: any) {
       setErrorMessage(
-        error?.response?.data?.message ||
-          error?.message ||
+        error?.message ||
           "Failed to save point mapping."
       );
     } finally {
@@ -379,8 +384,7 @@ export default function HvacPointMappingPanel({
       onSaved?.();
     } catch (error: any) {
       setErrorMessage(
-        error?.response?.data?.message ||
-          error?.message ||
+        error?.message ||
           "Failed to create simulator defaults."
       );
     } finally {
@@ -405,8 +409,7 @@ export default function HvacPointMappingPanel({
       onSaved?.();
     } catch (error: any) {
       setErrorMessage(
-        error?.response?.data?.message ||
-          error?.message ||
+        error?.message ||
           "Failed to delete point mapping."
       );
     } finally {
@@ -481,9 +484,9 @@ export default function HvacPointMappingPanel({
   ];
 
   const placeholderFor = (row: (typeof pointRows)[number]) => {
-    if (currentProtocol === "BACNET") return row.bacnet;
-    if (currentProtocol === "MODBUS") return row.modbus;
-    return row.simulator;
+    if (["BACNET", "BACNET_IP"].includes(currentProtocol)) return row.bacnet;
+    if (["MODBUS", "MODBUS_TCP", "MODBUS_RTU"].includes(currentProtocol)) return row.modbus;
+    return currentProtocol === "SIMULATOR" ? row.simulator : "";
   };
 
   return (
@@ -586,6 +589,10 @@ export default function HvacPointMappingPanel({
                 <option value="SIMULATOR">SIMULATOR</option>
                 <option value="BACNET">BACNET</option>
                 <option value="MODBUS">MODBUS</option>
+                <option value="MODBUS_TCP">MODBUS_TCP</option>
+                <option value="MODBUS_RTU">MODBUS_RTU</option>
+                <option value="BACNET_IP">BACNET_IP</option>
+                {!['SIMULATOR', 'BACNET', 'BACNET_IP', 'MODBUS', 'MODBUS_TCP', 'MODBUS_RTU'].includes(currentProtocol) && <option value={currentProtocol}>{currentProtocol}</option>}
               </BmsSelect>
             </label>
 

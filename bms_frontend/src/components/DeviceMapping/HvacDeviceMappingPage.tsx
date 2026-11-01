@@ -21,11 +21,13 @@ import DiscoveredDevicesPanel from "./DiscoveredDevicesPanel";
 import LogicalHvacsPanel from "./LogicalHvacsPanel";
 import ExistingMappingsPanel from "./ExistingMappingsPanel";
 import HvacPointMappingPanel from "./HvacPointMappingPanel";
+import ManufacturerPointConfigurationPanel from "./ManufacturerPointConfigurationPanel";
 
 const HvacDeviceMappingPage: FC = () => {
   const navigate = useNavigate();
   const { tenantId, siteId } = useParams<{ tenantId: string; siteId: string }>();
 
+  const [pointRevision, setPointRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -119,8 +121,7 @@ const HvacDeviceMappingPage: FC = () => {
       }
     } catch (error: any) {
       setErrorMessage(
-        error?.response?.data?.message ||
-          error?.message ||
+        error?.message ||
           "Failed to load HVAC mapping data."
       );
       setDiscoveredDevices([]);
@@ -169,7 +170,7 @@ const HvacDeviceMappingPage: FC = () => {
         discoveredDevice.discoveredDeviceId === mapping.mappingId
     );
 
-    return (device?.protocol || "SIMULATOR").toUpperCase();
+    return (device?.protocol || "UNKNOWN").toUpperCase();
   };
 
   const handleStartDrag = (deviceId: string) => {
@@ -216,7 +217,7 @@ const HvacDeviceMappingPage: FC = () => {
         return [...withoutSameHvac, created];
       });
 
-      const protocol = (selectedDevice.protocol || "SIMULATOR").toUpperCase();
+      const protocol = (selectedDevice.protocol || "UNKNOWN").toUpperCase();
 
       if (protocol === "SIMULATOR" && edgeAssignment?.edgeControllerId) {
         await BmsApi.createSimulatorPointMappingDefaults(
@@ -243,8 +244,7 @@ const HvacDeviceMappingPage: FC = () => {
       await loadAll();
     } catch (error: any) {
       setErrorMessage(
-        error?.response?.data?.message ||
-          error?.message ||
+        error?.message ||
           "Failed to create HVAC mapping."
       );
     } finally {
@@ -271,8 +271,7 @@ const HvacDeviceMappingPage: FC = () => {
       await loadAll();
     } catch (error: any) {
       setErrorMessage(
-        error?.response?.data?.message ||
-          error?.message ||
+        error?.message ||
           "Failed to remove mapping."
       );
     } finally {
@@ -434,7 +433,13 @@ const HvacDeviceMappingPage: FC = () => {
                   edgeControllerId={edgeAssignment?.edgeControllerId}
                   protocol={getProtocolForMapping(selectedPointMapping)}
                   onClose={() => setSelectedPointMapping(null)}
-                  onSaved={() => void loadAll()}
+                  onSaved={() => { setPointRevision((value) => value + 1); void loadAll(); }}
+                />
+                <ManufacturerPointConfigurationPanel
+                  key={`${tenantId}/${siteId}/${selectedPointMapping.hvacId}/${pointRevision}`}
+                  tenantId={tenantId}
+                  siteId={siteId}
+                  hvacId={selectedPointMapping.hvacId}
                 />
               </div>
             )}
