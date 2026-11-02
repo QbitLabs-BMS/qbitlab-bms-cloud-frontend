@@ -64,10 +64,16 @@ describe("manufacturer point configuration", () => {
     if (role === "ADMIN") expect(api.list).not.toHaveBeenCalled();
   });
   it("accepts the bms-frontend BMS_ADMIN client role", async () => { auth.client = true; await loaded(); expect(screen.getByRole("button", { name: "Add point" })).toBeEnabled(); });
-  it.each(["SIMULATOR", "UNKNOWN"])("does not request children for %s", async (protocol) => {
+  it.each(["SIMULATOR", "UNKNOWN", "MODBUS", "BACNET_IP"])("does not request children for %s", async (protocol) => {
     vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue(parent(protocol)); render(<Panel {...scope} />);
     await waitFor(() => expect(screen.queryByText("Loading manufacturer points...")).not.toBeInTheDocument());
     expect(api.list).not.toHaveBeenCalled(); expect(screen.queryByRole("button", { name: "Add point" })).not.toBeInTheDocument();
+  });
+  it("blocks manufacturer mutation controls for an existing protocol mismatch", async () => {
+    render(<Panel {...scope} compatibilityIssue="Configuration Review Required" />);
+    await screen.findByRole("alert");
+    expect(screen.queryByRole("button", { name: "Add point" })).not.toBeInTheDocument();
+    expect(api.create).not.toHaveBeenCalled();
   });
   it("requires an existing parent mapping", async () => {
     vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue(null); render(<Panel {...scope} />);
@@ -93,8 +99,11 @@ describe("manufacturer point configuration", () => {
 
 describe("contract validation", () => {
   const request: ManufacturerPointRequest = { ...point };
-  it.each(["MODBUS", "MODBUS_TCP", "MODBUS_RTU", "BACNET", "BACNET_IP"])("supports %s identity", (protocol) => {
+  it.each(["MODBUS_TCP", "MODBUS_RTU", "BACNET"])("supports %s identity", (protocol) => {
     expect(validateManufacturerPoint({ ...request, protocolRef: protocol.startsWith("BACNET") ? "analogValue:4194303" : "holdingRegister:65534", wordOrder: null }, protocol)).toBeNull();
+  });
+  it.each(["MODBUS", "BACNET_IP"])("rejects legacy %s for manufacturer validation", protocol => {
+    expect(validateManufacturerPoint(request, protocol)).toContain("supported physical parent protocol");
   });
   it.each([
     { pointKey: "1bad" }, { displayName: " " }, { scaleFactor: 0 }, { scaleFactor: Infinity }, { valueOffset: NaN },
@@ -105,8 +114,8 @@ describe("contract validation", () => {
   ])("rejects invalid Modbus configuration %j", (change) => expect(validateManufacturerPoint({ ...request, ...change }, "MODBUS_RTU")).not.toBeNull());
   it("validates BACnet bounds, orders and input permissions", () => {
     const base = { ...request, protocolRef: "analogInput:1", wordOrder: null };
-    expect(validateManufacturerPoint(base, "BACNET_IP")).toBeNull();
-    for (const change of [{ writable: true }, { byteOrder: "big" as const }, { protocolRef: "analogValue:4194304" }]) expect(validateManufacturerPoint({ ...base, ...change }, "BACNET_IP")).not.toBeNull();
+    expect(validateManufacturerPoint(base, "BACNET")).toBeNull();
+    for (const change of [{ writable: true }, { byteOrder: "big" as const }, { protocolRef: "analogValue:4194304" }]) expect(validateManufacturerPoint({ ...base, ...change }, "BACNET")).not.toBeNull();
   });
   it("allows bit bool defaults and classic register notation", () => {
     expect(validateManufacturerPoint({ ...request, protocolRef: "coil:1", dataType: "bool", wordOrder: null }, "MODBUS_RTU")).toBeNull();

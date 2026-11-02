@@ -14,6 +14,8 @@ type Props = {
   mappings?: HvacDeviceMappingDto[];
   discoveredDevices?: DiscoveredHvacDeviceDto[];
   disabled?: boolean;
+  assignmentIssue?: (hvacId: string) => string | null;
+  reviewMapping?: (mapping: HvacDeviceMappingDto) => string | null;
   onDropDevice: (hvacId: string, discoveredDeviceId: string) => void;
 };
 
@@ -22,6 +24,7 @@ export default function LogicalHvacsPanel({
   mappedHvacIds = new Set<string>(),
   mappings = [],
   disabled = false,
+  assignmentIssue, reviewMapping,
   onDropDevice,
 }: Props) {
   const [hoveredHvacId, setHoveredHvacId] = useState<string | null>(null);
@@ -69,6 +72,7 @@ export default function LogicalHvacsPanel({
           hvacs.map((hvac) => {
             const alreadyMapped = mappedHvacIds.has(hvac.hvacId);
             const currentMapping = mappingByHvacId.get(hvac.hvacId);
+            const issue = currentMapping ? reviewMapping?.(currentMapping) : assignmentIssue?.(hvac.hvacId);
             const isHovered = hoveredHvacId === hvac.hvacId;
 
             const mappedToLabel =
@@ -89,7 +93,7 @@ export default function LogicalHvacsPanel({
                   disabled ? "cursor-not-allowed opacity-70" : "",
                 ].join(" ")}
                 onDragOver={(event) => {
-                  if (alreadyMapped || disabled) return;
+                  if (alreadyMapped || disabled || Boolean(issue)) return;
 
                   event.preventDefault();
                   event.dataTransfer.dropEffect = "move";
@@ -105,7 +109,7 @@ export default function LogicalHvacsPanel({
                   );
                 }}
                 onDrop={(event) => {
-                  if (alreadyMapped || disabled) return;
+                  if (alreadyMapped || disabled || Boolean(issue)) return;
 
                   event.preventDefault();
 
@@ -148,6 +152,7 @@ export default function LogicalHvacsPanel({
                   )}
                 </div>
 
+                {issue && <p role="alert" className="mt-3 text-amber-300">{issue}</p>}
                 {alreadyMapped && currentMapping ? (
                   <div className="mt-4 rounded-2xl border border-white/10 bg-white/4 px-4 py-3 text-sm text-slate-300">
                     <span className="inline-flex items-center gap-2 font-medium text-slate-100">

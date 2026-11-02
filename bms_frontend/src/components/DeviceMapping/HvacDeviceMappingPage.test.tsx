@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import Page from "./HvacDeviceMappingPage";
 import LegacyPanel from "./HvacPointMappingPanel";
@@ -20,7 +20,7 @@ beforeEach(() => {
   Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
   vi.resetAllMocks(); vi.spyOn(window, "confirm").mockReturnValue(true);
   vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([{ externalDeviceId: "d", discoveredDeviceId: "d", tenantId: "t", siteId: "s", protocol: "MODBUS_RTU" }]);
-  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([]);
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", protocol: "MODBUS_RTU" }]);
   vi.mocked(BmsApi.getHvacMappings).mockResolvedValue([mapping]);
   vi.mocked(BmsApi.getSiteEdgeAssignment).mockResolvedValue({ edgeControllerId: "edge" } as Awaited<ReturnType<typeof BmsApi.getSiteEdgeAssignment>>);
   vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue(parent);
@@ -36,8 +36,10 @@ describe("mapping integration and legacy regression", () => {
     await screen.findByText("Manufacturer Point Configuration"); await waitFor(() => expect(HvacManufacturerPointsApi.list).toHaveBeenCalledWith({ tenantId: "t", siteId: "s", hvacId: "h" }));
     expect(screen.getByDisplayValue("MODBUS_RTU")).toBeInTheDocument();
   });
-  it.each(["MODBUS_RTU", "MODBUS_TCP", "BACNET_IP"])("preserves %s and all seven legacy values", async (protocol) => {
+  it.each(["MODBUS_RTU", "MODBUS_TCP", "BACNET"])("preserves %s and all seven legacy values", async (protocol) => {
     vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...parent, protocol });
+    vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", protocol }]);
+    vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([{ externalDeviceId: "d", protocol }] as Awaited<ReturnType<typeof BmsApi.getDiscoveredDevices>>);
     render(<LegacyPanel tenantId="t" siteId="s" mapping={mapping} protocol={protocol} onClose={() => {}} />);
     await screen.findByDisplayValue(protocol);
     fireEvent.click(screen.getByRole("button", { name: /Save/i }));
@@ -52,9 +54,74 @@ describe("mapping integration and legacy regression", () => {
   });
   it("retains simulator defaults on device mapping", async () => {
     vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([{ externalDeviceId: "d", discoveredDeviceId: "d", tenantId: "t", siteId: "s", protocol: "SIMULATOR" }]);
+    vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", protocol: "SIMULATOR" }]);
+    vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...parent, protocol: "SIMULATOR" });
     renderPage(); fireEvent.click(await screen.findByRole("button", { name: "Map device" }));
     await waitFor(() => expect(BmsApi.createSimulatorPointMappingDefaults).toHaveBeenCalledWith("t", "s", "h", { edgeControllerId: "edge", externalDeviceId: "d", unitName: "Unit" }));
     expect(BmsApi.createHvacMapping).toHaveBeenCalledWith("t", "s", { hvacId: "h", externalDeviceId: "d" });
+  });
+  it.each(["SIMULATOR", "BACNET", "MODBUS_TCP", "MODBUS_RTU"])("assigns compatible %s devices", async protocol => {
+    vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", protocol }]);
+    vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([{ externalDeviceId: "d", discoveredDeviceId: "d", protocol }] as Awaited<ReturnType<typeof BmsApi.getDiscoveredDevices>>);
+    vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...parent, protocol });
+    renderPage(); fireEvent.click(await screen.findByRole("button", { name: "Map device" }));
+    await waitFor(() => expect(BmsApi.createHvacMapping).toHaveBeenCalledTimes(1));
+  });
+  it.each(["SIMULATOR", "MODBUS_TCP", "UNKNOWN", undefined])("blocks incompatible discovered %s", async protocol => {
+    vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([{ externalDeviceId: "d", discoveredDeviceId: "d", protocol }] as Awaited<ReturnType<typeof BmsApi.getDiscoveredDevices>>);
+    renderPage(); fireEvent.click(await screen.findByRole("button", { name: "Map device" }));
+    await screen.findByText(/Configuration Review Required/);
+    expect(BmsApi.createHvacMapping).not.toHaveBeenCalled();
+  });
+  it("rechecks stale logical HVAC state before assignment", async () => {
+    renderPage(); const map = await screen.findByRole("button", { name: "Map device" });
+    vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", protocol: "SIMULATOR" }]);
+    fireEvent.click(map); await screen.findByText(/Configuration Review Required/);
+    expect(BmsApi.createHvacMapping).not.toHaveBeenCalled();
+  });
+  it("explains backend protocol rejection", async () => {
+    vi.mocked(BmsApi.createHvacMapping).mockRejectedValue({ status: 400, body: { code: "PROTOCOL_INCOMPATIBLE", discoveredProtocol: "MODBUS_RTU", selectedProtocol: "SIMULATOR" } });
+    renderPage(); fireEvent.click(await screen.findByRole("button", { name: "Map device" }));
+    expect(await screen.findByText(/device protocol MODBUS_RTU is incompatible with selected protocol SIMULATOR/)).toBeInTheDocument();
+  });
+  it("keeps unsaved physical selection from enabling manufacturer mutations", async () => {
+    vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...parent, protocol: "SIMULATOR" });
+    renderPage(); fireEvent.click(await screen.findByRole("button", { name: /Configure Points/ }));
+    await screen.findByText(/Simulator uses the existing seven/);
+    fireEvent.change(screen.getAllByRole("combobox")[0], { target: { value: "MODBUS_RTU" } });
+    expect(screen.getByText(/Unsaved protocol: MODBUS_RTU/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add point" })).not.toBeInTheDocument();
+    expect(HvacManufacturerPointsApi.list).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Save Mapping" })).toBeDisabled();
+  });
+  it("ignores a delayed legacy response after selecting another HVAC", async () => {
+    let resolveOld!: (value: typeof parent) => void;
+    vi.mocked(BmsApi.getHvacPointMapping).mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve; }));
+    const { rerender } = render(<LegacyPanel tenantId="t" siteId="s" mapping={mapping} protocol="MODBUS_RTU" onClose={() => {}} />);
+    vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...parent, hvacId: "new", protocol: "BACNET" });
+    rerender(<LegacyPanel tenantId="t" siteId="s" mapping={{ ...mapping, hvacId: "new" }} protocol="BACNET" onClose={() => {}} />);
+    await screen.findByText(/Saved protocol: BACNET/);
+    await act(async () => { resolveOld(parent); });
+    expect(screen.getByText(/Saved protocol: BACNET/)).toBeInTheDocument();
+    expect(screen.queryByText(/Saved protocol: MODBUS_RTU/)).not.toBeInTheDocument();
+  });
+  it.each(["MODBUS", "BACNET_IP"])("keeps legacy %s readable while blocking Map and Save", async protocol => {
+    vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", protocol }]);
+    vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([{ externalDeviceId: "d", discoveredDeviceId: "d", protocol }] as Awaited<ReturnType<typeof BmsApi.getDiscoveredDevices>>);
+    vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...parent, protocol });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Map device" }));
+    await screen.findByText(/Configuration Review Required/);
+    expect(BmsApi.createHvacMapping).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /Configure Points/ }));
+    await screen.findByText(new RegExp(`Saved protocol: ${protocol}`));
+    expect(screen.getByDisplayValue(protocol)).toBeInTheDocument();
+    for (const reference of Object.values(legacy)) expect(screen.getByDisplayValue(reference)).toBeInTheDocument();
+    const save = screen.getByRole("button", { name: "Save Mapping" });
+    expect(save).toBeDisabled(); fireEvent.click(save);
+    expect(BmsApi.upsertHvacPointMapping).not.toHaveBeenCalled();
+    expect(HvacManufacturerPointsApi.list).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Add point" })).not.toBeInTheDocument();
   });
   it("preserves unmapping and closes configuration", async () => {
     renderPage(); fireEvent.click(await screen.findByRole("button", { name: /Configure Points/ }));

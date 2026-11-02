@@ -1,5 +1,6 @@
+import { HVAC_PROTOCOLS, canonicalProtocol, protocolError } from "@/utils/hvacProtocol";
  /* eslint-disable @typescript-eslint/no-explicit-any */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -32,6 +33,8 @@ type Props = {
   edgeControllerId?: string | null;
   protocol?: HvacPointMappingProtocol;
   onClose: () => void;
+  expectedProtocol?: string | null;
+  compatibilityIssue?: string | null;
   onSaved?: () => void;
 };
 
@@ -155,7 +158,7 @@ function getProtocolInfo(protocol: HvacPointMappingProtocol) {
 function buildDefaultForm(
   mapping: HvacDeviceMappingDto,
   edgeControllerId?: string | null,
-  protocol: HvacPointMappingProtocol = "SIMULATOR"
+  protocol: HvacPointMappingProtocol = "UNKNOWN"
 ): HvacPointMappingRequest {
   const clean = cleanProtocol(protocol);
   const points = getDefaultPointsForProtocol(clean);
@@ -218,9 +221,11 @@ export default function HvacPointMappingPanel({
   siteId,
   mapping,
   edgeControllerId,
-  protocol = "SIMULATOR",
+  protocol = "UNKNOWN",
   onClose,
   onSaved,
+  compatibilityIssue,
+  expectedProtocol,
 }: Props) {
   const defaultForm = useMemo(
     () => buildDefaultForm(mapping, edgeControllerId, protocol),
@@ -238,7 +243,9 @@ export default function HvacPointMappingPanel({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
+  const loadGeneration = useRef(0);
   const currentProtocol = cleanProtocol(form.protocol);
+  const invalidSelection = expectedProtocol !== undefined && canonicalProtocol(currentProtocol) !== canonicalProtocol(expectedProtocol);
   const isSimulator = currentProtocol === "SIMULATOR";
   const protocolInfo = getProtocolInfo(currentProtocol);
 
@@ -282,6 +289,7 @@ export default function HvacPointMappingPanel({
   };
 
   const loadPointMapping = async () => {
+    const generation = ++loadGeneration.current;
     setLoading(true);
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -293,6 +301,7 @@ export default function HvacPointMappingPanel({
         mapping.hvacId
       );
 
+      if (generation !== loadGeneration.current) return;
       if (!data) {
         setExisting(null);
         setForm(defaultForm);
@@ -302,6 +311,7 @@ export default function HvacPointMappingPanel({
       setExisting(data);
       setForm(responseToForm(data, defaultForm));
     } catch (error: any) {
+      if (generation !== loadGeneration.current) return;
       const status = error?.status;
 
       if (status === 204 || status === 404) {
@@ -309,30 +319,42 @@ export default function HvacPointMappingPanel({
         setForm(defaultForm);
       } else {
         setErrorMessage(
-          error?.message ||
+          protocolError(error) || error?.message ||
             "Failed to load point mapping."
         );
       }
     } finally {
-      setLoading(false);
+      if (generation === loadGeneration.current) setLoading(false);
     }
   };
 
   useEffect(() => {
     void loadPointMapping();
+    return () => { loadGeneration.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tenantId, siteId, mapping.hvacId]);
 
   const saveManual = async () => {
+    if (invalidSelection || compatibilityIssue || loading || !canonicalProtocol(currentProtocol)) return;
     if (!["SIMULATOR", "BACNET", "BACNET_IP", "MODBUS", "MODBUS_TCP", "MODBUS_RTU"].includes(currentProtocol)) {
       setErrorMessage("Select a supported protocol before saving.");
       return;
     }
+    const generation = loadGeneration.current;
     setSaving(true);
     setErrorMessage(null);
     setSuccessMessage(null);
 
     try {
+      const [hvacs, devices, parent] = await Promise.all([
+        BmsApi.getHvacsByTenantSite(tenantId, siteId), BmsApi.getDiscoveredDevices(tenantId, siteId),
+        BmsApi.getHvacPointMapping(tenantId, siteId, mapping.hvacId).catch((error: any) => { if (error?.status === 404) return null; throw error; }),
+      ]);
+      if (generation !== loadGeneration.current) return;
+      const selected = canonicalProtocol(currentProtocol);
+      const device = devices.find(d => d.externalDeviceId === mapping.externalDeviceId);
+      const hvac = hvacs.find(h => h.hvacId === mapping.hvacId);
+      if (!selected || selected !== canonicalProtocol(hvac?.protocol) || selected !== canonicalProtocol(device?.protocol) || (parent && (selected !== canonicalProtocol(parent.protocol) || parent.externalDeviceId !== mapping.externalDeviceId || parent.hvacId !== mapping.hvacId || parent.tenantId !== tenantId || parent.siteId !== siteId))) throw new Error("Configuration Review Required: persisted device, HVAC and point mapping protocols must agree before saving.");
       const saved = await BmsApi.upsertHvacPointMapping(
         tenantId,
         siteId,
@@ -346,7 +368,7 @@ export default function HvacPointMappingPanel({
       onSaved?.();
     } catch (error: any) {
       setErrorMessage(
-        error?.message ||
+        protocolError(error) || error?.message ||
           "Failed to save point mapping."
       );
     } finally {
@@ -355,6 +377,7 @@ export default function HvacPointMappingPanel({
   };
 
   const createSimulatorDefaults = async () => {
+    if (compatibilityIssue || invalidSelection || loading || currentProtocol !== "SIMULATOR") return;
     if (!edgeControllerId) {
       setErrorMessage("Edge controller assignment is missing for this site.");
       return;
@@ -384,7 +407,7 @@ export default function HvacPointMappingPanel({
       onSaved?.();
     } catch (error: any) {
       setErrorMessage(
-        error?.message ||
+        protocolError(error) || error?.message ||
           "Failed to create simulator defaults."
       );
     } finally {
@@ -409,7 +432,7 @@ export default function HvacPointMappingPanel({
       onSaved?.();
     } catch (error: any) {
       setErrorMessage(
-        error?.message ||
+        protocolError(error) || error?.message ||
           "Failed to delete point mapping."
       );
     } finally {
@@ -535,6 +558,10 @@ export default function HvacPointMappingPanel({
         </BmsButton>
       </div>
 
+      <p className="text-sm text-slate-300">Saved protocol: {existing?.protocol ?? "No saved mapping"} · Configuration version: {existing?.configVersion ?? "—"}</p>
+      {existing && currentProtocol !== existing.protocol && <p role="status" className="text-amber-300">Unsaved protocol: {currentProtocol}. Manufacturer points use the saved protocol.</p>}
+      {invalidSelection && <p role="alert" className="text-amber-300">Configuration Review Required: the unsaved protocol must match the persisted logical HVAC protocol.</p>}
+      {compatibilityIssue && <p role="alert" className="text-amber-300">{compatibilityIssue}</p>}
       {errorMessage && (
         <div className="mb-4 flex items-start gap-3 rounded-2xl border border-rose-500/20 bg-rose-500/10 px-4 py-3 text-sm font-medium text-rose-300">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -586,13 +613,8 @@ export default function HvacPointMappingPanel({
                 value={currentProtocol}
                 onChange={(event) => applyProtocolTemplate(event.target.value)}
               >
-                <option value="SIMULATOR">SIMULATOR</option>
-                <option value="BACNET">BACNET</option>
-                <option value="MODBUS">MODBUS</option>
-                <option value="MODBUS_TCP">MODBUS_TCP</option>
-                <option value="MODBUS_RTU">MODBUS_RTU</option>
-                <option value="BACNET_IP">BACNET_IP</option>
-                {!['SIMULATOR', 'BACNET', 'BACNET_IP', 'MODBUS', 'MODBUS_TCP', 'MODBUS_RTU'].includes(currentProtocol) && <option value={currentProtocol}>{currentProtocol}</option>}
+                {HVAC_PROTOCOLS.map(p => <option key={p} value={p}>{p}</option>)}
+                {!HVAC_PROTOCOLS.some(p => p === currentProtocol) && <option value={currentProtocol}>{currentProtocol}</option>}
               </BmsSelect>
             </label>
 
@@ -764,7 +786,7 @@ export default function HvacPointMappingPanel({
                   type="button"
                   variant="secondary"
                   onClick={() => void createSimulatorDefaults()}
-                  disabled={saving}
+                  disabled={saving || loading || Boolean(compatibilityIssue) || invalidSelection}
                 >
                   <Sparkles className="h-4 w-4" />
                   Simulator Defaults
@@ -796,7 +818,7 @@ export default function HvacPointMappingPanel({
                 type="button"
                 variant="primary"
                 onClick={() => void saveManual()}
-                disabled={saving}
+                disabled={saving || loading || Boolean(compatibilityIssue) || invalidSelection || !canonicalProtocol(currentProtocol)}
               >
                 <Save className="h-4 w-4" />
                 {saving ? "Saving..." : "Save Mapping"}

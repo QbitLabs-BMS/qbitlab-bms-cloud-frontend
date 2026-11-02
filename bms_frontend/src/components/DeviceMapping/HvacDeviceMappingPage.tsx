@@ -1,13 +1,15 @@
+import { protocolIssue, protocolError } from "@/utils/hvacProtocol";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import {
   BmsApi,
   type DiscoveredHvacDeviceDto,
   type HvacDeviceMappingDto,
   type HvacDto,
+  type HvacPointMappingResponse,
   type SiteEdgeAssignmentResponse,
 } from "@/api/bms";
 import { BmsButton, BmsCard } from "@/components/UI";
-import { useCallback, useEffect, useMemo, useState, type FC } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FC } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   ArrowLeft,
@@ -27,6 +29,7 @@ const HvacDeviceMappingPage: FC = () => {
   const navigate = useNavigate();
   const { tenantId, siteId } = useParams<{ tenantId: string; siteId: string }>();
 
+  const [parents, setParents] = useState<Record<string, HvacPointMappingResponse | null>>({});
   const [pointRevision, setPointRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -45,12 +48,15 @@ const HvacDeviceMappingPage: FC = () => {
   const [selectedPointMapping, setSelectedPointMapping] =
     useState<HvacDeviceMappingDto | null>(null);
 
+  const assignmentLock = useRef(false);
+  const loadGeneration = useRef(0);
   const loadAll = useCallback(async () => {
     if (!tenantId || !siteId) {
       setLoading(false);
       return;
     }
 
+    const generation = ++loadGeneration.current;
     setLoading(true);
     setErrorMessage(null);
 
@@ -63,6 +69,7 @@ const HvacDeviceMappingPage: FC = () => {
           BmsApi.getSiteEdgeAssignment(tenantId, siteId),
         ]);
 
+      if (generation !== loadGeneration.current) return;
       if (devices.status === "fulfilled") {
         const safeDevices = Array.isArray(devices.value) ? devices.value : [];
         setDiscoveredDevices(safeDevices);
@@ -78,6 +85,12 @@ const HvacDeviceMappingPage: FC = () => {
       if (hvacs.status === "fulfilled") {
         const safeHvacs = Array.isArray(hvacs.value) ? hvacs.value : [];
         setLogicalHvacs(safeHvacs);
+        const snapshots = await Promise.all(safeHvacs.map(async (hvac) => {
+          try { return [hvac.hvacId, await BmsApi.getHvacPointMapping(tenantId, siteId, hvac.hvacId)] as const; }
+          catch (error: any) { if (error?.status === 404) return [hvac.hvacId, null] as const; throw error; }
+        }));
+        if (generation !== loadGeneration.current) return;
+        setParents(Object.fromEntries(snapshots));
         console.log("[HVAC MAPPING] Logical HVACs:", safeHvacs);
       } else {
         console.warn(
@@ -120,20 +133,23 @@ const HvacDeviceMappingPage: FC = () => {
         throw rejected.reason;
       }
     } catch (error: any) {
+      if (generation !== loadGeneration.current) return;
       setErrorMessage(
-        error?.message ||
+        protocolError(error) || error?.message ||
           "Failed to load HVAC mapping data."
       );
       setDiscoveredDevices([]);
       setLogicalHvacs([]);
       setMappings([]);
     } finally {
-      setLoading(false);
+      if (generation === loadGeneration.current) setLoading(false);
     }
   }, [tenantId, siteId]);
 
   useEffect(() => {
+    setSelectedPointMapping(null);
     void loadAll();
+    return () => { loadGeneration.current++; };
   }, [loadAll]);
 
   const mappedHvacIds = useMemo(() => {
@@ -173,6 +189,18 @@ const HvacDeviceMappingPage: FC = () => {
     return (device?.protocol || "UNKNOWN").toUpperCase();
   };
 
+  const reviewMapping = (mapping: HvacDeviceMappingDto) => {
+    const device = discoveredDevices.find(d => d.externalDeviceId === mapping.externalDeviceId);
+    const hvac = logicalHvacs.find(h => h.hvacId === mapping.hvacId);
+    const parent = parents[mapping.hvacId];
+    if (parent && (parent.externalDeviceId !== mapping.externalDeviceId || parent.hvacId !== mapping.hvacId || parent.tenantId !== tenantId || parent.siteId !== siteId)) return "Configuration Review Required: saved point mapping device or scope differs from the assignment.";
+    return protocolIssue(device?.protocol, hvac?.protocol, parent ? parent.protocol ?? null : undefined);
+  };
+  const assignmentIssue = (hvacId: string) => {
+    const device = discoveredDevices.find(d => d.discoveredDeviceId === draggingDeviceId || d.externalDeviceId === draggingDeviceId);
+    return protocolIssue(device?.protocol, logicalHvacs.find(h => h.hvacId === hvacId)?.protocol, parents[hvacId] ? parents[hvacId].protocol ?? null : undefined);
+  };
+
   const handleStartDrag = (deviceId: string) => {
     setDraggingDeviceId(deviceId);
   };
@@ -185,7 +213,9 @@ const HvacDeviceMappingPage: FC = () => {
     hvacId: string,
     discoveredDeviceId: string
   ) => {
-    if (!tenantId || !siteId) return;
+    if (!tenantId || !siteId || assignmentLock.current) return;
+    assignmentLock.current = true;
+    const generation = loadGeneration.current;
 
     setSaving(true);
     setErrorMessage(null);
@@ -204,6 +234,16 @@ const HvacDeviceMappingPage: FC = () => {
         );
       }
 
+      // Re-read persisted protocols immediately before assignment; never trust drag-time state.
+      const [freshDevices, freshHvacs, parent] = await Promise.all([
+        BmsApi.getDiscoveredDevices(tenantId, siteId), BmsApi.getHvacsByTenantSite(tenantId, siteId),
+        BmsApi.getHvacPointMapping(tenantId, siteId, hvacId).catch((error: any) => { if (error?.status === 404) return null; throw error; }),
+      ]);
+      const freshDevice = freshDevices.find(d => d.externalDeviceId === selectedDevice.externalDeviceId);
+      const issue = protocolIssue(freshDevice?.protocol, freshHvacs.find(h => h.hvacId === hvacId)?.protocol, parent ? parent.protocol ?? null : undefined);
+      if (issue) throw new Error(issue);
+      if (generation !== loadGeneration.current) return;
+      if (parent && (parent.externalDeviceId !== selectedDevice.externalDeviceId || parent.hvacId !== hvacId || parent.tenantId !== tenantId || parent.siteId !== siteId)) throw new Error("Configuration Review Required: saved parent belongs to a different device or scope.");
       const created = await BmsApi.createHvacMapping(tenantId, siteId, {
         hvacId,
         externalDeviceId: selectedDevice.externalDeviceId,
@@ -217,7 +257,7 @@ const HvacDeviceMappingPage: FC = () => {
         return [...withoutSameHvac, created];
       });
 
-      const protocol = (selectedDevice.protocol || "UNKNOWN").toUpperCase();
+      const protocol = (freshDevice?.protocol || "UNKNOWN").toUpperCase();
 
       if (protocol === "SIMULATOR" && edgeAssignment?.edgeControllerId) {
         await BmsApi.createSimulatorPointMappingDefaults(
@@ -244,10 +284,11 @@ const HvacDeviceMappingPage: FC = () => {
       await loadAll();
     } catch (error: any) {
       setErrorMessage(
-        error?.message ||
+        protocolError(error) || error?.message ||
           "Failed to create HVAC mapping."
       );
     } finally {
+      assignmentLock.current = false;
       setSaving(false);
       setDraggingDeviceId(null);
 
@@ -271,7 +312,7 @@ const HvacDeviceMappingPage: FC = () => {
       await loadAll();
     } catch (error: any) {
       setErrorMessage(
-        error?.message ||
+        protocolError(error) || error?.message ||
           "Failed to remove mapping."
       );
     } finally {
@@ -407,6 +448,8 @@ const HvacDeviceMappingPage: FC = () => {
 
               <LogicalHvacsPanel
                 hvacs={logicalHvacs}
+                assignmentIssue={draggingDeviceId ? assignmentIssue : undefined}
+                reviewMapping={reviewMapping}
                 mappedHvacIds={mappedHvacIds}
                 mappings={mappings}
                 discoveredDevices={discoveredDevices}
@@ -429,7 +472,9 @@ const HvacDeviceMappingPage: FC = () => {
                 <HvacPointMappingPanel
                   tenantId={tenantId}
                   siteId={siteId}
-                  mapping={selectedPointMapping}
+                  mapping={mappings.find(m => m.hvacId === selectedPointMapping.hvacId) ?? selectedPointMapping}
+                  expectedProtocol={logicalHvacs.find(h => h.hvacId === selectedPointMapping.hvacId)?.protocol ?? null}
+                  compatibilityIssue={reviewMapping(selectedPointMapping)}
                   edgeControllerId={edgeAssignment?.edgeControllerId}
                   protocol={getProtocolForMapping(selectedPointMapping)}
                   onClose={() => setSelectedPointMapping(null)}
@@ -440,6 +485,7 @@ const HvacDeviceMappingPage: FC = () => {
                   tenantId={tenantId}
                   siteId={siteId}
                   hvacId={selectedPointMapping.hvacId}
+                  compatibilityIssue={reviewMapping(selectedPointMapping)}
                 />
               </div>
             )}
