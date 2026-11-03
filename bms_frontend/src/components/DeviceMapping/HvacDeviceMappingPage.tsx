@@ -202,6 +202,7 @@ const HvacDeviceMappingPage: FC = () => {
     return protocolIssue(device?.protocol, hvac?.protocol, parent ? parent.protocol ?? null : undefined);
   };
   const assignmentIssue = (hvacId: string, dragId = draggingDeviceId) => {
+    if (mappedHvacIds.has(hvacId) || logicalHvacs.find(h => h.hvacId === hvacId)?.mapped === true) return null;
     const device = discoveredDevices.find(d => discoveredDeviceDragId(d) === dragId);
     return protocolIssue(device?.protocol, logicalHvacs.find(h => h.hvacId === hvacId)?.protocol, parents[hvacId] ? parents[hvacId].protocol ?? null : undefined);
   };
@@ -209,6 +210,7 @@ const HvacDeviceMappingPage: FC = () => {
   const handleStartDrag = (deviceId: string) => {
     setDraggingDeviceId(deviceId);
     setAssignmentErrors(Object.fromEntries(logicalHvacs.flatMap(hvac => {
+      if (mappedHvacIds.has(hvac.hvacId) || hvac.mapped === true) return [];
       const issue = assignmentIssue(hvac.hvacId, deviceId);
       return issue ? [[hvac.hvacId, issue]] : [];
     })));
@@ -304,7 +306,10 @@ const HvacDeviceMappingPage: FC = () => {
       await loadAll();
     } catch (error: any) {
       if (generation === loadGeneration.current) {
-        const message = protocolError(error) || error?.message || "Failed to create HVAC mapping.";
+        const ownershipConflict = [error?.body?.code, error?.body?.error].includes("DEVICE_ALREADY_ASSIGNED");
+        const message = protocolError(error) || (ownershipConflict
+          ? `DEVICE_ALREADY_ASSIGNED: ${error?.body?.message || error?.message || "This device is already assigned to another HVAC."}`
+          : error?.message || "Failed to create HVAC mapping.");
         setAssignmentErrors(previous => ({ ...previous, [hvacId]: message }));
         setErrorMessage(message);
       }

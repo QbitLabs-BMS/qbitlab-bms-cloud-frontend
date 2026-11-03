@@ -74,9 +74,13 @@ export default function LogicalHvacsPanel({
           </div>
         ) : (
           hvacs.map((hvac) => {
-            const alreadyMapped = mappedHvacIds.has(hvac.hvacId) || hvac.mapped === true;
             const currentMapping = mappingByHvacId.get(hvac.hvacId);
-            const issue = assignmentErrors[hvac.hvacId] || (currentMapping ? reviewMapping?.(currentMapping) : assignmentIssue?.(hvac.hvacId)) || (!canonicalProtocol(hvac.protocol) ? `Configuration Review Required: logical HVAC protocol ${hvac.protocol || "MISSING"}.` : null);
+            const alreadyMapped = Boolean(currentMapping) || mappedHvacIds.has(hvac.hvacId) || hvac.mapped === true;
+            // Persisted assignments must never inherit feedback for a dragged candidate.
+            const mappingIssue = alreadyMapped
+              ? currentMapping ? reviewMapping?.(currentMapping) : "Configuration Review Required: persisted assignment details are missing."
+              : assignmentErrors[hvac.hvacId] || assignmentIssue?.(hvac.hvacId);
+            const issue = mappingIssue || (!canonicalProtocol(hvac.protocol) ? `Configuration Review Required: logical HVAC protocol ${hvac.protocol || "MISSING"}.` : null);
             const validating = validatingHvacId === hvac.hvacId;
             const isHovered = hoveredHvacId === hvac.hvacId;
 

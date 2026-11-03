@@ -187,3 +187,65 @@ it("keeps a backend assignment rejection beside its target", async () => {
   await waitFor(() => expect(within(view.target).getByRole("alert")).toHaveTextContent("device protocol MODBUS_RTU is incompatible with selected protocol MODBUS_TCP"));
   expect(within(view.target).getByText("Review required")).toBeInTheDocument();
 });
+
+it("keeps an existing SIMULATOR assignment valid while an unrelated RTU candidate is dragged", async () => {
+  const simulator = { ...device, discoveredDeviceId: "sim-discovery", externalDeviceId: "sim-device", protocol: "SIMULATOR", deviceName: "Demo simulator" };
+  const simHvac = { ...hvac, hvacId: "sim-hvac", hvacName: "HVAC-1", protocol: "SIMULATOR" };
+  const simMapping = { ...mapping, hvacId: simHvac.hvacId, externalDeviceId: simulator.externalDeviceId, unitName: "Simulator assignment" };
+  vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([device, simulator]);
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([hvac, simHvac]);
+  vi.mocked(BmsApi.getHvacMappings).mockResolvedValue([simMapping]);
+  vi.mocked(BmsApi.getHvacPointMapping).mockImplementation(async (_tenant, _site, hvacId) => hvacId === simHvac.hvacId ? { ...parent, hvacId, externalDeviceId: simulator.externalDeviceId, protocol: "SIMULATOR" } : null);
+  const view = await page();
+  const simCard = document.querySelector<HTMLElement>('[data-hvac-id="sim-hvac"]')!;
+  expect(within(simCard).queryByRole("alert")).not.toBeInTheDocument();
+  view.start();
+  expect(within(simCard).queryByRole("alert")).not.toBeInTheDocument();
+  fireEvent.dragEnd(view.source);
+  expect(within(simCard).queryByRole("alert")).not.toBeInTheDocument();
+  expect(within(simCard).getByText("Mapped")).toBeInTheDocument();
+  expect(BmsApi.createHvacMapping).not.toHaveBeenCalled();
+});
+
+it("keeps a genuine persisted mismatch visible independently of the dragged candidate", async () => {
+  const assignedDevice = { ...device, discoveredDeviceId: "assigned-discovery", externalDeviceId: "assigned-device", protocol: "MODBUS_RTU" };
+  const assignedHvac = { ...hvac, hvacId: "conflict-hvac", protocol: "SIMULATOR" };
+  vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([device, assignedDevice]);
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([hvac, assignedHvac]);
+  vi.mocked(BmsApi.getHvacMappings).mockResolvedValue([{ ...mapping, hvacId: assignedHvac.hvacId, externalDeviceId: assignedDevice.externalDeviceId }]);
+  const view = await page();
+  const conflictCard = document.querySelector<HTMLElement>('[data-hvac-id="conflict-hvac"]')!;
+  const before = within(conflictCard).getByRole("alert").textContent;
+  expect(before).toContain("incompatible");
+  view.start(); fireEvent.dragEnd(view.source);
+  expect(within(conflictCard).getByRole("alert").textContent).toBe(before);
+  fireEvent.drop(conflictCard, { dataTransfer: view.transfer });
+  expect(BmsApi.createHvacMapping).not.toHaveBeenCalled();
+});
+
+it("keeps candidate rejection feedback on its own HVAC card", async () => {
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([hvac, { ...hvac, hvacId: "other-hvac", protocol: "SIMULATOR" }]);
+  const view = await page(); view.start(); fireEvent.dragEnd(view.source);
+  const otherCard = document.querySelector<HTMLElement>('[data-hvac-id="other-hvac"]')!;
+  expect(within(view.target).queryByRole("alert")).not.toBeInTheDocument();
+  expect(within(otherCard).getByRole("alert")).toHaveTextContent("incompatible");
+  expect(BmsApi.createHvacMapping).not.toHaveBeenCalled();
+});
+
+it("preserves a persisted parent ownership conflict on its own mapped HVAC", async () => {
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([hvac, { ...hvac, hvacId: "main-hvac", hvacName: "HVAC-Main" }]);
+  vi.mocked(BmsApi.getHvacMappings).mockResolvedValue([{ ...mapping, hvacId: "main-hvac", externalDeviceId: "historical-device" }]);
+  vi.mocked(BmsApi.getHvacPointMapping).mockImplementation(async (_tenant, _site, hvacId) => hvacId === "main-hvac" ? { ...parent, hvacId, externalDeviceId: "different-owner" } : null);
+  const view = await page(); view.start(); fireEvent.dragEnd(view.source);
+  const mainCard = document.querySelector<HTMLElement>('[data-hvac-id="main-hvac"]')!;
+  expect(within(mainCard).getByRole("alert")).toHaveTextContent("saved point mapping device or scope differs");
+  expect(within(view.target).queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("keeps backend DEVICE_ALREADY_ASSIGNED conflicts visible on the affected target", async () => {
+  const view = await page();
+  vi.mocked(BmsApi.createHvacMapping).mockRejectedValue({ status: 409, body: { code: "DEVICE_ALREADY_ASSIGNED" } });
+  view.start(); view.drop();
+  await waitFor(() => expect(within(view.target).getByRole("alert")).toHaveTextContent("DEVICE_ALREADY_ASSIGNED"));
+  expect(BmsApi.createHvacMapping).toHaveBeenCalledTimes(1);
+});
