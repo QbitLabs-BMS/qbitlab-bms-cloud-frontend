@@ -33,7 +33,7 @@ async function page() {
   const target = rendered.container.querySelector<HTMLElement>('[data-hvac-id="h"]')!;
   const values: Record<string, string> = {};
   const transfer = { effectAllowed: "", dropEffect: "", setData: (type: string, value: string) => { values[type] = value; }, getData: (type: string) => values[type] ?? "" };
-  function start() { fireEvent.dragStart(source, { dataTransfer: transfer }); }
+  function start() { fireEvent.dragStart(source, { dataTransfer: transfer }); fireEvent.dragEnter(target); }
   function drop() {
     // preventDefault is required for a browser to dispatch the subsequent drop.
     expect(fireEvent.dragOver(target, { dataTransfer: transfer })).toBe(false);
@@ -122,10 +122,12 @@ it("rejects a device assigned to another HVAC since the page loaded", async () =
   vi.mocked(BmsApi.getHvacMappings).mockResolvedValue([{ ...mapping, hvacId: "other" }]);
   view.start(); view.drop(); await rejected(view.target, /already mapped/);
 });
-it("keeps cached warnings after drag end", async () => {
+it("clears cached warnings after a cancelled drag", async () => {
   vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ ...hvac, protocol: "SIMULATOR" }]);
-  const view = await page(); view.start(); fireEvent.dragEnd(view.source);
+  const view = await page(); view.start();
   expect(within(view.target).getByRole("alert")).toHaveTextContent("incompatible");
+  fireEvent.dragEnd(view.source);
+  expect(within(view.target).queryByRole("alert")).not.toBeInTheDocument();
   expect(BmsApi.createHvacMapping).not.toHaveBeenCalled();
 });
 it("shows pending validation and retains asynchronous errors on the card", async () => {
@@ -225,10 +227,14 @@ it("keeps a genuine persisted mismatch visible independently of the dragged cand
 
 it("keeps candidate rejection feedback on its own HVAC card", async () => {
   vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([hvac, { ...hvac, hvacId: "other-hvac", protocol: "SIMULATOR" }]);
-  const view = await page(); view.start(); fireEvent.dragEnd(view.source);
+  const view = await page(); view.start();
   const otherCard = document.querySelector<HTMLElement>('[data-hvac-id="other-hvac"]')!;
+  expect(within(otherCard).queryByRole("alert")).not.toBeInTheDocument();
+  fireEvent.dragLeave(view.target); fireEvent.dragEnter(otherCard);
   expect(within(view.target).queryByRole("alert")).not.toBeInTheDocument();
   expect(within(otherCard).getByRole("alert")).toHaveTextContent("incompatible");
+  fireEvent.dragEnd(view.source);
+  expect(within(otherCard).queryByRole("alert")).not.toBeInTheDocument();
   expect(BmsApi.createHvacMapping).not.toHaveBeenCalled();
 });
 
@@ -248,4 +254,67 @@ it("keeps backend DEVICE_ALREADY_ASSIGNED conflicts visible on the affected targ
   view.start(); view.drop();
   await waitFor(() => expect(within(view.target).getByRole("alert")).toHaveTextContent("DEVICE_ALREADY_ASSIGNED"));
   expect(BmsApi.createHvacMapping).toHaveBeenCalledTimes(1);
+});
+
+it("clears a rejected candidate when another source is selected without affecting unrelated cards", async () => {
+  const second = { ...device, discoveredDeviceId: "second-id", externalDeviceId: "second-device", deviceName: "Second source" };
+  vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([device, second]);
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([hvac, { ...hvac, hvacId: "sensor", hvacName: "HVAC-Sensor" }]);
+  const view = await page();
+  vi.mocked(BmsApi.createHvacMapping).mockRejectedValue({ status: 409, body: { code: "DEVICE_ALREADY_ASSIGNED" } });
+  view.start(); view.drop();
+  await waitFor(() => expect(within(view.target).getByRole("alert")).toHaveTextContent(`Last rejected assignment for ${device.externalDeviceId}: DEVICE_ALREADY_ASSIGNED`));
+  const sensor = document.querySelector<HTMLElement>('[data-hvac-id="sensor"]')!;
+  expect(within(sensor).queryByRole("alert")).not.toBeInTheDocument();
+  const secondSource = screen.getByText("Second source").closest('[draggable="true"]')!;
+  fireEvent.dragStart(secondSource, { dataTransfer: view.transfer }); fireEvent.dragEnter(sensor);
+  expect(within(view.target).queryByRole("alert")).not.toBeInTheDocument();
+  expect(within(sensor).queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByText(/Last rejected assignment/)).not.toBeInTheDocument();
+  fireEvent.dragEnd(secondSource);
+  expect(BmsApi.createHvacMapping).toHaveBeenCalledTimes(1);
+});
+
+it("clears rejected-attempt feedback on refresh without clearing a persisted parent conflict", async () => {
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([hvac, { ...hvac, hvacId: "main", hvacName: "HVAC-Main" }]);
+  vi.mocked(BmsApi.getHvacPointMapping).mockImplementation(async (_t, _s, id) => id === "main" ? { ...parent, hvacId: id, tenantId: "wrong-tenant" } : null);
+  const view = await page();
+  vi.mocked(BmsApi.createHvacMapping).mockRejectedValue({ status: 409, body: { code: "DEVICE_ALREADY_ASSIGNED" } });
+  view.start(); view.drop();
+  await waitFor(() => expect(within(view.target).getByRole("alert")).toHaveTextContent("DEVICE_ALREADY_ASSIGNED"));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByText("Logical BMS HVACs");
+  const refreshed = document.querySelector<HTMLElement>('[data-hvac-id="h"]')!;
+  const main = document.querySelector<HTMLElement>('[data-hvac-id="main"]')!;
+  expect(within(refreshed).queryByRole("alert")).not.toBeInTheDocument();
+  expect(within(main).getByRole("alert")).toHaveTextContent("saved point mapping identity or scope is invalid");
+  expect(screen.queryByText(/Last rejected assignment/)).not.toBeInTheDocument();
+  expect(BmsApi.createHvacMapping).toHaveBeenCalledTimes(1);
+});
+
+it("retains independently loaded ownership problems after cancellation and refresh", async () => {
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([hvac, { ...hvac, hvacId: "owner", hvacName: "Owner" }]);
+  vi.mocked(BmsApi.getHvacMappings).mockResolvedValue([{ ...mapping, hvacId: "owner", externalDeviceId: "historical-device" }]);
+  vi.mocked(BmsApi.getHvacPointMapping).mockImplementation(async (_t, _s, id) => id === "h" ? { ...parent, externalDeviceId: "historical-device" } : null);
+  const view = await page(); view.start(); fireEvent.dragEnd(view.source);
+  expect(within(view.target).getByRole("alert")).toHaveTextContent("saved point mapping device is assigned to another logical HVAC");
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByText("Logical BMS HVACs");
+  expect(within(document.querySelector<HTMLElement>('[data-hvac-id="h"]')!).getByRole("alert")).toHaveTextContent("assigned to another logical HVAC");
+  expect(BmsApi.createHvacMapping).not.toHaveBeenCalled();
+});
+
+it("replaces the source/target rejection on a new attempted pair rather than retaining both", async () => {
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([hvac, { ...hvac, hvacId: "sensor", hvacName: "HVAC-Sensor" }]);
+  const view = await page();
+  vi.mocked(BmsApi.createHvacMapping).mockRejectedValue({ status: 409, body: { code: "DEVICE_ALREADY_ASSIGNED" } });
+  view.start(); view.drop();
+  await waitFor(() => expect(within(view.target).getByRole("alert")).toHaveTextContent("DEVICE_ALREADY_ASSIGNED"));
+  view.start();
+  const sensor = document.querySelector<HTMLElement>('[data-hvac-id="sensor"]')!;
+  fireEvent.dragLeave(view.target); fireEvent.dragEnter(sensor);
+  fireEvent.dragOver(sensor, { dataTransfer: view.transfer }); fireEvent.drop(sensor, { dataTransfer: view.transfer }); fireEvent.dragEnd(view.source);
+  await waitFor(() => expect(within(sensor).getByRole("alert")).toHaveTextContent("DEVICE_ALREADY_ASSIGNED"));
+  expect(within(view.target).queryByRole("alert")).not.toBeInTheDocument();
+  expect(BmsApi.createHvacMapping).toHaveBeenCalledTimes(2);
 });

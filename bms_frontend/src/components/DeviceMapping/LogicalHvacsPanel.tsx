@@ -1,5 +1,5 @@
 import { canonicalProtocol } from "@/utils/hvacProtocol";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { CheckCircle2, Fan, Link2 } from "lucide-react";
 
 import type {
@@ -17,6 +17,7 @@ type Props = {
   disabled?: boolean;
   assignmentErrors?: Record<string, string>;
   validatingHvacId?: string | null;
+  configurationIssue?: (hvacId: string) => string | null;
   assignmentIssue?: (hvacId: string) => string | null;
   reviewMapping?: (mapping: HvacDeviceMappingDto) => string | null;
   onDropDevice: (hvacId: string, discoveredDeviceId: string) => void;
@@ -27,11 +28,14 @@ export default function LogicalHvacsPanel({
   mappedHvacIds = new Set<string>(),
   mappings = [],
   disabled = false,
-  assignmentIssue, reviewMapping,
+  assignmentIssue, reviewMapping, configurationIssue,
   assignmentErrors = {}, validatingHvacId = null,
   onDropDevice,
 }: Props) {
   const [hoveredHvacId, setHoveredHvacId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!assignmentIssue) setHoveredHvacId(null);
+  }, [assignmentIssue]);
 
   const mappingByHvacId = useMemo(() => {
     const map = new Map<string, HvacDeviceMappingDto>();
@@ -77,10 +81,11 @@ export default function LogicalHvacsPanel({
             const currentMapping = mappingByHvacId.get(hvac.hvacId);
             const alreadyMapped = Boolean(currentMapping) || mappedHvacIds.has(hvac.hvacId) || hvac.mapped === true;
             // Persisted assignments must never inherit feedback for a dragged candidate.
-            const mappingIssue = alreadyMapped
+            const persistedIssue = (alreadyMapped
               ? currentMapping ? reviewMapping?.(currentMapping) : "Configuration Review Required: persisted assignment details are missing."
-              : assignmentErrors[hvac.hvacId] || assignmentIssue?.(hvac.hvacId);
-            const issue = mappingIssue || (!canonicalProtocol(hvac.protocol) ? `Configuration Review Required: logical HVAC protocol ${hvac.protocol || "MISSING"}.` : null);
+              : configurationIssue?.(hvac.hvacId)) || (!canonicalProtocol(hvac.protocol) ? `Configuration Review Required: logical HVAC protocol ${hvac.protocol || "MISSING"}.` : null);
+            const candidateIssue = alreadyMapped ? null : assignmentErrors[hvac.hvacId] || (hoveredHvacId === hvac.hvacId ? assignmentIssue?.(hvac.hvacId) : null);
+            const issue = [persistedIssue, candidateIssue].filter(Boolean).join(" ") || null;
             const validating = validatingHvacId === hvac.hvacId;
             const isHovered = hoveredHvacId === hvac.hvacId;
 

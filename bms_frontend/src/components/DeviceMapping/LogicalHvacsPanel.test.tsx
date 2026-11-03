@@ -6,6 +6,7 @@ describe("protocol-aware assignment targets", () => {
   it("allows cached mismatches to reach fresh validation and explains why", () => {
     const assign = vi.fn();
     const { container } = render(<Panel hvacs={[{ hvacId: "h", hvacName: "Main" }]} assignmentIssue={() => "Configuration Review Required: MODBUS_RTU and SIMULATOR are incompatible"} onDropDevice={assign} />);
+    fireEvent.dragEnter(container.querySelector("[class*=rounded-3xl]")!);
     expect(screen.getByRole("alert")).toHaveTextContent("MODBUS_RTU and SIMULATOR");
     fireEvent.drop(container.querySelector("[class*=rounded-3xl]")!, { dataTransfer: { getData: () => "device" } });
     expect(assign).toHaveBeenCalledWith("h", "device");
