@@ -1,4 +1,4 @@
-import { HVAC_PROTOCOLS, canonicalProtocol, protocolError } from "@/utils/hvacProtocol";
+import { HVAC_PROTOCOLS, HVAC_PROTOCOL_LABELS, canonicalProtocol, protocolError } from "@/utils/hvacProtocol";
  /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -613,7 +613,7 @@ export default function HvacPointMappingPanel({
                 value={currentProtocol}
                 onChange={(event) => applyProtocolTemplate(event.target.value)}
               >
-                {HVAC_PROTOCOLS.map(p => <option key={p} value={p}>{p}</option>)}
+                {HVAC_PROTOCOLS.map(p => <option key={p} value={p}>{HVAC_PROTOCOL_LABELS[p]}</option>)}
                 {!HVAC_PROTOCOLS.some(p => p === currentProtocol) && <option value={currentProtocol}>{currentProtocol}</option>}
               </BmsSelect>
             </label>

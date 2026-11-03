@@ -1,7 +1,9 @@
+import { HVAC_PROTOCOLS } from "@/utils/hvacProtocol";
 import { api } from "./http";
 
-export const HVAC_FAULT_PROTOCOLS = ["SIMULATOR", "BACNET", "MODBUS", "MODBUS_RTU"] as const;
+export const HVAC_FAULT_PROTOCOLS = HVAC_PROTOCOLS;
 export type HvacFaultProtocol = (typeof HVAC_FAULT_PROTOCOLS)[number];
+type HistoricalHvacFaultProtocol = HvacFaultProtocol | "MODBUS" | "BACNET_IP";
 
 export const HVAC_FAULT_COMPONENT_TYPES = [
   "UNIT", "FAN", "FILTER", "COMPRESSOR", "VALVE", "COIL", "SENSOR", "DAMPER",
@@ -27,7 +29,7 @@ export type HvacFaultAlarmStatus = "OPEN" | "RESOLVED";
 
 export type HvacFaultMappingDto = {
   id: string; tenantId: string; siteId: string; hvacId: string;
-  externalDeviceId: string; protocol: HvacFaultProtocol; protocolRef: string;
+  externalDeviceId: string; protocol: HistoricalHvacFaultProtocol; protocolRef: string;
   rawObjectName?: string | null; rawDescription?: string | null;
   componentType: HvacFaultComponentType; componentName: string;
   faultType: HvacFaultType; internalFaultCode: string; severity: HvacFaultSeverity;
@@ -35,7 +37,9 @@ export type HvacFaultMappingDto = {
   recommendation?: string | null; enabled: boolean;
 };
 
-export type CreateHvacFaultMappingRequest = Omit<HvacFaultMappingDto, "id" | "enabled"> & { enabled?: boolean };
+export type CreateHvacFaultMappingRequest = Omit<HvacFaultMappingDto, "id" | "enabled" | "protocol"> & {
+  protocol: HvacFaultProtocol; enabled?: boolean;
+};
 export type UpdateHvacFaultMappingRequest = Pick<
   HvacFaultMappingDto,
   "componentType" | "componentName" | "faultType" | "internalFaultCode" | "severity" | "activeValue"
@@ -46,7 +50,7 @@ export type UpdateHvacFaultMappingRequest = Pick<
 
 export type HvacFaultAlarmDto = {
   id: string; tenantId: string; siteId: string; hvacId: string; faultMappingId: string;
-  externalDeviceId: string; protocol: HvacFaultProtocol; protocolRef: string;
+  externalDeviceId: string; protocol: HistoricalHvacFaultProtocol; protocolRef: string;
   rawObjectName?: string | null; rawValue?: string | null; rawEventState?: string | null;
   rawReliability?: string | null; componentType: HvacFaultComponentType; componentName: string;
   faultType: HvacFaultType; internalFaultCode: string; severity: HvacFaultSeverity;

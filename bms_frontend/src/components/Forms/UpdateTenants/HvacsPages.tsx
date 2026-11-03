@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { BmsApi, type CreateHvacRequest, type HvacDto } from "@/api/bms";
+import { BmsApi, type EditHvacRequest, type HvacDto } from "@/api/bms";
 import { useCallback, useEffect, useState, type FC } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
@@ -18,11 +18,8 @@ import UpdateHvacModal from "./UpdateHvacModal";
 import ConfirmDeleteHvacModal from "./ConfirmDeleteHvacModal";
 import BackButton from "@/components/common/BackButton";
 
-type Protocol = CreateHvacRequest["protocol"];
-type UnitType = CreateHvacRequest["unitType"];
+type UnitType = EditHvacRequest["unitType"];
 
-const isProtocol = (value: any): value is Protocol =>
-  value === "BACNET" || value === "MODBUS" || value === "SIMULATOR";
 
 const isUnitType = (value: any): value is UnitType =>
   value === "AHU" ||
@@ -31,7 +28,7 @@ const isUnitType = (value: any): value is UnitType =>
   value === "CHILLER" ||
   value === "OTHER";
 
-const EMPTY_HVAC_FORM: CreateHvacRequest = {
+const EMPTY_HVAC_FORM: EditHvacRequest = {
   hvacName: "",
   deviceId: "",
   protocol: "BACNET",
@@ -52,7 +49,7 @@ const HvacsPages: FC = () => {
   const [openUpdateHvac, setOpenUpdateHvac] = useState(false);
   const [selectedHvac, setSelectedHvac] = useState<HvacDto | null>(null);
   const [hvacForm, setHvacForm] =
-    useState<CreateHvacRequest>(EMPTY_HVAC_FORM);
+    useState<EditHvacRequest>(EMPTY_HVAC_FORM);
 
   const [openDeleteHvac, setOpenDeleteHvac] = useState(false);
   const [hvacToDelete, setHvacToDelete] = useState<HvacDto | null>(null);
@@ -90,9 +87,7 @@ const HvacsPages: FC = () => {
     setHvacForm({
       hvacName: (hvac as any).hvacName ?? "",
       deviceId: (hvac as any).deviceId ?? "",
-      protocol: isProtocol((hvac as any).protocol)
-        ? (hvac as any).protocol
-        : "BACNET",
+      protocol: (hvac as any).protocol ?? "",
       unitType: isUnitType((hvac as any).unitType)
         ? (hvac as any).unitType
         : "AHU",

@@ -1,3 +1,4 @@
+import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 import { useState, type ChangeEvent, type FC, type FormEvent } from "react";
 import type { HvacUnitConfig, Protocol } from "../../types/HvacUnitConfig";
 import { createHvacConfig } from "../../api/hvacConfigApi";
@@ -150,9 +151,7 @@ export const HvacConfigForm:FC = () => {
                        value={form.protocol}
                        onChange={handleProtocolChange}
                     >
-                        <option value="SIMULATOR">Simulator / JSON</option>
-                        <option value="BACNET">BACnet</option>
-                        <option value="MODBUS">Modbus</option>
+                        <HvacProtocolOptions />
                     </select>
                 </div>
                 </div>
@@ -181,12 +180,14 @@ export const HvacConfigForm:FC = () => {
                 )}
 
                 {/* Modbus fields (optional now, required later for real HVAC units) */}
-                {form.protocol === 'MODBUS' && (
+                {(form.protocol === 'MODBUS_TCP' || form.protocol === 'MODBUS_RTU') && (
                     <div className="border-t border-slate-700 pt-4 space-y-3">
                         <h3 className="text-sm font-semibold text-slate-200">
                             Modbus Configuration
                         </h3>
+                        <p className="text-sm text-slate-400">Transport connections require separate Edge Controller configuration. Registration does not assign a controller or enable physical execution.</p>
                         <div className="grid grid-cols-2 gap-4">
+                            {form.protocol === 'MODBUS_TCP' && <>
                             <div>
                                 <label htmlFor="modbus-host" className="block text-sm text-slate-200">Host</label>
                                 <input
@@ -207,6 +208,7 @@ export const HvacConfigForm:FC = () => {
                                 />
                             </div>
                             
+                            </>}
                             <div>
                                 <label htmlFor="modbus-unit-id" className="block text-sm text-slate-200">Unit ID</label>
                                 <input

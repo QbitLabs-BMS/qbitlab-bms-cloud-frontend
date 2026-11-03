@@ -1,3 +1,5 @@
+import { canonicalProtocol } from "@/utils/hvacProtocol";
+import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 /* eslint-disable react-hooks/exhaustive-deps */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -145,7 +147,7 @@ useEffect(() => {
       unitName: row.unitName ?? "",
       unitType: row.unitType ?? "Split Unit",
       zone: row.zone ?? "Default Zone",
-      protocol: row.protocol ?? "SIMULATOR",
+      protocol: row.protocol ?? "",
 
       temperature: String(row.temperature ?? 22),
       setpoint: String(row.setpoint ?? 24),
@@ -180,6 +182,10 @@ useEffect(() => {
       return;
     }
 
+    if (!canonicalProtocol(form.protocol)) {
+      setErrorMessage("Configuration Review Required: verify the saved protocol before selecting a replacement.");
+      return;
+    }
     setSaving(true);
 
     try {
@@ -347,9 +353,9 @@ useEffect(() => {
                 className="rounded-2xl border border-white/10 bg-slate-950/60 px-4 py-3 text-sm text-slate-100 outline-none focus:border-cyan-300/60"
               >
                 <option value="ALL">All protocols</option>
-                <option value="SIMULATOR">SIMULATOR</option>
-                <option value="BACNET">BACNET</option>
-                <option value="MODBUS">MODBUS</option>
+                <HvacProtocolOptions />
+                <option value="MODBUS">MODBUS — legacy</option>
+                <option value="BACNET_IP">BACNET_IP — legacy</option>
               </select>
 
               <select

@@ -1,5 +1,7 @@
+import { canonicalProtocol } from "@/utils/hvacProtocol";
+import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { BmsApi, type CreateHvacRequest, type HvacDto } from "@/api/bms";
+import { BmsApi, type EditHvacRequest, type HvacDto } from "@/api/bms";
 import {
   AlertCircle,
   CheckCircle2,
@@ -29,8 +31,8 @@ type UpdateHvacModalProps = {
   siteId: string;
   hvacId: string;
   hvac: HvacDto;
-  form: CreateHvacRequest;
-  setForm: Dispatch<SetStateAction<CreateHvacRequest>>;
+  form: EditHvacRequest;
+  setForm: Dispatch<SetStateAction<EditHvacRequest>>;
   onClose: () => void;
   onUpdated: () => void;
 };
@@ -53,14 +55,14 @@ const UpdateHvacModal: FC<UpdateHvacModalProps> = ({
     return (
       !!form.hvacName.trim() &&
       !!form.deviceId.trim() &&
-      !!form.protocol &&
+      !!canonicalProtocol(form.protocol) &&
       !!form.unitType
     );
   }, [form]);
 
-  const setField = <K extends keyof CreateHvacRequest>(
+  const setField = <K extends keyof EditHvacRequest>(
     key: K,
-    value: CreateHvacRequest[K]
+    value: EditHvacRequest[K]
   ) => {
     setForm((prev) => ({ ...prev, [key]: value }));
   };
@@ -68,7 +70,7 @@ const UpdateHvacModal: FC<UpdateHvacModalProps> = ({
   const validate = (): string | null => {
     if (!form.hvacName.trim()) return "HVAC name is required.";
     if (!form.deviceId.trim()) return "Device ID is required.";
-    if (!form.protocol) return "Protocol is required.";
+    if (!canonicalProtocol(form.protocol)) return "Configuration Review Required: select a verified canonical protocol before saving.";
     if (!form.unitType) return "Unit type is required.";
     return null;
   };
@@ -151,6 +153,7 @@ const UpdateHvacModal: FC<UpdateHvacModalProps> = ({
           </BmsModalMessage>
         )}
 
+        {!canonicalProtocol(form.protocol) && <p role="alert">Configuration Review Required: saved protocol {form.protocol || "is missing"}. Verify the transport before explicitly selecting a replacement.</p>}
         <div className="grid grid-cols-1 gap-4">
           <BmsInput
             label="HVAC Name"
@@ -180,14 +183,12 @@ const UpdateHvacModal: FC<UpdateHvacModalProps> = ({
               onChange={(event) =>
                 setField(
                   "protocol",
-                  event.target.value as CreateHvacRequest["protocol"]
+                  event.target.value as EditHvacRequest["protocol"]
                 )
               }
               disabled={saving}
             >
-              <option value="BACNET">BACNET</option>
-              <option value="MODBUS">MODBUS</option>
-              <option value="SIMULATOR">SIMULATOR</option>
+              <HvacProtocolOptions current={form.protocol} />
             </BmsSelect>
 
             <BmsSelect
@@ -196,7 +197,7 @@ const UpdateHvacModal: FC<UpdateHvacModalProps> = ({
               onChange={(event) =>
                 setField(
                   "unitType",
-                  event.target.value as CreateHvacRequest["unitType"]
+                  event.target.value as EditHvacRequest["unitType"]
                 )
               }
               disabled={saving}

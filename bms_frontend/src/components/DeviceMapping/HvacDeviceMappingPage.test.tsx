@@ -1,3 +1,4 @@
+import { HVAC_PROTOCOL_LABELS, type CanonicalHvacProtocol } from "@/utils/hvacProtocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -34,14 +35,14 @@ describe("mapping integration and legacy regression", () => {
   it("opens manufacturer configuration within Configure Points", async () => {
     renderPage(); fireEvent.click(await screen.findByRole("button", { name: /Configure Points/ }));
     await screen.findByText("Manufacturer Point Configuration"); await waitFor(() => expect(HvacManufacturerPointsApi.list).toHaveBeenCalledWith({ tenantId: "t", siteId: "s", hvacId: "h" }));
-    expect(screen.getByDisplayValue("MODBUS_RTU")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("Modbus RTU")).toBeInTheDocument();
   });
   it.each(["MODBUS_RTU", "MODBUS_TCP", "BACNET"])("preserves %s and all seven legacy values", async (protocol) => {
     vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...parent, protocol });
     vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", protocol }]);
     vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([{ externalDeviceId: "d", protocol }] as Awaited<ReturnType<typeof BmsApi.getDiscoveredDevices>>);
     render(<LegacyPanel tenantId="t" siteId="s" mapping={mapping} protocol={protocol} onClose={() => {}} />);
-    await screen.findByDisplayValue(protocol);
+    await screen.findByDisplayValue(HVAC_PROTOCOL_LABELS[protocol as CanonicalHvacProtocol] ?? protocol);
     fireEvent.click(screen.getByRole("button", { name: /Save/i }));
     await waitFor(() => expect(BmsApi.upsertHvacPointMapping).toHaveBeenCalledWith("t", "s", "h", expect.objectContaining({ protocol, ...legacy })));
     expect(BmsApi.createSimulatorPointMappingDefaults).not.toHaveBeenCalled();

@@ -1,4 +1,5 @@
-export type Protocol = 'SIMULATOR' | 'BACNET' | 'MODBUS';
+import type { CanonicalHvacProtocol } from "@/utils/hvacProtocol";
+export type Protocol = CanonicalHvacProtocol;
 
 export interface HvacUnitConfig {
     id?: number;

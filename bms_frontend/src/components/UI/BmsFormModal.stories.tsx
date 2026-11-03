@@ -1,3 +1,4 @@
+import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import {
   AlertCircle,
@@ -213,11 +214,9 @@ export const UpdateHvac: Story = {
                   Protocol
                 </span>
               }
-              defaultValue="MODBUS"
+              defaultValue="MODBUS_TCP"
             >
-              <option value="BACNET">BACNET</option>
-              <option value="MODBUS">MODBUS</option>
-              <option value="SIMULATOR">SIMULATOR</option>
+              <HvacProtocolOptions />
             </BmsSelect>
 
             <BmsSelect label="Unit Type" defaultValue="AHU">

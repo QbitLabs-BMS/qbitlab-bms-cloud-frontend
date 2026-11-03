@@ -1,3 +1,4 @@
+import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { BmsApi, type CreateHvacRequest } from "@/api/bms";
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
@@ -282,9 +283,7 @@ const AddHvacModal: FC<AddHvacModalProps> = ({
                       }
                       disabled={saving}
                     >
-                      <option value="BACNET">BACNET</option>
-                      <option value="MODBUS">MODBUS</option>
-                      <option value="SIMULATOR">SIMULATOR</option>
+                      <HvacProtocolOptions />
                     </BmsSelect>
 
                     <BmsSelect

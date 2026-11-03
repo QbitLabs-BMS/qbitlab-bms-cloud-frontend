@@ -1,3 +1,5 @@
+import { canonicalProtocol } from "@/utils/hvacProtocol";
+import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 import { X, Zap } from "lucide-react";
 
 export type SimulatorHvacFormState = {
@@ -125,9 +127,7 @@ export default function SimulatorHvacFormPanel({
                   onChange={(e) => updateField("protocol", e.target.value)}
                   className="glass-input"
                 >
-                  <option value="SIMULATOR">SIMULATOR</option>
-                  <option value="BACNET">BACNET</option>
-                  <option value="MODBUS">MODBUS</option>
+                  <HvacProtocolOptions current={form.protocol} />
                 </select>
               </Field>
             </div>
@@ -227,11 +227,12 @@ export default function SimulatorHvacFormPanel({
             </div>
           </PanelSection>
 
+          {!canonicalProtocol(form.protocol) && <p role="alert">Configuration Review Required: verify saved protocol {form.protocol || "(missing)"} before selecting a replacement.</p>}
           <div className="flex gap-3 pb-8">
             <button
               type="button"
               onClick={onSubmit}
-              disabled={saving}
+              disabled={saving || !canonicalProtocol(form.protocol)}
               className="flex-1 rounded-2xl bg-cyan-300 px-5 py-3 text-sm font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:bg-cyan-200 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {saving

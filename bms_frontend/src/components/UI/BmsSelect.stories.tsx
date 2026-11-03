@@ -1,3 +1,4 @@
+import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { BmsSelect } from "./BmsSelect";
 
@@ -40,10 +41,7 @@ const meta = {
     children: (
       <>
         <option value="">Select protocol</option>
-        <option value="SIMULATOR">Simulator</option>
-        <option value="BACNET">BACnet</option>
-        <option value="MODBUS_TCP">Modbus TCP</option>
-        <option value="MODBUS_RTU">Modbus RTU</option>
+        <HvacProtocolOptions />
       </>
     ),
   },
@@ -152,10 +150,7 @@ export const AllStates: Story = {
         defaultValue="BACNET"
       >
         <option value="">Select protocol</option>
-        <option value="SIMULATOR">Simulator</option>
-        <option value="BACNET">BACnet</option>
-        <option value="MODBUS_TCP">Modbus TCP</option>
-        <option value="MODBUS_RTU">Modbus RTU</option>
+        <HvacProtocolOptions />
       </BmsSelect>
 
       <BmsSelect
@@ -164,10 +159,7 @@ export const AllStates: Story = {
         defaultValue=""
       >
         <option value="">Select protocol</option>
-        <option value="SIMULATOR">Simulator</option>
-        <option value="BACNET">BACnet</option>
-        <option value="MODBUS_TCP">Modbus TCP</option>
-        <option value="MODBUS_RTU">Modbus RTU</option>
+        <HvacProtocolOptions />
       </BmsSelect>
 
       <BmsSelect

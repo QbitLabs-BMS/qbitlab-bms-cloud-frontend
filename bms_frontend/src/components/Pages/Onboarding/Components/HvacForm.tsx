@@ -1,3 +1,4 @@
+import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Cpu } from "lucide-react";
 import { useForm } from "react-hook-form";
@@ -118,9 +119,7 @@ export default function HvacForm({
             </span>
 
             <BmsSelect disabled={disabled} {...register("protocol")}>
-              <option value="SIMULATOR">SIMULATOR</option>
-              <option value="BACNET">BACnet</option>
-              <option value="MODBUS">Modbus</option>
+              <HvacProtocolOptions />
             </BmsSelect>
 
             {errors.protocol?.message && (

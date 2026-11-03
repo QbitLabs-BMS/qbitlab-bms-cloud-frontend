@@ -1,3 +1,4 @@
+import { HVAC_PROTOCOLS } from "@/utils/hvacProtocol";
 /* eslint-disable react-refresh/only-export-components */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useMemo, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from "react";
@@ -77,7 +78,7 @@ export const hvacSchema = z.object({
     hvacName: z.string().min(2, "HVAC name is required"),
     deviceId: z.string().min(2, "Device ID is required"),
     unitType: z.enum(["AHU", "SPLIT", "VRF", "FAN_COIL", "OTHER"]),
-    protocol: z.enum(["BACNET", "MODBUS", "SIMULATOR"]),
+    protocol: z.enum(HVAC_PROTOCOLS),
     zone: z.string().optional(),
 });
 

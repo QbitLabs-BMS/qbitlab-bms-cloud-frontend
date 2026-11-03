@@ -1,3 +1,4 @@
+import { HVAC_PROTOCOLS, HVAC_PROTOCOL_LABELS } from "@/utils/hvacProtocol";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Cpu, Pencil, Plus, RefreshCw, Save, Trash2, X } from "lucide-react";
 
@@ -10,7 +11,6 @@ import {
   type CreateHvacFaultMappingRequest,
   type HvacFaultComponentType,
   type HvacFaultMappingDto,
-  type HvacFaultProtocol,
   type HvacFaultSeverity,
   type HvacFaultType,
   type UpdateHvacFaultMappingRequest,
@@ -20,7 +20,7 @@ import { cleanOptional, errorMessage, humanize, PROTOCOL_HELP, severityClasses, 
 
 type Props = { tenantId: string; siteId: string; hvacId: string; externalDeviceId?: string };
 type Form = Omit<CreateHvacFaultMappingRequest, "tenantId" | "siteId" | "hvacId">;
-type MappingFilters = { protocol: HvacFaultProtocol | "ALL"; component: HvacFaultComponentType | "ALL"; severity: HvacFaultSeverity | "ALL"; enabled: "ALL" | "ENABLED" | "DISABLED"; search: string };
+type MappingFilters = { protocol: string; component: HvacFaultComponentType | "ALL"; severity: HvacFaultSeverity | "ALL"; enabled: "ALL" | "ENABLED" | "DISABLED"; search: string };
 
 const EMPTY_FILTERS: MappingFilters = { protocol: "ALL", component: "ALL", severity: "ALL", enabled: "ALL", search: "" };
 
@@ -58,7 +58,7 @@ export function HvacFaultMappingPage({ tenantId, siteId, hvacId, externalDeviceI
   useEffect(() => { setForm((p) => ({ ...p, externalDeviceId: p.externalDeviceId || externalDeviceId })); }, [externalDeviceId]);
 
   const protocolError = validateProtocolRef(form.protocol, form.protocolRef);
-  const canCreate = !protocolError && form.externalDeviceId.trim() !== "" && form.componentName.trim() !== "" && form.internalFaultCode.trim() !== "" && form.activeValue.trim() !== "";
+  const canCreate = HVAC_FAULT_PROTOCOLS.includes(form.protocol) && !protocolError && form.externalDeviceId.trim() !== "" && form.componentName.trim() !== "" && form.internalFaultCode.trim() !== "" && form.activeValue.trim() !== "";
 
   const visible = useMemo(() => {
     const needle = filters.search.trim().toLowerCase();
@@ -126,7 +126,10 @@ export function HvacFaultMappingPage({ tenantId, siteId, hvacId, externalDeviceI
 
     <section className="bms-section"><h2 className="text-xl font-bold text-white">Create mapping</h2><div className="mt-5 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
       <BmsInput label="External Device ID" value={form.externalDeviceId} placeholder="Example: ahu-01 or 3001" onChange={(e) => setForm((p) => ({ ...p, externalDeviceId: e.target.value }))} />
-      <BmsSelect label="Protocol" value={form.protocol} onChange={(e) => setForm((p) => ({ ...p, protocol: e.target.value as HvacFaultProtocol, protocolRef: "" }))}>{HVAC_FAULT_PROTOCOLS.map((v) => <option key={v}>{v}</option>)}</BmsSelect>
+      <BmsSelect label="Protocol" value={form.protocol} onChange={(e) => {
+        const protocol = HVAC_FAULT_PROTOCOLS.find(p => p === e.target.value);
+        if (protocol) setForm(p => ({ ...p, protocol, protocolRef: "" }));
+      }}>{HVAC_PROTOCOLS.map((v) => <option key={v} value={v}>{HVAC_PROTOCOL_LABELS[v]}</option>)}</BmsSelect>
       <div><BmsInput label="Protocol Ref" value={form.protocolRef} placeholder={help.example} onChange={(e) => setForm((p) => ({ ...p, protocolRef: e.target.value }))} /><p className={`mt-1 text-xs ${form.protocolRef && protocolError ? "text-rose-300" : "text-slate-500"}`}>{form.protocolRef && protocolError ? protocolError : help.help}</p></div>
       <BmsInput label="Raw Object Name" value={form.rawObjectName ?? ""} placeholder="Example: SUPPLY_FAN_FAIL" onChange={(e) => setForm((p) => ({ ...p, rawObjectName: e.target.value }))} />
       <BmsInput label="Raw Description" value={form.rawDescription ?? ""} placeholder="Description from BMS point list" onChange={(e) => setForm((p) => ({ ...p, rawDescription: e.target.value }))} />
@@ -143,7 +146,7 @@ export function HvacFaultMappingPage({ tenantId, siteId, hvacId, externalDeviceI
     </div><div className="mt-5 flex justify-end"><BmsButton variant="primary" disabled={!canCreate || saving} onClick={() => void createMapping()}><Plus className="h-4 w-4" /> {saving ? "Saving..." : "Create mapping"}</BmsButton></div></section>
 
     <section className="bms-section"><div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
-      <BmsSelect label="Protocol" value={filters.protocol} onChange={(e) => setFilters((p) => ({ ...p, protocol: e.target.value as MappingFilters["protocol"] }))}><option value="ALL">All</option>{HVAC_FAULT_PROTOCOLS.map((v) => <option key={v}>{v}</option>)}</BmsSelect>
+      <BmsSelect label="Protocol" value={filters.protocol} onChange={(e) => setFilters((p) => ({ ...p, protocol: e.target.value as MappingFilters["protocol"] }))}><option value="ALL">All</option>{HVAC_PROTOCOLS.map((v) => <option key={v} value={v}>{HVAC_PROTOCOL_LABELS[v]}</option>)}<option value="MODBUS">MODBUS — legacy</option><option value="BACNET_IP">BACNET_IP — legacy</option></BmsSelect>
       <BmsSelect label="Component" value={filters.component} onChange={(e) => setFilters((p) => ({ ...p, component: e.target.value as MappingFilters["component"] }))}><option value="ALL">All</option>{HVAC_FAULT_COMPONENT_TYPES.map((v) => <option key={v} value={v}>{humanize(v)}</option>)}</BmsSelect>
       <BmsSelect label="Severity" value={filters.severity} onChange={(e) => setFilters((p) => ({ ...p, severity: e.target.value as MappingFilters["severity"] }))}><option value="ALL">All</option>{HVAC_FAULT_SEVERITIES.map((v) => <option key={v}>{v}</option>)}</BmsSelect>
       <BmsSelect label="State" value={filters.enabled} onChange={(e) => setFilters((p) => ({ ...p, enabled: e.target.value as MappingFilters["enabled"] }))}><option value="ALL">All</option><option value="ENABLED">Enabled</option><option value="DISABLED">Disabled</option></BmsSelect>

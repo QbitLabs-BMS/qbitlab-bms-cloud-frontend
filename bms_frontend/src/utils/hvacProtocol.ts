@@ -1,4 +1,8 @@
 export const HVAC_PROTOCOLS = ["SIMULATOR", "BACNET", "MODBUS_TCP", "MODBUS_RTU"] as const;
+export type CanonicalHvacProtocol = (typeof HVAC_PROTOCOLS)[number];
+export const HVAC_PROTOCOL_LABELS: Record<CanonicalHvacProtocol, string> = {
+  SIMULATOR: "Simulator", BACNET: "BACnet/IP", MODBUS_TCP: "Modbus TCP", MODBUS_RTU: "Modbus RTU",
+};
 export function canonicalProtocol(value?: string | null): string | null {
   const protocol = value?.trim().toUpperCase();
   return HVAC_PROTOCOLS.includes(protocol as typeof HVAC_PROTOCOLS[number]) ? protocol! : null;

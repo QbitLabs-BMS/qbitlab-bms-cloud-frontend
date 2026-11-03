@@ -75,7 +75,7 @@ it("Submit successfully and reset form", async () => {
     );
 });
 
-it ("submits when canSubmit is true", async () => {
+it.each(["SIMULATOR", "BACNET", "MODBUS_TCP", "MODBUS_RTU"])("submits unchanged %s when canSubmit is true", async (protocol) => {
 
         const user = userEvent.setup();
 
@@ -88,12 +88,12 @@ it ("submits when canSubmit is true", async () => {
         await user.type(screen.getByLabelText(/unit name/i), "HVAC Unit 1");
         await user.type(screen.getByLabelText(/building/i), "01222");
 
-        await user.selectOptions(screen.getByLabelText(/protocol/i), "MODBUS");
+        await user.selectOptions(screen.getByLabelText(/protocol/i), protocol);
 
         await user.click(screen.getByRole("button", {name: /add hvac/i}));
 
         await waitFor(() => {
-            expect(createHvacConfig).toHaveBeenCalledTimes(1);
+            expect(createHvacConfig).toHaveBeenCalledWith(expect.objectContaining({ protocol }));
         });
 
 });

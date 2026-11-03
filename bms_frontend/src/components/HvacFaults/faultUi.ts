@@ -28,7 +28,7 @@ export function severityClasses(severity: HvacFaultSeverity) {
 export const PROTOCOL_HELP: Record<HvacFaultProtocol, { example: string; help: string }> = {
   SIMULATOR: { example: "fanFault", help: "Supported demo references include fanFault, filterAlarm, compressorFault, sensorFault and vfdFault." },
   BACNET: { example: "binaryInput:9", help: "Use objectType:instance, for example binaryValue:12, multiStateInput:3 or analogInput:20." },
-  MODBUS: { example: "holdingRegister:40021:uint16:bit=3", help: "Use coil/discreteInput/holdingRegister/inputRegister:address:type with optional :bit=n." },
+  MODBUS_TCP: { example: "holdingRegister:40021:uint16:bit=3", help: "Use coil/discreteInput/holdingRegister/inputRegister:address:type with optional :bit=n." },
   MODBUS_RTU: { example: "discreteInput:12:bool", help: "Uses the same reference syntax as Modbus TCP; device connection details remain in the Edge Controller configuration." },
 };
 

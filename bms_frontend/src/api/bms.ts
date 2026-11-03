@@ -1,3 +1,4 @@
+import type { CanonicalHvacProtocol } from "@/utils/hvacProtocol";
 import type { Key } from "react";
 import { api }  from "./http";
 import { BACKEND_URL as API_BASE_URL } from "@/utils/config";
@@ -168,9 +169,11 @@ export type CreateSiteRequest = {
 export type CreateHvacRequest = {
     hvacName: string;
     deviceId: string;
-    protocol: "BACNET" | "MODBUS" | "SIMULATOR";
+    protocol: CanonicalHvacProtocol;
     unitType: "AHU" | "VRF" | "FCU" | "CHILLER" | "OTHER";
 };
+
+export type EditHvacRequest = Omit<CreateHvacRequest, "protocol"> & { protocol: string };
 
 export type CurrentUserDto = {
   keycloakUserId: string;
@@ -380,7 +383,7 @@ export type ReviewMaintenanceNoteRequest = {
 
 // ============= Simulator HVAC Types =============
 
-export type SimulatorHvacProtocol = "SIMULATOR" | "BACNET" | "MODBUS";
+export type SimulatorHvacProtocol = CanonicalHvacProtocol;
 
 export type SimulatorHvacDto = {
   id: string;
@@ -524,7 +527,7 @@ export function isTechnicianOnly(roles: string[] | undefined): boolean {
 
 
 
-export type HvacProtocol = "SIMULATOR" | "BACNET" | "MODBUS" | string;
+export type HvacProtocol = CanonicalHvacProtocol | string;
 
 export type HvacCommandType =
   | "SET_SETPOINT"
@@ -841,7 +844,7 @@ export type OpenAiHvacInsightResponse = {
 
 // ============= HVAC Point Mapping Types =============
 
-export type HvacPointMappingProtocol = "SIMULATOR" | "BACNET" | "MODBUS" | string;
+export type HvacPointMappingProtocol = CanonicalHvacProtocol | string;
 
 export type HvacPointMappingRequest = {
   edgeControllerId?: string | null;
@@ -1266,7 +1269,7 @@ export const BmsApi = {
                 headers: {"Content-Type": "application/json"},
             }),
 
-    updateHvac: async (tenantId: string, siteId: string, hvacId: string, req: CreateHvacRequest) =>
+    updateHvac: async (tenantId: string, siteId: string, hvacId: string, req: EditHvacRequest) =>
             await api<HvacDto>(`/api/update-hvac/${tenantId}/sites/${siteId}/hvacs/${hvacId}`, {
                 method: "PUT",
                 body: JSON.stringify(req),
