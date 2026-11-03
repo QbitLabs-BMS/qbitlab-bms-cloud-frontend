@@ -1,3 +1,4 @@
+import { canonicalProtocol } from "@/utils/hvacProtocol";
 import { useMemo, useState } from "react";
 import { CheckCircle2, Fan, Link2 } from "lucide-react";
 
@@ -14,6 +15,8 @@ type Props = {
   mappings?: HvacDeviceMappingDto[];
   discoveredDevices?: DiscoveredHvacDeviceDto[];
   disabled?: boolean;
+  assignmentErrors?: Record<string, string>;
+  validatingHvacId?: string | null;
   assignmentIssue?: (hvacId: string) => string | null;
   reviewMapping?: (mapping: HvacDeviceMappingDto) => string | null;
   onDropDevice: (hvacId: string, discoveredDeviceId: string) => void;
@@ -25,6 +28,7 @@ export default function LogicalHvacsPanel({
   mappings = [],
   disabled = false,
   assignmentIssue, reviewMapping,
+  assignmentErrors = {}, validatingHvacId = null,
   onDropDevice,
 }: Props) {
   const [hoveredHvacId, setHoveredHvacId] = useState<string | null>(null);
@@ -70,9 +74,10 @@ export default function LogicalHvacsPanel({
           </div>
         ) : (
           hvacs.map((hvac) => {
-            const alreadyMapped = mappedHvacIds.has(hvac.hvacId);
+            const alreadyMapped = mappedHvacIds.has(hvac.hvacId) || hvac.mapped === true;
             const currentMapping = mappingByHvacId.get(hvac.hvacId);
-            const issue = currentMapping ? reviewMapping?.(currentMapping) : assignmentIssue?.(hvac.hvacId);
+            const issue = assignmentErrors[hvac.hvacId] || (currentMapping ? reviewMapping?.(currentMapping) : assignmentIssue?.(hvac.hvacId)) || (!canonicalProtocol(hvac.protocol) ? `Configuration Review Required: logical HVAC protocol ${hvac.protocol || "MISSING"}.` : null);
+            const validating = validatingHvacId === hvac.hvacId;
             const isHovered = hoveredHvacId === hvac.hvacId;
 
             const mappedToLabel =
@@ -83,6 +88,8 @@ export default function LogicalHvacsPanel({
             return (
               <div
                 key={hvac.hvacId}
+                data-hvac-id={hvac.hvacId}
+                aria-busy={validating}
                 className={[
                   "rounded-3xl border p-4 transition",
                   alreadyMapped
@@ -93,7 +100,7 @@ export default function LogicalHvacsPanel({
                   disabled ? "cursor-not-allowed opacity-70" : "",
                 ].join(" ")}
                 onDragOver={(event) => {
-                  if (alreadyMapped || disabled || Boolean(issue)) return;
+                  if (alreadyMapped || disabled) return;
 
                   event.preventDefault();
                   event.dataTransfer.dropEffect = "move";
@@ -109,7 +116,7 @@ export default function LogicalHvacsPanel({
                   );
                 }}
                 onDrop={(event) => {
-                  if (alreadyMapped || disabled || Boolean(issue)) return;
+                  if (alreadyMapped || disabled) return;
 
                   event.preventDefault();
 
@@ -117,8 +124,6 @@ export default function LogicalHvacsPanel({
                     event.dataTransfer.getData("text/plain");
 
                   setHoveredHvacId(null);
-
-                  if (!discoveredDeviceId) return;
 
                   onDropDevice(hvac.hvacId, discoveredDeviceId);
                 }}
@@ -137,6 +142,7 @@ export default function LogicalHvacsPanel({
                       <p className="mt-1 break-all text-xs text-slate-400">
                         HVAC ID: {hvac.hvacId}
                       </p>
+                      <p className="mt-1 text-xs text-slate-300">Protocol: {hvac.protocol || "MISSING"}</p>
                     </div>
                   </div>
 
@@ -147,7 +153,7 @@ export default function LogicalHvacsPanel({
                     </span>
                   ) : (
                     <span className="shrink-0 rounded-full border border-cyan-400/20 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-300">
-                      Ready
+                      {validating ? "Validating" : disabled ? "Busy" : issue ? "Review required" : "Drop to validate"}
                     </span>
                   )}
                 </div>
@@ -163,7 +169,7 @@ export default function LogicalHvacsPanel({
                   </div>
                 ) : (
                   <div className="mt-4 rounded-2xl border border-dashed border-white/10 bg-white/4 px-4 py-3 text-sm text-slate-400">
-                    Drop discovered device here
+                    {validating ? "Checking current device, HVAC and assignment data…" : issue ? "Drop to recheck current configuration. Assignment requires fresh validation." : "Drop discovered device here"}
                   </div>
                 )}
               </div>

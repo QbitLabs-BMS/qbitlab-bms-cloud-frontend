@@ -1,3 +1,4 @@
+import { discoveredDeviceDragId } from "@/utils/hvacDeviceIdentity";
 import { protocolIssue, protocolError } from "@/utils/hvacProtocol";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import {
@@ -29,6 +30,8 @@ const HvacDeviceMappingPage: FC = () => {
   const navigate = useNavigate();
   const { tenantId, siteId } = useParams<{ tenantId: string; siteId: string }>();
 
+  const [assignmentErrors, setAssignmentErrors] = useState<Record<string, string>>({});
+  const [validatingHvacId, setValidatingHvacId] = useState<string | null>(null);
   const [parents, setParents] = useState<Record<string, HvacPointMappingResponse | null>>({});
   const [pointRevision, setPointRevision] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -148,6 +151,8 @@ const HvacDeviceMappingPage: FC = () => {
 
   useEffect(() => {
     setSelectedPointMapping(null);
+    setAssignmentErrors({});
+    setValidatingHvacId(null);
     void loadAll();
     return () => { loadGeneration.current++; };
   }, [loadAll]);
@@ -168,7 +173,7 @@ const HvacDeviceMappingPage: FC = () => {
   const availableDiscoveredDevices = useMemo(() => {
     return discoveredDevices.filter((device) => {
       const externalId = device.externalDeviceId || device.discoveredDeviceId;
-      const dragId = device.discoveredDeviceId || device.externalDeviceId;
+      const dragId = discoveredDeviceDragId(device);
 
       if (!externalId || !dragId) {
         return false;
@@ -196,13 +201,17 @@ const HvacDeviceMappingPage: FC = () => {
     if (parent && (parent.externalDeviceId !== mapping.externalDeviceId || parent.hvacId !== mapping.hvacId || parent.tenantId !== tenantId || parent.siteId !== siteId)) return "Configuration Review Required: saved point mapping device or scope differs from the assignment.";
     return protocolIssue(device?.protocol, hvac?.protocol, parent ? parent.protocol ?? null : undefined);
   };
-  const assignmentIssue = (hvacId: string) => {
-    const device = discoveredDevices.find(d => d.discoveredDeviceId === draggingDeviceId || d.externalDeviceId === draggingDeviceId);
+  const assignmentIssue = (hvacId: string, dragId = draggingDeviceId) => {
+    const device = discoveredDevices.find(d => discoveredDeviceDragId(d) === dragId);
     return protocolIssue(device?.protocol, logicalHvacs.find(h => h.hvacId === hvacId)?.protocol, parents[hvacId] ? parents[hvacId].protocol ?? null : undefined);
   };
 
   const handleStartDrag = (deviceId: string) => {
     setDraggingDeviceId(deviceId);
+    setAssignmentErrors(Object.fromEntries(logicalHvacs.flatMap(hvac => {
+      const issue = assignmentIssue(hvac.hvacId, deviceId);
+      return issue ? [[hvac.hvacId, issue]] : [];
+    })));
   };
 
   const handleEndDrag = () => {
@@ -218,32 +227,43 @@ const HvacDeviceMappingPage: FC = () => {
     const generation = loadGeneration.current;
 
     setSaving(true);
+    setValidatingHvacId(hvacId);
+    setAssignmentErrors(previous => { const next = { ...previous }; delete next[hvacId]; return next; });
     setErrorMessage(null);
     setSuccessMessage(null);
 
     try {
-      const selectedDevice = discoveredDevices.find(
-        (device) =>
-          device.discoveredDeviceId === discoveredDeviceId ||
-          device.externalDeviceId === discoveredDeviceId
-      );
-
-      if (!selectedDevice) {
-        throw new Error(
-          `Selected discovered device was not found. Drag ID: ${discoveredDeviceId}`
-        );
+      const selectedDevices = discoveredDevices.filter(device => discoveredDeviceDragId(device) === discoveredDeviceId);
+      const selectedDevice = selectedDevices[0];
+      if (selectedDevices.length !== 1 || typeof selectedDevice.externalDeviceId !== "string" || !selectedDevice.externalDeviceId.trim()) {
+        throw new Error("Configuration Review Required: selected device identity is missing or ambiguous.");
       }
 
-      // Re-read persisted protocols immediately before assignment; never trust drag-time state.
-      const [freshDevices, freshHvacs, parent] = await Promise.all([
+      // Cached feedback is advisory. Only fresh scoped data can authorize assignment.
+      const [freshDevices, freshHvacs, parent, freshMappings] = await Promise.all([
         BmsApi.getDiscoveredDevices(tenantId, siteId), BmsApi.getHvacsByTenantSite(tenantId, siteId),
         BmsApi.getHvacPointMapping(tenantId, siteId, hvacId).catch((error: any) => { if (error?.status === 404) return null; throw error; }),
+        BmsApi.getHvacMappings(tenantId, siteId),
       ]);
-      const freshDevice = freshDevices.find(d => d.externalDeviceId === selectedDevice.externalDeviceId);
-      const issue = protocolIssue(freshDevice?.protocol, freshHvacs.find(h => h.hvacId === hvacId)?.protocol, parent ? parent.protocol ?? null : undefined);
-      if (issue) throw new Error(issue);
       if (generation !== loadGeneration.current) return;
-      if (parent && (parent.externalDeviceId !== selectedDevice.externalDeviceId || parent.hvacId !== hvacId || parent.tenantId !== tenantId || parent.siteId !== siteId)) throw new Error("Configuration Review Required: saved parent belongs to a different device or scope.");
+      if (![freshDevices, freshHvacs, freshMappings].every(Array.isArray)) throw new Error("Configuration Review Required: malformed assignment validation response.");
+      const devices = freshDevices.filter(d => d && d.externalDeviceId === selectedDevice.externalDeviceId);
+      const hvacs = freshHvacs.filter(h => h && h.hvacId === hvacId);
+      const freshDevice = devices[0], freshHvac = hvacs[0];
+      if (devices.length !== 1 || hvacs.length !== 1) throw new Error("Configuration Review Required: selected device or HVAC is missing or ambiguous in fresh data.");
+      // Discovery carries mandatory scope; HVAC scope is optional in its scoped-list contract.
+      if (freshDevice.tenantId !== tenantId || freshDevice.siteId !== siteId ||
+          (freshHvac.tenantId !== undefined && freshHvac.tenantId !== tenantId) ||
+          (freshHvac.siteId !== undefined && freshHvac.siteId !== siteId) ||
+          (selectedDevice.discoveredDeviceId?.trim() && freshDevice.discoveredDeviceId !== selectedDevice.discoveredDeviceId)) {
+        throw new Error("Configuration Review Required: discovered device or logical HVAC identity/scope changed.");
+      }
+      if (freshMappings.some(m => !m || typeof m.hvacId !== "string" || !m.hvacId.trim() || typeof m.externalDeviceId !== "string" || !m.externalDeviceId.trim() || m.tenantId !== tenantId || m.siteId !== siteId)) throw new Error("Configuration Review Required: malformed or out-of-scope assignment state.");
+      if (freshMappings.some(m => m.hvacId === hvacId || m.externalDeviceId.trim().toLowerCase() === selectedDevice.externalDeviceId.trim().toLowerCase()) || freshHvac.mapped === true) throw new Error("Configuration Review Required: HVAC or discovered device is already mapped. Refresh assignments before retrying.");
+      if (parent !== null && (!parent || typeof parent !== "object" || Array.isArray(parent) || typeof parent.id !== "string" || !parent.id.trim())) throw new Error("Configuration Review Required: malformed saved parent point mapping.");
+      const issue = protocolIssue(freshDevice.protocol, freshHvac.protocol, parent !== null ? parent?.protocol ?? null : undefined);
+      if (issue) throw new Error(`${issue} Discovered: ${freshDevice.protocol ?? "MISSING"}; logical HVAC: ${freshHvac.protocol ?? "MISSING"}; parent: ${parent === null ? "ABSENT" : parent?.protocol ?? "MISSING"}.`);
+      if (parent !== null && (!parent || parent.externalDeviceId !== selectedDevice.externalDeviceId || parent.hvacId !== hvacId || parent.tenantId !== tenantId || parent.siteId !== siteId)) throw new Error("Configuration Review Required: saved parent belongs to a different device or scope.");
       const created = await BmsApi.createHvacMapping(tenantId, siteId, {
         hvacId,
         externalDeviceId: selectedDevice.externalDeviceId,
@@ -283,13 +303,15 @@ const HvacDeviceMappingPage: FC = () => {
 
       await loadAll();
     } catch (error: any) {
-      setErrorMessage(
-        protocolError(error) || error?.message ||
-          "Failed to create HVAC mapping."
-      );
+      if (generation === loadGeneration.current) {
+        const message = protocolError(error) || error?.message || "Failed to create HVAC mapping.";
+        setAssignmentErrors(previous => ({ ...previous, [hvacId]: message }));
+        setErrorMessage(message);
+      }
     } finally {
       assignmentLock.current = false;
       setSaving(false);
+      setValidatingHvacId(null);
       setDraggingDeviceId(null);
 
       window.setTimeout(() => {
@@ -449,6 +471,8 @@ const HvacDeviceMappingPage: FC = () => {
               <LogicalHvacsPanel
                 hvacs={logicalHvacs}
                 assignmentIssue={draggingDeviceId ? assignmentIssue : undefined}
+                assignmentErrors={assignmentErrors}
+                validatingHvacId={validatingHvacId}
                 reviewMapping={reviewMapping}
                 mappedHvacIds={mappedHvacIds}
                 mappings={mappings}

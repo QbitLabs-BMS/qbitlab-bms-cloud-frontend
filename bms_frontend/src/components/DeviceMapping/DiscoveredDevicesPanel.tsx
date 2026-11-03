@@ -1,3 +1,4 @@
+import { discoveredDeviceDragId } from "@/utils/hvacDeviceIdentity";
 import type { DiscoveredHvacDeviceDto } from "@/api/bms";
 import { BmsCard } from "@/components/UI";
 import { Cpu, Move, RadioTower, Wifi, WifiOff } from "lucide-react";
@@ -44,7 +45,7 @@ export default function DiscoveredDevicesPanel({
           </div>
         ) : (
           devices.map((device) => {
-            const dragId = device.discoveredDeviceId;
+            const dragId = discoveredDeviceDragId(device);
             const isDragging = Boolean(dragId) && draggingDeviceId === dragId;
             const isOnline = Boolean(device.online);
 
@@ -84,7 +85,7 @@ export default function DiscoveredDevicesPanel({
                       </h3>
 
                       <p className="mt-1 break-all text-xs text-slate-400">
-                        ID: {device.discoveredDeviceId || "Unavailable"}
+                        ID: {dragId || "Unavailable"}
                       </p>
                     </div>
                   </div>
