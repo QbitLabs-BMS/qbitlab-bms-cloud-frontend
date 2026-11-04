@@ -2,20 +2,38 @@ import { useEffect, useRef, useState, type FC } from "react";
 import type { HvacCurrentState } from "../types/hvac";
 import { Client, type IMessage } from "@stomp/stompjs";
 import SockJS from "sockjs-client";
+import { useParams } from "react-router-dom";
+import { keycloak, onSessionLoss } from "@/keycloak";
 import { BACKEND_URL } from "../utils/config";
 
 
 const WE_ENDPOINT = `${BACKEND_URL}/ws`;
-const TOPIC = "/topic/hvac";
+
 
 const HvacWsTable:FC = () => {
 
+    const { tenantId, siteId } = useParams();
+    const scope = `${tenantId}/${siteId}`;
+    const scopeRef = useRef(scope);
+    scopeRef.current = scope;
     const [data, setData] = useState<HvacCurrentState[]>([]);
     const [connected, setConnected] = useState<boolean>(false);
     const clientRef = useRef<Client | null>(null);
     console.log("HvacWsTable Start");
 
     useEffect(() => {
+        setData([]);
+        setConnected(false);
+        if (!tenantId || !siteId) return;
+        let stopped = false;
+        const valid = () => !stopped && keycloak.authenticated && scopeRef.current === scope;
+        const deny = () => {
+            if (stopped) return;
+            stopped = true;
+            setData([]);
+            setConnected(false);
+            void client.deactivate();
+        };
         const socketFactory = () => new SockJS(WE_ENDPOINT);
 
         const client = new Client({
@@ -23,18 +41,27 @@ const HvacWsTable:FC = () => {
                 webSocketFactory: socketFactory as any,
                 reconnectDelay: 5000, // auto-reconnect delay 5sec
 
-                debug: (msg: string) => {
-                    console.log('[STOMP DEBUG]', msg);
+                debug: () => undefined,
+                beforeConnect: async () => {
+                    client.connectHeaders = {};
+                    try {
+                        if (!valid()) { deny(); return; }
+                        await keycloak.updateToken(30);
+                        if (!valid() || !keycloak.token || keycloak.isTokenExpired(0)) { deny(); return; }
+                        client.connectHeaders = { Authorization: `Bearer ${keycloak.token}` };
+                    } catch { deny(); }
                 },
 
                 onConnect: () => {
+                    if (!valid()) { deny(); return; }
                     setConnected(true);
                     console.log("Connected to WebSocket");
 
-                     client.subscribe(TOPIC, (message: IMessage) => {
+                     client.subscribe(`/topic/tenants/${tenantId}/sites/${siteId}/hvac`, (message: IMessage) => {
+                      if (!valid()) return;
                       try {
                           const body = JSON.parse(message.body) as HvacCurrentState[];
-                          setData(body);
+                          setData(Array.isArray(body) ? body : [body]);
                     
                       } catch (error) {
                           console.error("Error parsing message body:", error);
@@ -48,8 +75,8 @@ const HvacWsTable:FC = () => {
                 },
 
                 onStompError: (frame) => {
-                    console.error("Broker reported error: " + frame.headers["message"]);
-                    console.error("Additional details: " + frame.body);
+                    void frame;
+                    deny();
                 },
 
                 onWebSocketError: (event) => {
@@ -58,15 +85,18 @@ const HvacWsTable:FC = () => {
             
         });
 
+        const removeListener = onSessionLoss(deny);
         client.activate();
         clientRef.current = client;
         return () => {
+            stopped = true;
+            removeListener();
             if (clientRef.current) {
                 clientRef.current.deactivate();
             }
         };
         
-    }, []);
+    }, [tenantId, siteId, scope]);
     console.log("Rendering data:");
     console.log("Connected:", connected);
     return (
@@ -112,7 +142,7 @@ const HvacWsTable:FC = () => {
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-gray-800 bg-gray-950">
-                            {data.map((row) => (
+                            {(keycloak.authenticated ? data : []).map((row) => (
                                 <tr key={row.id}>
                                     <td className="whitespace-nowrap px-4 py-2 text-sm text-gray-100">
                                         {row.unitName}

@@ -22,6 +22,7 @@ import {
 
 import type { HvacCurrentState, HvacSiteDetailsDto } from "../../types/hvac";
 import { api } from "@/api/http";
+import { keycloak, onSessionLoss } from "@/keycloak";
 
 import type { HvacDto } from "@/api/bms";
 import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
@@ -93,6 +94,12 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
+  const scopeRef = useRef({ tenantId, siteId });
+  scopeRef.current = { tenantId, siteId };
+  const generationRef = useRef(0);
+  const blockedRef = useRef(false);
+  const [blocked, setBlocked] = useState(false);
+
   const clientRef = useRef<Client | null>(null);
   const subscriptionRef = useRef<StompSubscription | null>(null);
 
@@ -156,7 +163,10 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
 
   const loadMappedRows = useCallback(
     async (showInitialLoader = false) => {
-      if (!tenantId || !siteId) return;
+      if (!tenantId || !siteId || blockedRef.current || !keycloak.authenticated) return;
+      const generation = generationRef.current;
+      const isCurrent = () => generation === generationRef.current && !blockedRef.current && keycloak.authenticated &&
+        scopeRef.current.tenantId === tenantId && scopeRef.current.siteId === siteId;
 
       try {
         if (showInitialLoader) {
@@ -169,6 +179,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
           `/api/tenants/${tenantId}/sites/${siteId}/hvacs/details`
         );
 
+        if (!isCurrent()) return;
         const mappedRows = Array.isArray(data) ? data : [];
         const mergedRows = mergeMappedRowsWithLiveData(mappedRows);
 
@@ -176,6 +187,17 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
         setRows(mergedRows);
         hasLoadedOnceRef.current = true;
       } catch (err) {
+        if (!isCurrent()) return;
+        if (err && typeof err === "object" && "status" in err &&
+            (err.status === 401 || err.status === 403)) {
+          blockedRef.current = true;
+          setBlocked(true);
+          liveByDeviceIdRef.current.clear();
+          rowsRef.current = [];
+          setRows([]);
+          setSelectedHvac(null);
+          void clientRef.current?.deactivate();
+        }
         setError(
           err instanceof Error
             ? err.message
@@ -187,7 +209,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
           setRows([]);
         }
       } finally {
-        if (showInitialLoader) {
+        if (showInitialLoader && isCurrent()) {
           setLoading(false);
         }
       }
@@ -202,6 +224,8 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
    * is not accidentally shown.
    */
   useEffect(() => {
+    blockedRef.current = false;
+    setBlocked(false);
     hasLoadedOnceRef.current = false;
     liveByDeviceIdRef.current = new Map();
     rowsRef.current = [];
@@ -212,6 +236,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
     setLoading(true);
 
     loadMappedRows(true);
+    return () => { generationRef.current += 1; };
   }, [tenantId, siteId, loadMappedRows]);
 
   /**
@@ -241,6 +266,22 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
   useEffect(() => {
     if (!tenantId || !siteId) return;
 
+    let disposed = false;
+    const isCurrent = () => !disposed && !blockedRef.current && Boolean(keycloak.authenticated) &&
+      scopeRef.current.tenantId === tenantId && scopeRef.current.siteId === siteId;
+    const deny = () => {
+      if (disposed) return;
+      blockedRef.current = true;
+      setBlocked(true);
+      setLoading(false);
+      setError("HVAC telemetry authorization ended. Sign in again or select an authorized site.");
+      liveByDeviceIdRef.current.clear();
+      rowsRef.current = [];
+      setRows([]);
+      setSelectedHvac(null);
+      void client.deactivate();
+    };
+
     const wsEndpoint = resolveSockJsEndpoint();
     const topic = `/topic/tenants/${tenantId}/sites/${siteId}/hvac`;
 
@@ -258,6 +299,18 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
     const client = new Client({
       webSocketFactory: () => new SockJS(wsEndpoint) as unknown as WebSocket,
 
+      beforeConnect: async () => {
+        client.connectHeaders = {};
+        try {
+          if (!isCurrent()) { deny(); return; }
+          await keycloak.updateToken(30);
+          if (!isCurrent()) { void client.deactivate(); return; }
+          if (!keycloak.token || keycloak.isTokenExpired(0)) { deny(); return; }
+          client.connectHeaders = { Authorization: `Bearer ${keycloak.token}` };
+        } catch {
+          deny();
+        }
+      },
       reconnectDelay: 5000,
       heartbeatIncoming: 10000,
       heartbeatOutgoing: 10000,
@@ -269,9 +322,11 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
       debug: () => undefined,
 
       onConnect: () => {
+        if (!isCurrent()) { void client.deactivate(); return; }
         subscriptionRef.current?.unsubscribe();
 
         subscriptionRef.current = client.subscribe(topic, (message: IMessage) => {
+          if (!isCurrent()) return;
           try {
             const parsed = JSON.parse(message.body);
 
@@ -292,6 +347,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
             liveByDeviceIdRef.current = nextLiveMap;
 
             updateRows((currentRows) => {
+              if (!isCurrent()) return [];
               if (!currentRows.length) return currentRows;
 
               return currentRows.map((mappedRow) => {
@@ -328,6 +384,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
              * Keep command panel selected HVAC fresh when live telemetry arrives.
              */
             setSelectedHvac((current: any | null) => {
+              if (!isCurrent()) return null;
               if (!current) return current;
 
               const currentKey = (
@@ -363,8 +420,8 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
       },
 
       onStompError: (frame) => {
-        console.error("[HVAC WS] STOMP error:", frame.headers["message"]);
-        console.error("[HVAC WS] STOMP details:", frame.body);
+        void frame;
+        deny();
       },
 
       onWebSocketError: (event) => {
@@ -380,10 +437,13 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
       },
     });
 
+    const removeSessionListener = onSessionLoss(deny);
     clientRef.current = client;
     client.activate();
 
     return () => {
+      disposed = true;
+      removeSessionListener();
       manuallyClosingRef.current = true;
 
       subscriptionRef.current?.unsubscribe();
@@ -445,6 +505,10 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
       return value;
     }
   };
+
+  if (blocked || !keycloak.authenticated) {
+    return <div role="alert">HVAC telemetry is unavailable. Authorization required.</div>;
+  }
 
   if (loading) {
     return (
