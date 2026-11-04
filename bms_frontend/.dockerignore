@@ -14,7 +14,6 @@ yarn-debug.log
 yarn-error.log
 
 .env.local
-.env.development
 .env.test
 
 README.md

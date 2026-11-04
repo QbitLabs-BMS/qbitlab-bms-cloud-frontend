@@ -3,6 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        VITE_BUILD_MODE: development
     image: qbitlabs-bms-frontend:local
     container_name: qbitlabs-bms-frontend-local
     restart: unless-stopped

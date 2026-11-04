@@ -4,6 +4,7 @@ WORKDIR /app
 
 ARG VITE_API_BASE_URL
 ARG VITE_KEYCLOAK_URL
+ARG VITE_BUILD_MODE=production
 
 ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
 ENV VITE_KEYCLOAK_URL=$VITE_KEYCLOAK_URL
@@ -13,7 +14,7 @@ RUN yarn install --frozen-lockfile
 
 COPY . .
 
-RUN yarn build
+RUN yarn build --mode "$VITE_BUILD_MODE"
 
 
 FROM nginx:1.27-alpine
