@@ -1,3 +1,4 @@
+import BackButton from "@/components/common/BackButton";
 import { discoveredDeviceDragId } from "@/utils/hvacDeviceIdentity";
 import { canonicalProtocol, protocolIssue, protocolError } from "@/utils/hvacProtocol";
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -13,7 +14,6 @@ import { BmsButton, BmsCard } from "@/components/UI";
 import { useCallback, useEffect, useMemo, useRef, useState, type FC } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
-  ArrowLeft,
   RefreshCw,
   Sparkles,
   AlertCircle,
@@ -399,16 +399,9 @@ const HvacDeviceMappingPage: FC = () => {
 
   return (
     <div className="bms-dashboard-bg min-h-screen">
-      <div className="bms-dashboard-shell flex flex-col gap-6 p-6">
+      <div className="mx-auto flex w-full min-w-0 max-w-7xl flex-col gap-6">
         <div>
-          <BmsButton
-            type="button"
-            variant="ghost"
-            onClick={() => navigate(`/admin/tenants/query/${tenantId}/sites`)}
-          >
-            <ArrowLeft className="h-4 w-4" />
-            Back
-          </BmsButton>
+          <BackButton label="Back to Sites" onClick={() => navigate(`/admin/tenants/query/${tenantId}/sites`)} />
         </div>
 
         <BmsCard

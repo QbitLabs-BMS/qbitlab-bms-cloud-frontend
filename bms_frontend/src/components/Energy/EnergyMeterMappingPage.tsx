@@ -1,3 +1,4 @@
+import BackButton from "@/components/common/BackButton";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
@@ -90,8 +91,7 @@ export default function EnergyMeterMappingPage() {
   const resolvedTenantId = tenantId ?? "";
   const resolvedSiteId = siteId ?? "";
 
-  const glassButton =
-  "inline-flex items-center gap-2 rounded-2xl border border-white/10 bg-white/10 px-4 py-2 text-sm font-medium text-slate-100 shadow-lg shadow-black/20 backdrop-blur-xl transition hover:bg-white/15";
+
 
   useEffect(() => {
     if (!resolvedTenantId || !resolvedSiteId) {
@@ -237,16 +237,9 @@ export default function EnergyMeterMappingPage() {
 
   return (
     <PageShell>
-      <main className="relative z-10 px-5 py-6 pb-12 md:px-8 lg:px-10">
+      <main className="relative z-10 pb-12">
         <div className="mb-5">
-          <button
-            type="button"
-            onClick={() => navigate(-1)}
-            className={glassButton}
-          >
-            <ArrowLeft className="h-4 w-4" />
-            Back
-          </button>
+          <BackButton label="Back to Energy Dashboard" onClick={() => navigate(`/admin/tenants/${resolvedTenantId}/sites/${resolvedSiteId}/energy`)} />
     </div>
         <motion.section
           initial={{ opacity: 0, y: 18, scale: 0.99 }}

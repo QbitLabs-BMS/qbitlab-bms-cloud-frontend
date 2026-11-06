@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { BmsApi } from "@/api/bms";
 import HvacsPages from "./HvacsPages";
 
@@ -26,47 +26,44 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-async function showListing() {
-  render(<MemoryRouter initialEntries={[`/admin/tenants/query/${tenantId}/sites/${siteId}/hvacs`]}>
-    <Routes>
+function Location() { const location = useLocation(); return <output data-testid="location">{location.pathname}{location.search}</output>; }
+
+async function showListing(query = "") {
+  render(<MemoryRouter initialEntries={[`/admin/tenants/query/${tenantId}/sites/${siteId}/hvacs${query}`]}>
+    <Location /><Routes>
       <Route path="/admin/tenants/query/:tenantId/sites/:siteId/hvacs" element={<HvacsPages />} />
-      <Route path={`/admin/tenants/${tenantId}/sites/${siteId}/edge-controller`} element={<p>Scoped Edge Controller setup</p>} />
+      <Route path={`/admin/tenants/query/${tenantId}/sites`} element={<p>Scoped Sites parent</p>} />
+      <Route path="*" element={null} />
     </Routes>
   </MemoryRouter>);
   await screen.findByText("HVAC-MO");
 }
 
-describe("HVAC listing Edge Controller navigation", () => {
-  it.each(["ROOT_ADMIN", "ADMIN", "BMS_ADMIN"])("allows authenticated %s and preserves route scope", async (role) => {
+describe("HVAC listing navigation", () => {
+  it.each(["ROOT_ADMIN", "ADMIN", "BMS_ADMIN"])("keeps site-level Edge management out of the HVAC listing for %s", async (role) => {
     auth.roles = [role];
     await showListing();
-    expect(screen.getByRole("heading", { name: "HVAC Units" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Edge Controller" })).toBeNull();
     expect(screen.getByText("SIMULATOR")).toBeVisible();
     expect(screen.getByRole("button", { name: "Edit" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Delete" })).toBeVisible();
-    expect(BmsApi.getHvacsByTenantSite).toHaveBeenCalledExactlyOnceWith(tenantId, siteId);
-    fireEvent.click(screen.getByRole("button", { name: "Edge Controller" }));
-    expect(await screen.findByText("Scoped Edge Controller setup")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Monitoring & Details" })).toBeVisible();
   });
-
-  it.each(["TECHNICIAN", "SITE_MANAGER", "FACILITY_MANAGER", "ROLE_ROOT_ADMIN", "unknown"])(
-    "hides the new button for %s", async (role) => {
-      auth.roles = [role];
-      await showListing();
-      expect(screen.queryByRole("button", { name: "Edge Controller" })).toBeNull();
-      expect(screen.getByText("SIMULATOR")).toBeVisible();
-    },
-  );
-
-  it("hides the button without a recognized realm role", async () => {
+  it("returns to the current tenant's sites on direct entry", async () => {
     await showListing();
-    expect(screen.queryByRole("button", { name: "Edge Controller" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByText("Scoped Sites parent")).toBeInTheDocument();
   });
-
-  it("requires authentication even when all allowed roles are present", async () => {
-    auth.authenticated = false;
-    auth.roles = ["ROOT_ADMIN", "ADMIN", "BMS_ADMIN"];
+  it("identifies the HVAC requested by Details and retains its existing edit action", async () => {
+    await showListing("?hvacId=hvac");
+    expect(screen.getByText("HVAC-MO").closest(".ring-2")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeVisible();
+  });
+  it("links Fault Mapping with all scope parameters and a scoped return", async () => {
     await showListing();
-    expect(screen.queryByRole("button", { name: "Edge Controller" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Fault Mapping" }));
+    const destination = new URL(screen.getByTestId("location").textContent!, "https://test.invalid");
+    expect(destination.pathname).toBe(`/tenants/${tenantId}/sites/${siteId}/hvacs/hvac/fault-mapping`);
+    expect(destination.searchParams.get("returnTo")).toBe(`/admin/tenants/query/${tenantId}/sites/${siteId}/hvacs?hvacId=hvac`);
   });
 });

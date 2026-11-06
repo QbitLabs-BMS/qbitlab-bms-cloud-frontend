@@ -66,7 +66,7 @@ export default function ExistingMappingsPanel({
               {mappings.map((mapping, index) => {
                 const faultMappingUrl = `/tenants/${tenantId}/sites/${siteId}/hvacs/${mapping.hvacId}/fault-mapping?externalDeviceId=${encodeURIComponent(
                   mapping.externalDeviceId
-                )}`;
+                )}&returnTo=${encodeURIComponent(`/admin/tenants/${tenantId}/sites/${siteId}/hvac-device-mapping`)}`;
 
                 return (
                   <tr

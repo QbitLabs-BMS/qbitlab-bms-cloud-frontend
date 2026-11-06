@@ -64,3 +64,34 @@ it('does not authorize an old connection when refresh completes after site switc
  await act(async () => { finish(false); await pending; old.onConnect(); });
  expect(old.connectHeaders).toEqual({}); expect(old.topic).toBe(''); expect(old.deactivate).toHaveBeenCalled();
 });
+
+it('restores Details selection only from an authorized loaded HVAC without changing subscriptions', async () => {
+ const onSelect = vi.fn();
+ const view = render(<HvacWsTable tenantId="t" siteId="s" selectedHvacId="h" onSelectHvac={onSelect} />);
+ await waitFor(() => expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ hvacId: 'h', externalDeviceId: 'hvac-1' })));
+ const client = mocks.clients[0]; await connect(client);
+ expect(client.topic).toBe('/topic/tenants/t/sites/s/hvac');
+ expect(mocks.clients).toHaveLength(1);
+ view.rerender(<HvacWsTable tenantId="t" siteId="s" selectedHvacId="h" onSelectHvac={onSelect} />);
+ expect(onSelect).toHaveBeenCalledTimes(1);
+});
+
+it('does not restore an unknown or out-of-scope HVAC from URL input', async () => {
+ const onSelect = vi.fn();
+ render(<HvacWsTable tenantId="t" siteId="s" selectedHvacId="other" onSelectHvac={onSelect} />);
+ await screen.findByText('Simulator');
+ expect(onSelect).not.toHaveBeenCalled();
+});
+
+it('does not restore old rows under a new site while its request is pending', async () => {
+ const onSelect = vi.fn();
+ const view = render(<HvacWsTable tenantId="t" siteId="old" selectedHvacId="h" onSelectHvac={onSelect} />);
+ await waitFor(() => expect(onSelect).toHaveBeenCalledTimes(1));
+ let resolveNew: any;
+ mocks.api.mockImplementationOnce(() => new Promise(resolve => { resolveNew = resolve; }));
+ view.rerender(<HvacWsTable tenantId="t" siteId="new" selectedHvacId="h" onSelectHvac={onSelect} />);
+ expect(onSelect).toHaveBeenCalledTimes(1);
+ await act(async () => { resolveNew([{ hvacId: 'h', hvacName: 'New Site HVAC', externalDeviceId: 'new-device' }]); });
+ expect(onSelect).toHaveBeenCalledTimes(2);
+ expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ externalDeviceId: 'new-device' }));
+});

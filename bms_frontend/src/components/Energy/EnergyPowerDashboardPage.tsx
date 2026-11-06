@@ -1,5 +1,7 @@
+import BackButton from "@/components/common/BackButton";
+import { hasNavigationRole, sitesParent } from "@/utils/siteNavigation";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   Activity,
   AlertTriangle,
@@ -15,7 +17,6 @@ import {
   Sparkles,
   TrendingUp,
   Zap,
-  ArrowLeft,
 } from "lucide-react";
 import {
   Area,
@@ -148,6 +149,7 @@ function EnergySkeletonCard({ minHeight = "min-h-[220px]" }: { minHeight?: strin
 
 export default function EnergyPowerDashboardPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { tenantId, siteId } = useParams();
 
   const [overview, setOverview] = useState<EnergyOverviewResponse | null>(null);
@@ -155,8 +157,7 @@ export default function EnergyPowerDashboardPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const glassButton =
-  "inline-flex items-center gap-2 rounded-2xl border border-white/10 bg-white/10 px-4 py-2 text-sm font-medium text-slate-100 shadow-lg shadow-black/20 backdrop-blur-xl transition hover:bg-white/15";
+  const parent = sitesParent(tenantId ?? "", location.pathname.startsWith("/admin/"));
 
   const resolvedSiteId = siteId ?? "";
 
@@ -256,13 +257,7 @@ export default function EnergyPowerDashboardPage() {
           <h2 className="text-lg font-semibold">Energy dashboard unavailable</h2>
           <p className="mt-2 text-sm text-rose-100/80">{error}</p>
 
-          <button
-            type="button"
-            onClick={() => navigate("/dashboard")}
-            className="mt-5 rounded-2xl border border-white/10 bg-white/10 px-4 py-2 text-sm text-white transition hover:bg-white/15"
-          >
-            Back to dashboard
-          </button>
+          <div className="mt-5"><BackButton label={parent.label} onClick={() => navigate(parent.path)} /></div>
         </div>
       </div>
     );
@@ -271,15 +266,8 @@ export default function EnergyPowerDashboardPage() {
   return (
     
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      <div className="relative z-20 px-5 pt-6 md:px-8 lg:px-10">
-      <button
-        type="button"
-        onClick={() => navigate(-1)}
-        className={glassButton}
-      >
-        <ArrowLeft className="h-4 w-4" />
-        Back
-      </button>
+      <div className="relative z-20 mb-5">
+      <BackButton label={parent.label} onClick={() => navigate(parent.path)} />
     </div>
       <div className="pointer-events-none fixed inset-0">
         <div className="absolute left-[-10%] top-[-10%] h-80 w-80 rounded-full bg-cyan-500/20 blur-3xl" />
@@ -287,7 +275,7 @@ export default function EnergyPowerDashboardPage() {
         <div className="absolute bottom-[-15%] left-[25%] h-96 w-96 rounded-full bg-emerald-500/10 blur-3xl" />
       </div>
 
-      <main className="relative z-10 px-5 py-6 pb-12 md:px-8 lg:px-10">
+      <main className="relative z-10 pb-12">
         <motion.section
           initial={{ opacity: 0, y: 18, scale: 0.99 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -326,6 +314,7 @@ export default function EnergyPowerDashboardPage() {
                 </p>
               </div>
 
+              {hasNavigationRole("ADMIN", "BMS_ADMIN", "SITE_MANAGER") && (
               <button
                 type="button"
                 onClick={() =>
@@ -338,6 +327,7 @@ export default function EnergyPowerDashboardPage() {
                 <Settings2 className="h-4 w-4" />
                 Meter Mapping
               </button>
+              )}
 
               <button
                 type="button"

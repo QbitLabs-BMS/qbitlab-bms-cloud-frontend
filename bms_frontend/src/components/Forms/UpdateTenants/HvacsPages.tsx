@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { BmsApi, type EditHvacRequest, type HvacDto } from "@/api/bms";
 import { useCallback, useEffect, useState, type FC } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
   Cpu,
@@ -12,8 +12,7 @@ import {
   Wind,
 } from "lucide-react";
 
-import { BmsButton, BmsEntityCard } from "@/components/UI";
-import { keycloak } from "@/keycloak";
+import { BmsEntityCard } from "@/components/UI";
 
 import UpdateHvacModal from "./UpdateHvacModal";
 import ConfirmDeleteHvacModal from "./ConfirmDeleteHvacModal";
@@ -43,8 +42,8 @@ const HvacsPages: FC = () => {
     siteId: string;
   }>();
 
-  const canManageEdgeController = keycloak.authenticated &&
-    ["ROOT_ADMIN", "ADMIN", "BMS_ADMIN"].some((role) => keycloak.hasRealmRole(role));
+  const [searchParams] = useSearchParams();
+  const selectedHvacId = searchParams.get("hvacId");
 
   const [hvacs, setHvacs] = useState<HvacDto[]>([]);
   const [loading, setLoading] = useState(true);
@@ -212,7 +211,7 @@ const HvacsPages: FC = () => {
   }
 
   return (
-    <div className="bms-dashboard-bg bms-dashboard-shell mx-auto w-full max-w-7xl">
+    <div className="mx-auto w-full min-w-0 max-w-7xl">
       <div className="mb-6 space-y-4">
         <BackButton
           onClick={() => nav(`/admin/tenants/query/${tenantId}/sites`)}
@@ -246,15 +245,6 @@ const HvacsPages: FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              {canManageEdgeController && tenantId && siteId && (
-                <BmsButton
-                  variant="secondary"
-                  onClick={() => nav(`/admin/tenants/${tenantId}/sites/${siteId}/edge-controller`)}
-                >
-                  <Cpu className="h-4 w-4" />
-                  Edge Controller
-                </BmsButton>
-              )}
               <div className="rounded-2xl border border-cyan-300/15 bg-slate-900/45 px-4 py-3 text-sm text-slate-300">
                 <span className="font-semibold text-cyan-100">
                   {hvacs.length}
@@ -319,6 +309,7 @@ const HvacsPages: FC = () => {
             return (
               <BmsEntityCard
                 key={hvacId}
+                className={selectedHvacId === hvacId ? "ring-2 ring-cyan-300" : undefined}
                 eyebrow="HVAC"
                 title={hvacName}
                 icon={<Wind className="h-5 w-5" />}
@@ -384,6 +375,11 @@ const HvacsPages: FC = () => {
                 }
                 actions={[
                   {
+                    label: "Monitoring & Details",
+                    variant: "secondary",
+                    onClick: () => nav(`/user/tenants/${tenantId}/sites/${siteId}/hvacs?hvacId=${encodeURIComponent(hvacId)}`),
+                  },
+                  {
                     label: (
                       <>
                         <AlertTriangle className="h-4 w-4" />
@@ -393,7 +389,7 @@ const HvacsPages: FC = () => {
                     variant: "secondary",
                     onClick: () =>
                       nav(
-                        `/tenants/${tenantId}/sites/${siteId}/hvacs/${hvacId}/fault-alarms`
+                        `/tenants/${tenantId}/sites/${siteId}/hvacs/${hvacId}/fault-alarms?returnTo=${encodeURIComponent(`/admin/tenants/query/${tenantId}/sites/${siteId}/hvacs?hvacId=${encodeURIComponent(hvacId)}`)}`
                       ),
                   },
                   {
@@ -407,7 +403,7 @@ const HvacsPages: FC = () => {
                     onClick: () =>
                       nav(
                         `/tenants/${tenantId}/sites/${siteId}/hvacs/${hvacId}/fault-mapping` +
-                          `?externalDeviceId=${encodeURIComponent(getDeviceId(hvac))}`
+                          `?externalDeviceId=${encodeURIComponent(getDeviceId(hvac))}&returnTo=${encodeURIComponent(`/admin/tenants/query/${tenantId}/sites/${siteId}/hvacs?hvacId=${encodeURIComponent(hvacId)}`)}`
                       ),
                   },
                   {

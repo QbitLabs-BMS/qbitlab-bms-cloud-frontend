@@ -1,40 +1,49 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
-import type { ReactNode } from "react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { useEffect, useRef, type ReactNode } from "react";
 import { BmsApi } from "@/api/bms";
 import SiteHvacDetailsPage from "./SiteHvacDetailsPage";
 
-const auth = vi.hoisted(() => ({ authenticated: true, root: false }));
+const auth = vi.hoisted(() => ({ authenticated: true, root: false, roles: [] as string[] }));
 vi.mock("@/keycloak", () => ({ keycloak: {
   get authenticated() { return auth.authenticated; },
-  hasRealmRole: (role: string) => role === "ROOT_ADMIN" && auth.root,
+  hasRealmRole: (role: string) => (role === "ROOT_ADMIN" && auth.root) || auth.roles.includes(role),
 } }));
 vi.mock("@/api/bms", () => ({ BmsApi: { getCurrentUser: vi.fn(), getReadableSiteEdgeAssignment: vi.fn() } }));
 vi.mock("react-intersection-observer", () => ({ useInView: () => ({ ref: () => {}, inView: true }) }));
 vi.mock("framer-motion", () => ({ motion: {
   div: ({ children, className }: { children: ReactNode; className?: string }) => <div className={className}>{children}</div>,
 } }));
-vi.mock("./HvacWsTable", () => ({ default: () => null }));
-vi.mock("@/components/Maintenance/HvacMaintenanceNotesPanel", () => ({ default: () => null }));
-vi.mock("@/components/Hvac/HvacAiInsightPanel", () => ({ default: () => null }));
+vi.mock("./HvacWsTable", () => ({ default: function Table({ onSelectHvac, selectedHvacId }: { onSelectHvac: (hvac: unknown) => void; selectedHvacId?: string }) {
+  const restored = useRef(false);
+  useEffect(() => {
+    if (selectedHvacId === "h" && !restored.current) { restored.current = true; onSelectHvac({ hvacId: "h", unitName: "Selected Unit", externalDeviceId: "device", protocol: "SIMULATOR" }); }
+  }, [selectedHvacId, onSelectHvac]);
+  return <button onClick={() => onSelectHvac({ hvacId: "h", unitName: "Selected Unit", externalDeviceId: "device", protocol: "SIMULATOR" })}>Select test HVAC</button>;
+} }));
+vi.mock("@/components/Maintenance/HvacMaintenanceNotesPanel", () => ({ default: () => <p>Maintenance information</p> }));
+vi.mock("@/components/Hvac/HvacAiInsightPanel", () => ({ default: () => <p>AI insights</p> }));
 
 beforeEach(() => {
-  vi.clearAllMocks(); auth.authenticated = true; auth.root = false;
+  vi.clearAllMocks(); auth.authenticated = true; auth.root = false; auth.roles = [];
   vi.mocked(BmsApi.getReadableSiteEdgeAssignment).mockResolvedValue({
     edgeControllerId: "edge", edgeKey: "key", edgeName: "Edge", siteId: "site",
   } as Awaited<ReturnType<typeof BmsApi.getReadableSiteEdgeAssignment>>);
 });
 afterEach(cleanup);
 
-async function showSite(roles: string[]) {
+function Location() { const location = useLocation(); return <output data-testid="location">{location.pathname}{location.search}</output>; }
+
+async function showSite(roles: string[], query = "") {
   vi.mocked(BmsApi.getCurrentUser).mockResolvedValue({ keycloakUserId: "user", roles });
-  render(<MemoryRouter initialEntries={["/tenants/tenant/sites/site"]}><Routes>
+  render(<MemoryRouter initialEntries={[`/tenants/tenant/sites/site${query}`]}><Location /><Routes>
     <Route path="/tenants/:tenantId/sites/:siteId" element={<SiteHvacDetailsPage />} />
     <Route path="/admin/tenants/tenant/sites/site/edge-controller" element={<p>Scoped edge destination</p>} />
+    <Route path="*" element={null} />
   </Routes></MemoryRouter>);
   // Wait for both asynchronous page loads to settle before checking absence.
-  await screen.findByText("Select an HVAC from the table to view AI insight and maintenance notes.");
+  await screen.findByRole("button", { name: "Select test HVAC" });
   await vi.waitFor(() => expect(screen.queryByText("Loading edge controller assignment...")).toBeNull());
 }
 
@@ -50,6 +59,7 @@ describe("Edge Controller navigation visibility", () => {
   );
 
   it.each(["ADMIN", "BMS_ADMIN", "ROLE_BMS_ADMIN"])("preserves %s visibility", async (role) => {
+    auth.roles = [role.replace(/^ROLE_/, "")];
     await showSite([role]);
     expect(screen.getByRole("button", { name: "Edge Controller" })).toBeVisible();
   });
@@ -60,6 +70,13 @@ describe("Edge Controller navigation visibility", () => {
       expect(screen.queryByRole("button", { name: "Edge Controller" })).toBeNull();
     },
   );
+
+  it("does not use backend ADMIN labels to bypass realm-role navigation checks", async () => {
+    await showSite(["ADMIN"]);
+    expect(screen.queryByRole("button", { name: "Edge Controller" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Continuous Commissioning" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Command Audit" })).toBeNull();
+  });
 
   it("requires authentication for the new ROOT_ADMIN visibility path", async () => {
     auth.root = true; auth.authenticated = false;
@@ -72,5 +89,42 @@ describe("Edge Controller navigation visibility", () => {
     await showSite(["ROOT_ADMIN"]);
     expect(screen.getByRole("button", { name: "Edge Controller" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "Continuous Commissioning" })).toBeNull();
+  });
+});
+
+
+describe("HVAC Details functions and Back navigation", () => {
+  it("uses its Sites parent rather than browser history", async () => {
+    auth.roles = ["TECHNICIAN"];
+    await showSite(["TECHNICIAN"]);
+    fireEvent.click(screen.getByRole("button", { name: "Back to Sites" }));
+    expect(screen.getByTestId("location")).toHaveTextContent("/user/tenants/tenant/sites");
+  });
+  it.each(["ADMIN", "BMS_ADMIN"])("keeps HVAC-specific functions available for %s", async (role) => {
+    auth.roles = [role]; await showSite([role]);
+    fireEvent.click(screen.getByRole("button", { name: "Select test HVAC" }));
+    expect(screen.getByTestId("location")).toHaveTextContent("?hvacId=h");
+    expect(screen.getByRole("button", { name: "Component Faults" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "HVAC Configuration" })).toBeVisible();
+    expect(screen.getByText("Maintenance information")).toBeVisible();
+    expect(screen.getByText("AI insights")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Fault Mapping" }));
+    const url = new URL(screen.getByTestId("location").textContent!, "https://test.invalid");
+    expect(url.pathname).toBe("/tenants/tenant/sites/site/hvacs/h/fault-mapping");
+    expect(url.searchParams.get("externalDeviceId")).toBe("device");
+    expect(url.searchParams.get("returnTo")).toBe("/user/tenants/tenant/sites/site/hvacs?hvacId=h");
+  });
+  it("restores selected Details panels on direct URL entry or remount", async () => {
+    auth.roles = ["BMS_ADMIN"];
+    await showSite(["BMS_ADMIN"], "?hvacId=h");
+    expect(await screen.findByText("Maintenance information")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Fault Mapping" })).toBeVisible();
+  });
+  it("keeps technician faults and monitoring without exposing configuration or mapping", async () => {
+    auth.roles = ["TECHNICIAN"]; await showSite(["TECHNICIAN"]);
+    fireEvent.click(screen.getByRole("button", { name: "Select test HVAC" }));
+    expect(screen.getByRole("button", { name: "Component Faults" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Fault Mapping" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "HVAC Configuration" })).toBeNull();
   });
 });

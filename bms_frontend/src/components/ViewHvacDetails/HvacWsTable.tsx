@@ -90,6 +90,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
 }) => {
   const [rows, setRows] = useState<HvacSiteDetailsDto[]>([]);
   const [selectedHvac, setSelectedHvac] = useState<any | null>(null);
+  const restoredSelectionRef = useRef<string | null>(null);
 
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -465,6 +466,25 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
     window.addEventListener("focus", handleFocus);
     return () => window.removeEventListener("focus", handleFocus);
   }, [loadMappedRows]);
+
+  // Restore Details navigation from already-loaded, authorized rows only.
+  // This does not select a command target or change the telemetry lifecycle.
+  useEffect(() => {
+    if (!selectedHvacId) {
+      restoredSelectionRef.current = null;
+      return;
+    }
+    if (!keycloak.authenticated || blockedRef.current || !onSelectHvac) return;
+    const selectionKey = `${tenantId}/${siteId}/${selectedHvacId}`;
+    if (restoredSelectionRef.current === selectionKey) return;
+    const row = rowsRef.current.find((candidate) => candidate.hvacId === selectedHvacId);
+    if (!row) return;
+    restoredSelectionRef.current = selectionKey;
+    onSelectHvac({
+      ...row,
+      externalDeviceId: resolveExternalDeviceId(row),
+    } as HvacDto);
+  }, [rows, selectedHvacId, onSelectHvac, tenantId, siteId]);
 
   const activeUnits = useMemo(
     () => rows.filter((row) => row.onState).length,

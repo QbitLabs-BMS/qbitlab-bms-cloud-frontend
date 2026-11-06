@@ -1,9 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { useLocation, useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
-  ArrowLeft,
   Fan,
   Sparkles,
   Activity,
@@ -15,7 +14,9 @@ import HvacWsTable from "./HvacWsTable";
 import HvacMaintenanceNotesPanel from "@/components/Maintenance/HvacMaintenanceNotesPanel";
 import HvacAiInsightPanel from "@/components/Hvac/HvacAiInsightPanel";
 import { BmsApi, type CurrentUserDto, type HvacDto } from "@/api/bms";
-import { keycloak } from "@/keycloak";
+import { BmsButton } from "@/components/UI";
+import BackButton from "@/components/common/BackButton";
+import { hasNavigationRole, sitesParent } from "@/utils/siteNavigation";
 
 type LocationState = {
   siteName?: string;
@@ -76,6 +77,8 @@ function normalizeRole(role: string): string {
 export default function SiteHvacDetailsPage() {
   const navigate = useNavigate();
   const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedHvacId = searchParams.get("hvacId") || undefined;
 
   const { tenantId, siteId } = useParams<{
     tenantId: string;
@@ -85,7 +88,20 @@ export default function SiteHvacDetailsPage() {
   const state = location.state as LocationState | null;
   const siteName = state?.siteName || "Selected Site";
 
-  const [selectedHvac, setSelectedHvac] = useState<HvacDto | null>(null);
+  const [selection, setSelection] = useState<{ tenantId?: string; siteId?: string; hvac: HvacDto } | null>(null);
+  const selectedHvac = selection?.tenantId === tenantId && selection?.siteId === siteId &&
+    (!requestedHvacId || selection?.hvac.hvacId === requestedHvacId) ? selection?.hvac ?? null : null;
+
+  function selectHvac(hvac: HvacDto) {
+    setSelection({ tenantId, siteId, hvac });
+    if (hvac.hvacId && hvac.hvacId !== requestedHvacId) {
+      setSearchParams((previous) => {
+        const next = new URLSearchParams(previous);
+        next.set("hvacId", hvac.hvacId);
+        return next;
+      }, { replace: true, state: location.state });
+    }
+  }
   const [currentUser, setCurrentUser] = useState<CurrentUserDto | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -187,16 +203,8 @@ export default function SiteHvacDetailsPage() {
     currentUser?.email ||
     "";
 
-  const canManageEdgeController =
-    (keycloak.authenticated && keycloak.hasRealmRole("ROOT_ADMIN")) ||
-    currentUserRoles.includes("ADMIN") ||
-    currentUserRoles.includes("BMS_ADMIN");
-
-  const canViewContinuousCommissioning =
-    currentUserRoles.includes("ADMIN") ||
-    currentUserRoles.includes("BMS_ADMIN") ||
-    currentUserRoles.includes("SITE_MANAGER") ||
-    currentUserRoles.includes("TECHNICIAN");
+  const canManageEdgeController = hasNavigationRole("ROOT_ADMIN", "ADMIN", "BMS_ADMIN");
+  const canViewContinuousCommissioning = hasNavigationRole("ADMIN", "BMS_ADMIN", "SITE_MANAGER", "TECHNICIAN");
 
   function handleFailureResolved() {
     /*
@@ -217,20 +225,13 @@ export default function SiteHvacDetailsPage() {
   }
 
   return (
-    <div className="min-h-screen w-full min-w-0 max-w-full overflow-x-hidden bg-slate-950 px-3 py-4 sm:px-4 sm:py-5">
+    <div className="mx-auto w-full min-w-0 max-w-7xl">
       <div className="w-full min-w-0 max-w-full space-y-6 overflow-x-hidden">
 
         {/* ================= Back Button ================= */}
 
         <ViewportReveal>
-          <button
-            type="button"
-            onClick={() => navigate(-1)}
-            className="inline-flex items-center gap-2 rounded-2xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm font-medium text-slate-200 backdrop-blur-xl transition hover:bg-white/10 hover:text-white"
-          >
-            <ArrowLeft size={16} />
-            Back
-          </button>
+          <BackButton label={sitesParent(tenantId).label} onClick={() => navigate(sitesParent(tenantId).path)} />
         </ViewportReveal>
 
         {/* ================= Hero ================= */}
@@ -290,6 +291,7 @@ export default function SiteHvacDetailsPage() {
                   </button>
                 )}
 
+                {hasNavigationRole("ADMIN", "BMS_ADMIN", "SITE_MANAGER") && (
                 <button
                   type="button"
                   onClick={() =>
@@ -301,6 +303,7 @@ export default function SiteHvacDetailsPage() {
                 >
                   Command Audit
                 </button>
+                )}
 
                 {canViewContinuousCommissioning && (
                   <button
@@ -361,8 +364,8 @@ export default function SiteHvacDetailsPage() {
                 tenantId={tenantId}
                 siteId={siteId}
                 edgeControllerId={edgeControllerId}
-                onSelectHvac={setSelectedHvac}
-                selectedHvacId={selectedHvac?.hvacId}
+                onSelectHvac={selectHvac}
+                selectedHvacId={requestedHvacId ?? selectedHvac?.hvacId}
               />
             </div>
           </ViewportReveal>
@@ -403,18 +406,25 @@ export default function SiteHvacDetailsPage() {
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    navigate(
-                      `/tenants/${tenantId}/sites/${siteId}/hvacs/${selectedHvac.hvacId}/fault-alarms`
-                    )
-                  }
-                  className="inline-flex items-center gap-2 rounded-2xl border border-amber-300/20 bg-amber-400/10 px-4 py-2.5 text-sm font-medium text-amber-100 transition hover:bg-amber-400/20"
-                >
-                  <AlertTriangle className="h-4 w-4" />
-                  Component Faults
-                </button>
+                <div className="flex flex-wrap items-center gap-3" aria-label="Selected HVAC actions">
+                  {selectedHvac.hvacId && <>
+                    {hasNavigationRole("ADMIN", "BMS_ADMIN", "SITE_MANAGER", "TECHNICIAN") && (
+                      <BmsButton variant="warning" onClick={() => navigate(
+                        `/tenants/${tenantId}/sites/${siteId}/hvacs/${selectedHvac.hvacId}/fault-alarms?returnTo=${encodeURIComponent(`/user/tenants/${tenantId}/sites/${siteId}/hvacs?hvacId=${encodeURIComponent(selectedHvac.hvacId)}`)}`
+                      )}><AlertTriangle className="h-4 w-4" />Component Faults</BmsButton>
+                    )}
+                    {hasNavigationRole("ADMIN", "BMS_ADMIN", "SITE_MANAGER") && (
+                      <BmsButton variant="secondary" onClick={() => navigate(
+                        `/tenants/${tenantId}/sites/${siteId}/hvacs/${selectedHvac.hvacId}/fault-mapping?externalDeviceId=${encodeURIComponent(selectedHvac.externalDeviceId ?? selectedHvac.deviceId ?? "")}&returnTo=${encodeURIComponent(`/user/tenants/${tenantId}/sites/${siteId}/hvacs?hvacId=${encodeURIComponent(selectedHvac.hvacId)}`)}`
+                      )}>Fault Mapping</BmsButton>
+                    )}
+                    {hasNavigationRole("ADMIN", "BMS_ADMIN") && (
+                      <BmsButton variant="secondary" onClick={() => navigate(
+                        `/admin/tenants/query/${tenantId}/sites/${siteId}/hvacs?hvacId=${encodeURIComponent(selectedHvac.hvacId)}`
+                      )}>HVAC Configuration</BmsButton>
+                    )}
+                  </>}
+                </div>
               </div>
             </ViewportReveal>
 

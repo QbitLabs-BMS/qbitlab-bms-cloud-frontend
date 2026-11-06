@@ -1,9 +1,10 @@
+import BackButton from "@/components/common/BackButton";
+import { sitesParent } from "@/utils/siteNavigation";
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   Fan,
-  ArrowLeft,
   Sparkles,
   Map as MapIcon,
   AlertCircle,
@@ -12,7 +13,7 @@ import {
 } from "lucide-react";
 
 import { BmsApi, type FloorPlanDto, type HvacDto } from "@/api/bms";
-import { BmsButton, BmsCard, BmsSelect } from "@/components/UI";
+import { BmsCard, BmsSelect } from "@/components/UI";
 import { useProtectedImageUrl } from "@/hooks/useProtectedImageUrl";
 import { isFailedHvac } from "@/utils/hvac.utils";
 
@@ -210,10 +211,7 @@ export default function UserViewFloorPlan() {
     return (
       <div className="space-y-6">
         <div>
-          <BmsButton type="button" variant="ghost" onClick={() => navigate(-1)}>
-            <ArrowLeft className="h-4 w-4" />
-            Back
-          </BmsButton>
+          <BackButton label={sitesParent(tenantId).label} onClick={() => navigate(sitesParent(tenantId).path)} />
         </div>
 
         <BmsCard variant="section" className="p-6">
@@ -229,10 +227,7 @@ export default function UserViewFloorPlan() {
   return (
     <div className="space-y-6">
       <div>
-        <BmsButton type="button" variant="ghost" onClick={() => navigate(-1)}>
-          <ArrowLeft className="h-4 w-4" />
-          Back
-        </BmsButton>
+        <BackButton label={sitesParent(tenantId).label} onClick={() => navigate(sitesParent(tenantId).path)} />
       </div>
 
       <BmsCard

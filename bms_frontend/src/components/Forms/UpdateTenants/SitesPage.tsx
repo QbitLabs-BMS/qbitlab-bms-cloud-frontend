@@ -15,6 +15,8 @@ import {
   Wind,
 } from "lucide-react";
 
+import { hasNavigationRole } from "@/utils/siteNavigation";
+
 import { BmsEntityCard } from "@/components/UI";
 
 import AddHvacModal from "./AddHvacModal";
@@ -119,7 +121,7 @@ const SitesPage: FC = () => {
   }
 
   return (
-    <div className="bms-dashboard-bg bms-dashboard-shell mx-auto w-full max-w-7xl">
+    <div className="mx-auto w-full min-w-0 max-w-7xl">
       <div className="mb-6 space-y-4">
         <BackButton onClick={() => nav("/admin/update-tenant")} />
 
@@ -229,6 +231,11 @@ const SitesPage: FC = () => {
                 }
                 helperText="AI-ready site workspace"
                 actions={[
+                  ...(tenantId && site.siteId && hasNavigationRole("ROOT_ADMIN", "ADMIN", "BMS_ADMIN") ? [{
+                    label: <><Cpu className="h-4 w-4" />Edge Controller</>,
+                    variant: "secondary" as const,
+                    onClick: () => nav(`/admin/tenants/${tenantId}/sites/${site.siteId}/edge-controller`),
+                  }] : []),
                   {
                     label: (
                       <>

@@ -265,13 +265,13 @@ useEffect(() => {
   return (
     <div className="relative min-h-screen overflow-hidden bg-slate-950 text-slate-100">
       <div className="pointer-events-none absolute inset-0">
-        <BackButton onClick={() => nav("/admin/update-tenant")} />
         <div className="absolute -left-30 -top-30 h-80 w-80 rounded-full bg-cyan-500/20 blur-3xl" />
         <div className="absolute -right-30 top-40 h-96 w-96 rounded-full bg-violet-500/20 blur-3xl" />
         <div className="absolute -bottom-40 left-1/3 h-96 w-96 rounded-full bg-emerald-500/10 blur-3xl" />
       </div>
 
-      <main className="relative mx-auto max-w-7xl space-y-6 p-6">
+      <main className="relative mx-auto w-full min-w-0 max-w-7xl space-y-6">
+        <BackButton label="Back to Sites" onClick={() => nav(`/admin/tenants/query/${tenantId}/sites`)} />
         <section className="overflow-hidden rounded-4xl border border-white/10 bg-white/6 shadow-2xl shadow-cyan-950/30 backdrop-blur-2xl">
           <div className="relative p-6 md:p-8">
             <div className="absolute right-6 top-6 hidden rounded-full border border-cyan-300/20 bg-cyan-300/10 px-4 py-2 text-xs text-cyan-200 md:flex md:items-center md:gap-2">
