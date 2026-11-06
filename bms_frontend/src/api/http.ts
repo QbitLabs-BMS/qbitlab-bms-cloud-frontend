@@ -11,6 +11,7 @@ type ApiOptions = {
   headers?: Record<string, string>;
   auth?: boolean;
   handle403Redirect?: boolean;
+  requireHttps?: boolean;
 };
 
 type ApiError = {
@@ -33,8 +34,17 @@ export async function api<T>(
     headers,
     body,
     handle403Redirect = true,
+    requireHttps = false,
     ...rest
   } = options;
+
+  const url = buildApiUrl(path);
+  if (requireHttps) {
+    const resolvedUrl = new URL(url, window.location.origin);
+    if (resolvedUrl.protocol !== "https:") {
+      throw new Error("Credential issuance requires an HTTPS API endpoint.");
+    }
+  }
 
   if (auth) {
     if (!keycloak) {
@@ -66,15 +76,12 @@ export async function api<T>(
     finalHeaders["Content-Type"] = "application/json";
   }
 
-  const url = buildApiUrl(path);
-
-  console.log("API Request URL:", url);
-
   const res = await fetch(url, {
     ...rest,
     method: rest.method ?? "GET",
     body,
     headers: finalHeaders,
+    ...(requireHttps ? { cache: "no-store", redirect: "error" } as const : {}),
   });
 
   // if (res.status === 401) {

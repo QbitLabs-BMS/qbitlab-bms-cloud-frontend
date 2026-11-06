@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   AlertTriangle,
@@ -21,6 +21,8 @@ import {
   type EdgeRegisterResponse,
 } from "@/api/bms";
 import { BmsButton, BmsCard, BmsInput } from "@/components/UI";
+import { issueEdgeR1Credential, type EdgeR1CredentialResponse } from "@/api/edgeCredentials";
+import { keycloak, onSessionLoss } from "@/keycloak";
 
 type RegisterForm = {
   name: string;
@@ -314,12 +316,15 @@ export default function EdgeControllerSetupPage() {
           <div className="mt-6 grid gap-6 xl:grid-cols-[1fr_1fr]">
             <BmsCard variant="section" className="p-5">
               {edge ? (
-                <ExistingEdgePanel
-                  edge={edge}
-                  saving={saving}
-                  onRotate={handleRotateSecret}
-                  onRevoke={handleRevoke}
-                />
+                <>
+                  <ExistingEdgePanel
+                    edge={edge}
+                    saving={saving}
+                    onRotate={handleRotateSecret}
+                    onRevoke={handleRevoke}
+                  />
+                  <R1CredentialPanel key={`${tenantId}/${siteId}`} tenantId={tenantId} siteId={siteId} />
+                </>
               ) : (
                 <RegisterEdgePanel
                   form={form}
@@ -346,6 +351,90 @@ export default function EdgeControllerSetupPage() {
         )}
       </main>
     </div>
+  );
+}
+
+function R1CredentialPanel({ tenantId, siteId }: { tenantId: string; siteId: string }) {
+  const [credential, setCredential] = useState<EdgeR1CredentialResponse | null>(null);
+  const [pending, setPending] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [sessionValid, setSessionValid] = useState(true);
+  const generation = useRef(0);
+  const busy = useRef(false);
+  const isRoot = sessionValid && keycloak.authenticated && keycloak.hasRealmRole("ROOT_ADMIN");
+
+  useEffect(() => {
+    const unsubscribe = onSessionLoss(() => {
+      generation.current += 1;
+      setCredential(null);
+      setMessage(null);
+      setSessionValid(false);
+    });
+    return () => {
+      generation.current += 1;
+      unsubscribe();
+    };
+  }, []);
+
+  async function issue() {
+    if (!isRoot || busy.current || credential) return;
+    busy.current = true;
+    const current = generation.current;
+    setPending(true);
+    setCredential(null);
+    setMessage(null);
+    try {
+      const response = await issueEdgeR1Credential(tenantId, siteId);
+      if (current !== generation.current) return;
+      if (keycloak.authenticated && keycloak.hasRealmRole("ROOT_ADMIN")) {
+        setCredential(response);
+      }
+    } catch {
+      if (current === generation.current) {
+        setMessage("R1 credential issuance failed. Check HTTPS configuration and backend authorization. Do not retry automatically.");
+      }
+    } finally {
+      if (current === generation.current) {
+        busy.current = false;
+        setPending(false);
+      }
+    }
+  }
+
+  async function copySecret() {
+    if (!isRoot || !credential?.r1Secret) return;
+    const current = generation.current;
+    try {
+      await navigator.clipboard.writeText(credential.r1Secret);
+      if (current === generation.current) setMessage("R1 secret copied. Store it securely.");
+    } catch {
+      if (current === generation.current) setMessage("Copy failed. Copy the displayed R1 secret manually and store it securely.");
+    }
+  }
+
+  if (!isRoot) return null;
+
+  return (
+    <section className="mt-6 space-y-3 border-t border-white/10 pt-5" aria-label="R1 credential provisioning">
+      <h2 className="text-lg font-semibold text-white">R1 credential provisioning</h2>
+      <p className="text-sm text-slate-300">Issue the initial R1 credential over HTTPS. Issuance does not activate DEMO commands or physical HVAC controls.</p>
+      <BmsButton type="button" disabled={pending || credential !== null} onClick={issue}>
+        {pending ? "Issuing R1 credential…" : "Issue R1 credential"}
+      </BmsButton>
+      {credential && <>
+        <p className="text-sm text-slate-300">Epoch: {credential.epoch} · Mode: {credential.mode} · Gate state: {credential.gateState}</p>
+        {credential.r1Secret ? <>
+          <p className="text-sm text-amber-100">This one-time R1 secret is shown only now. Store it securely in your approved secret store before dismissing or leaving this page. It cannot be retrieved here again.</p>
+          <SecretBox label="One-time R1 secret" value={credential.r1Secret} onCopy={copySecret} />
+        </> : <p>No one-time R1 secret was returned. An existing secret cannot be retrieved here.</p>}
+        <BmsButton type="button" onClick={() => {
+          generation.current += 1;
+          setCredential(null);
+          setMessage(null);
+        }}>Dismiss R1 credential</BmsButton>
+      </>}
+      {message && <p role="status">{message}</p>}
+    </section>
   );
 }
 
