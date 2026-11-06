@@ -12,7 +12,8 @@ import {
   Wind,
 } from "lucide-react";
 
-import { BmsEntityCard } from "@/components/UI";
+import { BmsButton, BmsEntityCard } from "@/components/UI";
+import { keycloak } from "@/keycloak";
 
 import UpdateHvacModal from "./UpdateHvacModal";
 import ConfirmDeleteHvacModal from "./ConfirmDeleteHvacModal";
@@ -41,6 +42,9 @@ const HvacsPages: FC = () => {
     tenantId: string;
     siteId: string;
   }>();
+
+  const canManageEdgeController = keycloak.authenticated &&
+    ["ROOT_ADMIN", "ADMIN", "BMS_ADMIN"].some((role) => keycloak.hasRealmRole(role));
 
   const [hvacs, setHvacs] = useState<HvacDto[]>([]);
   const [loading, setLoading] = useState(true);
@@ -241,11 +245,22 @@ const HvacsPages: FC = () => {
               </p>
             </div>
 
-            <div className="rounded-2xl border border-cyan-300/15 bg-slate-900/45 px-4 py-3 text-sm text-slate-300">
-              <span className="font-semibold text-cyan-100">
-                {hvacs.length}
-              </span>{" "}
-              HVAC unit{hvacs.length === 1 ? "" : "s"} registered
+            <div className="flex flex-wrap items-center gap-3">
+              {canManageEdgeController && tenantId && siteId && (
+                <BmsButton
+                  variant="secondary"
+                  onClick={() => nav(`/admin/tenants/${tenantId}/sites/${siteId}/edge-controller`)}
+                >
+                  <Cpu className="h-4 w-4" />
+                  Edge Controller
+                </BmsButton>
+              )}
+              <div className="rounded-2xl border border-cyan-300/15 bg-slate-900/45 px-4 py-3 text-sm text-slate-300">
+                <span className="font-semibold text-cyan-100">
+                  {hvacs.length}
+                </span>{" "}
+                HVAC unit{hvacs.length === 1 ? "" : "s"} registered
+              </div>
             </div>
           </div>
           </div>
