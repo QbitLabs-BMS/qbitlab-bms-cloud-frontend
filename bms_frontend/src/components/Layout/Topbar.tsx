@@ -82,7 +82,9 @@ export default function Topbar() {
     FACILITY_MANAGER: "Facility Manager",
   };
 
-  const roleLabel = roleLabelMap[rawRole] || rawRole;
+  const roleLabel = keycloak.authenticated && keycloak.hasRealmRole("ROOT_ADMIN")
+    ? "Root Admin"
+    : roleLabelMap[rawRole] || rawRole;
 
   async function handleLogout() {
     try {

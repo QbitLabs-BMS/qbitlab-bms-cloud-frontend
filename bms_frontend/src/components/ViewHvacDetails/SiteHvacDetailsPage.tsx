@@ -15,6 +15,7 @@ import HvacWsTable from "./HvacWsTable";
 import HvacMaintenanceNotesPanel from "@/components/Maintenance/HvacMaintenanceNotesPanel";
 import HvacAiInsightPanel from "@/components/Hvac/HvacAiInsightPanel";
 import { BmsApi, type CurrentUserDto, type HvacDto } from "@/api/bms";
+import { keycloak } from "@/keycloak";
 
 type LocationState = {
   siteName?: string;
@@ -187,6 +188,7 @@ export default function SiteHvacDetailsPage() {
     "";
 
   const canManageEdgeController =
+    (keycloak.authenticated && keycloak.hasRealmRole("ROOT_ADMIN")) ||
     currentUserRoles.includes("ADMIN") ||
     currentUserRoles.includes("BMS_ADMIN");
 
