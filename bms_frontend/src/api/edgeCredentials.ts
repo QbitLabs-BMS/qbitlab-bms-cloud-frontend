@@ -4,11 +4,11 @@ import { api } from "./http";
 export type EdgeR1CredentialResponse = {
   edgeControllerId: string;
   edgeKey: string;
-  r1Secret: string | null;
+  r1Secret?: string | null;
   epoch: number;
   mode: string;
   gateState: string;
-  activationId: string | null;
+  activationId?: string | null;
 };
 
 export async function issueEdgeR1Credential(
@@ -27,14 +27,14 @@ export async function issueEdgeR1Credential(
     if (
       !response || typeof response.edgeControllerId !== "string" ||
       typeof response.edgeKey !== "string" ||
-      !(response.r1Secret === null || typeof response.r1Secret === "string") ||
+      !(response.r1Secret === undefined || response.r1Secret === null || typeof response.r1Secret === "string") ||
       !Number.isFinite(response.epoch) || typeof response.mode !== "string" ||
       typeof response.gateState !== "string" ||
-      !(response.activationId === null || typeof response.activationId === "string")
+      !(response.activationId === undefined || response.activationId === null || typeof response.activationId === "string")
     ) {
       throw new Error("Invalid response");
     }
-    return response;
+    return { ...response, r1Secret: response.r1Secret ?? null, activationId: response.activationId ?? null };
   } catch {
     // Never propagate backend response bodies, which may contain a secret.
     throw new Error("R1 credential issuance failed. Check HTTPS configuration and backend authorization. Do not retry automatically.");
