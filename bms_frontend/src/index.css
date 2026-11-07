@@ -321,7 +321,8 @@ button:disabled {
 }
 
 .bms-dashboard-shell {
-  min-height: calc(100vh - 4rem);
+  min-height: 0;
+  scrollbar-gutter: stable;
   padding: 1rem;
 }
 

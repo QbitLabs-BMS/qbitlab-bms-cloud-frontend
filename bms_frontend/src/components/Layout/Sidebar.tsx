@@ -6,9 +6,7 @@ import { useLocation, NavLink } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { ChevronDown } from "lucide-react";
 
-function cn(...classes: Array<string | false | undefined | null>) {
-  return classes.filter(Boolean).join("");
-}
+import { cn } from "@/lib/cn";
 
 function isGroup(item: NavItem): item is NavItem & { children: NavItem[] } {
   return Array.isArray(item.children) && item.children.length > 0;

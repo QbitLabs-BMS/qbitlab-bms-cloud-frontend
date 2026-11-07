@@ -61,7 +61,7 @@ function activeStatus(status?: string | null) {
 }
 
 const PANEL_SAFE_WIDTH =
-  "w-full min-w-0 max-w-[calc(100vw-204px)] overflow-x-hidden";
+  "w-full min-w-0 max-w-full overflow-x-hidden";
 
 export default function HvacCommandPanel({
   tenantId,
@@ -163,7 +163,11 @@ export default function HvacCommandPanel({
     : demoReady ? "ready"
     : demo.state?.gateState === "CLOSED" ? "closed" : "expired";
   // Preserve disabled contrast, but avoid an opacity animation on every safety check.
-  const demoButtonClass = isSimulator ? "transition-none" : "";
+  // Use the same muted treatment for ready and fresh OPEN background checks.
+  // Native disabled and the send guard still block every pending verification.
+  const demoButtonClass = isSimulator
+    ? `transition-none ${demoStatus === "ready" && !loading ? "opacity-75 disabled:opacity-75" : ""}`
+    : "";
   const canSetSetpoint = isSimulator ? demoReady : isAdmin || isSiteManager || isTechnician;
   const canSetOnOff = isSimulator ? demoReady : isAdmin || isSiteManager || isTechnician;
   const generation = useRef(0);
@@ -687,7 +691,7 @@ export default function HvacCommandPanel({
           className={`col-start-1 row-start-1 ${status === demoStatus ? "visible" : "invisible"}`}
         >{message}</p>)}
       </div>}
-      {isSimulator && demo.root && <BmsButton disabled={loading} onClick={() => void demo.refresh()}>Refresh DEMO state</BmsButton>}
+      {isSimulator && demo.root && <div className="mb-4 flex flex-wrap gap-2"><BmsButton disabled={loading} onClick={() => void demo.refresh()}>Refresh DEMO state</BmsButton></div>}
       {!canSendCommand && (
         <BmsCard
           variant="glass"
@@ -698,6 +702,141 @@ export default function HvacCommandPanel({
         </BmsCard>
       )}
 
+      <div className="grid min-w-0 gap-4 lg:grid-cols-2">
+        <BmsCard variant="glass" className="flex min-w-0 flex-col p-4">
+          <h3 className="text-sm font-semibold text-white">Power Control</h3>
+
+          <div className="mt-4 flex min-h-12 flex-wrap items-center gap-2">
+            <BmsButton
+              type="button"
+              style={{ minHeight: "3rem" }}
+              variant="success"
+              className={demoButtonClass}
+              disabled={loading || !canSendCommand || !canSetOnOff}
+              onClick={() => {
+                setOnState(true);
+                sendCommand("SET_ON_OFF", true);
+              }}
+            >
+              Turn On
+            </BmsButton>
+
+            <BmsButton
+              type="button"
+              style={{ minHeight: "3rem" }}
+              variant="danger"
+              className={demoButtonClass}
+              disabled={loading || !canSendCommand || !canSetOnOff}
+              onClick={() => {
+                setOnState(false);
+                sendCommand("SET_ON_OFF", false);
+              }}
+            >
+              Turn Off
+            </BmsButton>
+          </div>
+
+          <p className="mt-2 text-xs text-slate-500">
+            Selected value: {String(onState)}
+          </p>
+        </BmsCard>
+
+        <BmsCard variant="glass" className="flex min-w-0 flex-col p-4">
+          <h3 className="text-sm font-semibold text-white">Setpoint</h3>
+
+          <div className="mt-4 flex min-h-12 min-w-0 items-center gap-2">
+            <BmsInput
+              type="number"
+              value={setpoint}
+              min={MIN_SETPOINT}
+              max={MAX_SETPOINT}
+              step={0.5}
+              onChange={(event) => setSetpoint(Number(event.target.value))}
+              wrapperClassName="min-w-0 flex-1"
+              className="h-12 min-w-0"
+              aria-label="Command setpoint"
+            />
+
+            <BmsButton
+              type="button"
+              style={{ minHeight: "3rem" }}
+              variant="primary"
+              disabled={loading || !canSendCommand || !canSetSetpoint}
+              onClick={() => sendCommand("SET_SETPOINT", Number(setpoint))}
+              className={`shrink-0 ${demoButtonClass}`}
+            >
+              Send
+            </BmsButton>
+          </div>
+
+          <p className="mt-2 text-xs text-slate-500">
+            Backend safety allows setpoint range {MIN_SETPOINT}°C to{" "}
+            {MAX_SETPOINT}°C.
+          </p>
+        </BmsCard>
+
+        <BmsCard variant="glass" className="flex min-w-0 flex-col p-4">
+          <h3 className="text-sm font-semibold text-white">Restart</h3>
+
+          <div className="mt-4 flex min-h-12 flex-wrap items-center gap-2">
+            <BmsButton
+              type="button"
+              style={{ minHeight: "3rem" }}
+              variant="secondary"
+              disabled={loading || !canSendCommand || !canRestart}
+              onClick={() => sendCommand("RESTART_HVAC", null)}
+            >
+              Restart HVAC
+            </BmsButton>
+          </div>
+
+          <p className="mt-2 text-xs text-slate-500">
+            Restart commands expire quickly if the edge controller is offline.
+          </p>
+        </BmsCard>
+
+        <BmsCard variant="glass" className="flex min-w-0 flex-col p-4">
+          <h3 className="text-sm font-semibold text-white">Simulator / Dev</h3>
+
+          <div className="mt-4 flex min-h-12 flex-wrap items-center gap-2">
+            <BmsButton
+              type="button"
+              style={{ minHeight: "3rem" }}
+              variant="danger"
+              disabled={loading || !canSendCommand || !canSimulateFault}
+              onClick={() =>
+                sendCommand("SIMULATE_FAULT", "Manual simulated fault")
+              }
+            >
+              Simulate Fault
+            </BmsButton>
+
+            <BmsButton
+              type="button"
+              style={{ minHeight: "3rem" }}
+              variant="success"
+              disabled={loading || !canSendCommand || !canClearFault}
+              onClick={() => sendCommand("CLEAR_FAULT", null)}
+            >
+              Clear Fault
+            </BmsButton>
+          </div>
+
+          {isProduction && (
+            <p className="mt-2 text-xs text-amber-300">
+              Simulator/dev commands are disabled in production.
+            </p>
+          )}
+
+          {!isAdmin && (
+            <p className="mt-2 text-xs text-amber-300">
+              Simulator fault commands are admin-only.
+            </p>
+          )}
+        </BmsCard>
+      </div>
+
+      <div className="mt-4">
       {statusMessage && (
         <BmsCard
           variant="glass"
@@ -733,130 +872,6 @@ export default function HvacCommandPanel({
         </BmsCard>
       )}
 
-      <div className="grid min-w-0 gap-4 lg:grid-cols-2">
-        <BmsCard variant="glass" className="min-w-0 p-4">
-          <h3 className="text-sm font-semibold text-white">Power Control</h3>
-
-          <div className="mt-4 flex flex-wrap gap-2">
-            <BmsButton
-              type="button"
-              variant="success"
-              className={demoButtonClass}
-              disabled={loading || !canSendCommand || !canSetOnOff}
-              onClick={() => {
-                setOnState(true);
-                sendCommand("SET_ON_OFF", true);
-              }}
-            >
-              Turn On
-            </BmsButton>
-
-            <BmsButton
-              type="button"
-              variant="danger"
-              className={demoButtonClass}
-              disabled={loading || !canSendCommand || !canSetOnOff}
-              onClick={() => {
-                setOnState(false);
-                sendCommand("SET_ON_OFF", false);
-              }}
-            >
-              Turn Off
-            </BmsButton>
-          </div>
-
-          <p className="mt-3 text-xs text-slate-500">
-            Selected value: {String(onState)}
-          </p>
-        </BmsCard>
-
-        <BmsCard variant="glass" className="min-w-0 p-4">
-          <h3 className="text-sm font-semibold text-white">Setpoint</h3>
-
-          <div className="mt-4 flex min-w-0 gap-2">
-            <BmsInput
-              type="number"
-              value={setpoint}
-              min={MIN_SETPOINT}
-              max={MAX_SETPOINT}
-              step={0.5}
-              onChange={(event) => setSetpoint(Number(event.target.value))}
-              className="min-w-0 flex-1"
-            />
-
-            <BmsButton
-              type="button"
-              variant="primary"
-              disabled={loading || !canSendCommand || !canSetSetpoint}
-              onClick={() => sendCommand("SET_SETPOINT", Number(setpoint))}
-              className={`shrink-0 ${demoButtonClass}`}
-            >
-              Send
-            </BmsButton>
-          </div>
-
-          <p className="mt-2 text-xs text-slate-500">
-            Backend safety allows setpoint range {MIN_SETPOINT}°C to{" "}
-            {MAX_SETPOINT}°C.
-          </p>
-        </BmsCard>
-
-        <BmsCard variant="glass" className="min-w-0 p-4">
-          <h3 className="text-sm font-semibold text-white">Restart</h3>
-
-          <div className="mt-4 flex flex-wrap gap-2">
-            <BmsButton
-              type="button"
-              variant="secondary"
-              disabled={loading || !canSendCommand || !canRestart}
-              onClick={() => sendCommand("RESTART_HVAC", null)}
-            >
-              Restart HVAC
-            </BmsButton>
-          </div>
-
-          <p className="mt-2 text-xs text-slate-500">
-            Restart commands expire quickly if the edge controller is offline.
-          </p>
-        </BmsCard>
-
-        <BmsCard variant="glass" className="min-w-0 p-4">
-          <h3 className="text-sm font-semibold text-white">Simulator / Dev</h3>
-
-          <div className="mt-4 flex flex-wrap gap-2">
-            <BmsButton
-              type="button"
-              variant="danger"
-              disabled={loading || !canSendCommand || !canSimulateFault}
-              onClick={() =>
-                sendCommand("SIMULATE_FAULT", "Manual simulated fault")
-              }
-            >
-              Simulate Fault
-            </BmsButton>
-
-            <BmsButton
-              type="button"
-              variant="success"
-              disabled={loading || !canSendCommand || !canClearFault}
-              onClick={() => sendCommand("CLEAR_FAULT", null)}
-            >
-              Clear Fault
-            </BmsButton>
-          </div>
-
-          {isProduction && (
-            <p className="mt-2 text-xs text-amber-300">
-              Simulator/dev commands are disabled in production.
-            </p>
-          )}
-
-          {!isAdmin && (
-            <p className="mt-2 text-xs text-amber-300">
-              Simulator fault commands are admin-only.
-            </p>
-          )}
-        </BmsCard>
       </div>
 
       <BmsCard
@@ -887,7 +902,7 @@ export default function HvacCommandPanel({
           </BmsButton>
         </div>
 
-        <div className="mb-3 flex min-w-0 flex-wrap items-center gap-2">
+        <div role="group" aria-label="Command history filters" className="mb-3 flex min-w-0 flex-wrap items-center gap-2">
           {(["ALL", "ACTIVE", "COMPLETED", "REJECTED", "EXPIRED"] as const).map(
             (filter) => (
               <BmsButton
@@ -895,11 +910,12 @@ export default function HvacCommandPanel({
                 type="button"
                 variant={commandFilter === filter ? "primary" : "ghost"}
                 size="sm"
+                aria-pressed={commandFilter === filter}
                 onClick={() => setCommandFilter(filter)}
-                className="rounded-xl px-3 py-1 text-xs"
+                className="rounded-xl px-3 py-1 text-xs hover:translate-y-0"
               >
                 {filter}
-                <span className="ml-1 opacity-70">
+                <span className="ml-1 inline-block min-w-[3ch] text-center tabular-nums opacity-70">
                   {commandCounts[filter]}
                 </span>
               </BmsButton>
@@ -922,8 +938,9 @@ export default function HvacCommandPanel({
               type="button"
               variant={timeFilter === filter ? "secondary" : "ghost"}
               size="sm"
+              aria-pressed={timeFilter === filter}
               onClick={() => setTimeFilter(filter)}
-              className="rounded-xl px-3 py-1 text-xs"
+              className="rounded-xl px-3 py-1 text-xs hover:translate-y-0"
             >
               {timeFilterLabel(filter)}
             </BmsButton>
@@ -988,7 +1005,7 @@ export default function HvacCommandPanel({
           </div>
         )}
 
-        <div className="max-h-80 w-full min-w-0 max-w-full overflow-x-auto overflow-y-auto rounded-2xl border border-white/10">
+        <div className="h-80 w-full min-w-0 max-w-full overflow-x-auto overflow-y-auto rounded-2xl border border-white/10">
           <table className="w-full min-w-215 table-auto text-left text-sm">
             <thead className="sticky top-0 z-10 bg-slate-900 text-xs uppercase tracking-wide text-slate-400">
               <tr>
@@ -1081,7 +1098,7 @@ export default function HvacCommandPanel({
           </table>
         </div>
 
-        <p className="mt-3 text-xs text-slate-500">
+        <p className="mt-2 text-xs text-slate-500">
           {isTechnicianOnly
             ? "Commands are validated by backend safety rules. This view only shows your own command activity."
             : "Commands are validated by backend safety rules, queued, picked up by the Python edge controller, then completed or failed. Active commands auto-refresh faster."}

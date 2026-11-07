@@ -165,6 +165,7 @@ it.each(["background", "manual"])("keeps controls stable during successful %s ve
     const statusMarkup = status.innerHTML;
     const statusClasses = status.className;
     const classes = power.className;
+    expect(power).toHaveClass("opacity-75", "disabled:opacity-75");
     fireEvent.change(input, { target: { value: "25" } });
     input.focus();
     let finish!: (value: typeof state) => void;
@@ -188,7 +189,12 @@ it.each(["background", "manual"])("keeps controls stable during successful %s ve
       expect(screen.getByText("Verification in progress. Commands are disabled.")).toHaveClass("invisible");
       expect(screen.getByText("Verification in progress. Commands are disabled.")).toHaveAttribute("aria-hidden", "true");
     }
-    expect(power.className).toBe(classes);
+    if (kind === "background") expect(power.className).toBe(classes);
+    else expect(power).not.toHaveClass("disabled:opacity-75");
+    fireEvent.click(power);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(createR1DemoCommand).not.toHaveBeenCalled();
+    expect(BmsApi.createHvacCommand).not.toHaveBeenCalled();
     expect(power).toHaveClass("disabled:opacity-50", "transition-none");
     expect(power).not.toHaveClass("disabled:opacity-100");
     expect(status).toHaveClass("grid");
@@ -208,6 +214,7 @@ it.each(["closed", "failed"])("shows genuine %s verification warnings", async (k
   fireEvent.click(screen.getByRole("button", { name: "Refresh DEMO state" }));
   await waitFor(() => expect(screen.getByRole("status")).toHaveAccessibleName(kind === "closed" ? "DEMO gate is closed. Commands are disabled." : /Verification failed/));
   expect(screen.getByRole("button", { name: "Turn On" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Turn On" })).not.toHaveClass("disabled:opacity-75");
   if (kind === "failed") expect(screen.getByRole("status")).toHaveAccessibleName(/state is unknown/);
 });
 it("initializes drafts when the selected target changes", async () => {
@@ -230,4 +237,35 @@ it("shows expired verification after a stalled poll without enabling commands", 
     expect(screen.getByRole("button", { name: "Turn On" })).toHaveClass("disabled:opacity-50");
     expect(screen.getByRole("status")).toHaveAccessibleName(/Verification expired/);
   } finally { vi.useRealTimers(); }
+});
+
+it("keeps refresh spacing and a shrinkable setpoint wrapper with matching action heights", async () => {
+  await open();
+  const refresh = screen.getByRole("button", { name: "Refresh DEMO state" });
+  expect(refresh.parentElement).toHaveClass("mb-4");
+  const input = screen.getByRole("spinbutton", { name: "Command setpoint" });
+  expect(input.parentElement).toHaveClass("min-w-0", "flex-1");
+  expect(input).toHaveClass("h-12");
+  for (const label of ["Turn On", "Turn Off", "Send", "Restart HVAC", "Simulate Fault", "Clear Fault"]) {
+    expect(screen.getByRole("button", { name: label })).toHaveStyle({ minHeight: "3rem" });
+  }
+});
+
+it("keeps filter geometry and drafts stable across selected history filters", async () => {
+  await open();
+  const input = screen.getByRole("spinbutton", { name: "Command setpoint" });
+  fireEvent.change(input, { target: { value: "25" } });
+  const all = screen.getByRole("button", { name: /^ALL\s*\d/ });
+  const completed = screen.getByRole("button", { name: /^COMPLETED\s*\d/ });
+  expect(all).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(completed);
+  expect(completed).toHaveAttribute("aria-pressed", "true");
+  expect(all).toHaveAttribute("aria-pressed", "false");
+  for (const button of [all, completed]) {
+    expect(button).toHaveClass("hover:translate-y-0", "rounded-xl", "px-3", "py-1", "text-xs");
+    expect(button.querySelector("span")).toHaveClass("tabular-nums", "min-w-[3ch]");
+  }
+  expect(screen.getByRole("table").parentElement).toHaveClass("h-80", "overflow-y-auto");
+  expect(input).toHaveValue(25);
+  expect(screen.getByRole("spinbutton")).toBe(input);
 });
