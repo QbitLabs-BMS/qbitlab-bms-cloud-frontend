@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "./http";
 import { keycloak } from "../keycloak";
-import { issueEdgeR1Credential } from "./edgeCredentials";
+import { issueEdgeR1Credential, rotateEdgeR1Credential } from "./edgeCredentials";
 
 vi.mock("./http", () => ({ api: vi.fn() }));
 vi.mock("../keycloak", () => ({ keycloak: { authenticated: true, hasRealmRole: vi.fn() } }));
@@ -87,5 +87,37 @@ describe("R1 credential issuance", () => {
   it("rejects malformed successful responses", async () => {
     vi.mocked(api).mockResolvedValue({ r1Secret: "secret" });
     await expect(issueEdgeR1Credential("t", "s")).rejects.toThrow("issuance failed");
+  });
+});
+
+
+describe("R1 credential rotation", () => {
+  it("uses only the bodyless HTTPS R1 route and normalizes omitted activationId", async () => {
+    const replacement = { ...response, epoch: 2, mode: "LEGACY", gateState: "CLOSED" };
+    Reflect.deleteProperty(replacement, "activationId");
+    vi.mocked(api).mockResolvedValue(replacement);
+    expect(await rotateEdgeR1Credential("tenant/id", "site/id")).toEqual({ ...replacement, activationId: null });
+    expect(api).toHaveBeenCalledExactlyOnceWith(
+      "/api/admin/tenants/tenant%2Fid/sites/site%2Fid/edge-controller/r1-credential/rotate",
+      { method: "POST", requireHttps: true, handle403Redirect: false },
+    );
+  });
+  it.each(["ADMIN", "BMS_ADMIN", "TECHNICIAN", "FACILITY_MANAGER", "SITE_MANAGER", "unauthenticated"])(
+    "denies %s without a request", async (role) => {
+      keycloak.authenticated = role !== "unauthenticated";
+      vi.mocked(keycloak.hasRealmRole).mockImplementation((name) => name === role);
+      await expect(rotateEdgeR1Credential("t", "s")).rejects.toThrow("ROOT_ADMIN");
+      expect(api).not.toHaveBeenCalled();
+    },
+  );
+  it.each([undefined, null, "", 123])("rejects a missing or invalid replacement secret (%j)", async (secret) => {
+    vi.mocked(api).mockResolvedValue({ ...response, r1Secret: secret });
+    await expect(rotateEdgeR1Credential("t", "s")).rejects.toThrow("Credential state may have changed");
+    expect(api).toHaveBeenCalledTimes(1);
+  });
+  it.each([403, 409, 500])("sanitizes failure %s without retry or issuance fallback", async (status) => {
+    vi.mocked(api).mockRejectedValue({ status, body: response });
+    await expect(rotateEdgeR1Credential("t", "s")).rejects.toThrow(/^R1 credential rotation failed/);
+    expect(api).toHaveBeenCalledTimes(1);
   });
 });

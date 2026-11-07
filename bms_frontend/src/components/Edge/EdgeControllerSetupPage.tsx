@@ -21,7 +21,7 @@ import {
   type EdgeRegisterResponse,
 } from "@/api/bms";
 import { BmsButton, BmsCard, BmsInput } from "@/components/UI";
-import { issueEdgeR1Credential, type EdgeR1CredentialResponse } from "@/api/edgeCredentials";
+import { issueEdgeR1Credential, rotateEdgeR1Credential, type EdgeR1CredentialResponse } from "@/api/edgeCredentials";
 import { keycloak, onSessionLoss } from "@/keycloak";
 
 type RegisterForm = {
@@ -323,7 +323,7 @@ export default function EdgeControllerSetupPage() {
                     onRotate={handleRotateSecret}
                     onRevoke={handleRevoke}
                   />
-                  <R1CredentialPanel key={`${tenantId}/${siteId}`} tenantId={tenantId} siteId={siteId} />
+                  <R1CredentialPanel key={`${tenantId}/${siteId}/${edge.edgeControllerId}`} tenantId={tenantId} siteId={siteId} edge={edge} />
                 </>
               ) : (
                 <RegisterEdgePanel
@@ -354,9 +354,9 @@ export default function EdgeControllerSetupPage() {
   );
 }
 
-function R1CredentialPanel({ tenantId, siteId }: { tenantId: string; siteId: string }) {
+function R1CredentialPanel({ tenantId, siteId, edge }: { tenantId: string; siteId: string; edge: EdgeControllerViewResponse }) {
   const [credential, setCredential] = useState<EdgeR1CredentialResponse | null>(null);
-  const [pending, setPending] = useState(false);
+  const [pending, setPending] = useState<"issue" | "rotate" | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [sessionValid, setSessionValid] = useState(true);
   const generation = useRef(0);
@@ -376,27 +376,30 @@ function R1CredentialPanel({ tenantId, siteId }: { tenantId: string; siteId: str
     };
   }, []);
 
-  async function issue() {
+  async function manageCredential(operation: "issue" | "rotate" = "issue") {
     if (!isRoot || busy.current || credential) return;
+    if (operation === "rotate" && !window.confirm(
+      `Rotate R1 credential for ${edge.name} (${edge.edgeControllerId})? The existing R1 secret will become invalid. Securely install the replacement secret on the Python Edge Controller. R1 command processing and recovery may be interrupted for all sites sharing this controller until its configuration is updated. Legacy telemetry and heartbeat credentials remain unchanged. Rotation does not enable DEMO or physical HVAC command execution; physical controls remain OFF / NO-GO.`
+    )) return;
     busy.current = true;
     const current = generation.current;
-    setPending(true);
+    setPending(operation);
     setCredential(null);
     setMessage(null);
     try {
-      const response = await issueEdgeR1Credential(tenantId, siteId);
+      const response = await (operation === "rotate" ? rotateEdgeR1Credential : issueEdgeR1Credential)(tenantId, siteId);
       if (current !== generation.current) return;
       if (keycloak.authenticated && keycloak.hasRealmRole("ROOT_ADMIN")) {
         setCredential(response);
       }
     } catch {
       if (current === generation.current) {
-        setMessage("R1 credential issuance failed. Check HTTPS configuration and backend authorization. Do not retry automatically.");
+        setMessage(`R1 credential ${operation === "rotate" ? "rotation" : "issuance"} failed. Credential state may have changed, or lifecycle eligibility may have prevented the operation. Do not retry blindly or switch actions automatically. Verify state with an authorized administrator.`);
       }
     } finally {
       if (current === generation.current) {
         busy.current = false;
-        setPending(false);
+        setPending(null);
       }
     }
   }
@@ -416,15 +419,21 @@ function R1CredentialPanel({ tenantId, siteId }: { tenantId: string; siteId: str
 
   return (
     <section className="mt-6 space-y-3 border-t border-white/10 pt-5" aria-label="R1 credential provisioning">
-      <h2 className="text-lg font-semibold text-white">R1 credential provisioning</h2>
+      <h2 className="text-lg font-semibold text-white">R1 credential management</h2>
+      <p className="text-sm text-slate-300">Assigned Edge Controller: {edge.name} ({edge.edgeControllerId})</p>
+      <p className="text-sm text-slate-300">Credential status is unavailable here. Issue only for initial provisioning; rotate only an existing eligible credential. The backend validates eligibility.</p>
+      <p className="text-sm text-amber-100">This controller may serve multiple sites. Rotation invalidates its existing R1 secret and may interrupt R1 command processing and recovery across shared sites until the replacement is installed. Legacy telemetry and heartbeat credentials remain unchanged.</p>
       <p className="text-sm text-slate-300">Issue the initial R1 credential over HTTPS. Issuance does not activate DEMO commands or physical HVAC controls.</p>
-      <BmsButton type="button" disabled={pending || credential !== null} onClick={issue}>
-        {pending ? "Issuing R1 credential…" : "Issue R1 credential"}
+      <BmsButton type="button" disabled={pending !== null || credential !== null} onClick={() => void manageCredential()}>
+        {pending === "issue" ? "Issuing R1 credential…" : "Issue R1 credential"}
+      </BmsButton>
+      <BmsButton type="button" disabled={pending !== null || credential !== null} onClick={() => void manageCredential("rotate")}>
+        {pending === "rotate" ? "Rotating R1 credential…" : "Rotate R1 Credential"}
       </BmsButton>
       {credential && <>
         <p className="text-sm text-slate-300">Epoch: {credential.epoch} · Mode: {credential.mode} · Gate state: {credential.gateState}</p>
         {credential.r1Secret ? <>
-          <p className="text-sm text-amber-100">This one-time R1 secret is shown only now. Store it securely in your approved secret store before dismissing or leaving this page. It cannot be retrieved here again.</p>
+          <p className="text-sm text-amber-100">This one-time R1 secret is shown only now. Store it securely in your approved secret store and securely install it on the Python Edge Controller before dismissing or leaving this page. It cannot be retrieved here again.</p>
           <SecretBox label="One-time R1 secret" value={credential.r1Secret} onCopy={copySecret} />
         </> : <p>No one-time R1 secret was returned. An existing secret cannot be retrieved here.</p>}
         <BmsButton type="button" onClick={() => {
@@ -585,7 +594,7 @@ function ExistingEdgePanel({
           className="justify-center py-3"
         >
           <RotateCw className="h-4 w-4" />
-          Rotate Secret
+          Rotate Edge Secret
         </BmsButton>
 
         <BmsButton

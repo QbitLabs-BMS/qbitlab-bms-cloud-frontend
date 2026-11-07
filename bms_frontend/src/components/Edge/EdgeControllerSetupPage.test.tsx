@@ -1,8 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { BmsApi } from "@/api/bms";
-import { issueEdgeR1Credential } from "@/api/edgeCredentials";
+import { issueEdgeR1Credential, rotateEdgeR1Credential } from "@/api/edgeCredentials";
 import Page from "./EdgeControllerSetupPage";
 
 const session = vi.hoisted(() => ({ root: true, authenticated: true, listeners: new Set<() => void>() }));
@@ -10,7 +10,7 @@ vi.mock("@/keycloak", () => ({
   keycloak: { get authenticated() { return session.authenticated; }, hasRealmRole: (role: string) => session.root && role === "ROOT_ADMIN" },
   onSessionLoss: (listener: () => void) => { session.listeners.add(listener); return () => { session.listeners.delete(listener); }; },
 }));
-vi.mock("@/api/edgeCredentials", () => ({ issueEdgeR1Credential: vi.fn() }));
+vi.mock("@/api/edgeCredentials", () => ({ issueEdgeR1Credential: vi.fn(), rotateEdgeR1Credential: vi.fn() }));
 vi.mock("@/api/bms", () => ({ BmsApi: {
   getSiteEdgeController: vi.fn(), registerSiteEdgeController: vi.fn(),
   rotateSiteEdgeSecret: vi.fn(), revokeSiteEdgeController: vi.fn(),
@@ -23,14 +23,21 @@ beforeEach(() => {
   session.authenticated = true;
   vi.mocked(BmsApi.getSiteEdgeController).mockResolvedValue({ edgeControllerId: "edge", edgeKey: "key", name: "Existing edge", status: "OFFLINE" } as Awaited<ReturnType<typeof BmsApi.getSiteEdgeController>>);
   vi.mocked(issueEdgeR1Credential).mockResolvedValue(credential);
+  vi.mocked(rotateEdgeR1Credential).mockResolvedValue({ ...credential, epoch: 2 });
+  vi.spyOn(window, "confirm").mockReturnValue(true);
   copy.mockResolvedValue(undefined);
   vi.stubGlobal("navigator", { clipboard: { writeText: copy } });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
+function ScopeSwitch() {
+  const navigate = useNavigate();
+  return <button onClick={() => navigate("/tenants/t/sites/other")}>Change site</button>;
+}
+
 async function openPage() {
   const view = render(<MemoryRouter initialEntries={["/tenants/t/sites/s"]}><Routes>
-    <Route path="/tenants/:tenantId/sites/:siteId" element={<Page />} />
+    <Route path="/tenants/:tenantId/sites/:siteId" element={<><ScopeSwitch /><Page /></>} />
   </Routes></MemoryRouter>);
   await screen.findByText("Existing edge");
   return view;
@@ -41,7 +48,7 @@ describe("ROOT_ADMIN R1 provisioning", () => {
     session.root = false;
     await openPage();
     expect(screen.queryByRole("button", { name: "Issue R1 credential" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Rotate Secret" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Rotate Edge Secret" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Revoke" })).toBeVisible();
     expect(issueEdgeR1Credential).not.toHaveBeenCalled();
   });
@@ -126,5 +133,82 @@ describe("ROOT_ADMIN R1 provisioning", () => {
     fireEvent.click(screen.getByRole("button", { name: "Issue R1 credential" }));
     await screen.findByText(/No one-time R1 secret was returned/);
     expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+  });
+});
+
+
+describe("R1 rotation management", () => {
+  it("requires confirmation identifying the assigned shared controller", async () => {
+    vi.mocked(window.confirm).mockReturnValue(false);
+    await openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Rotate R1 Credential" }));
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("Existing edge (edge)"));
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("all sites sharing this controller"));
+    expect(rotateEdgeR1Credential).not.toHaveBeenCalled();
+    expect(BmsApi.rotateSiteEdgeSecret).not.toHaveBeenCalled();
+  });
+  it("shows, copies and dismisses a confirmed replacement without storage or legacy rotation", async () => {
+    const storage = vi.spyOn(Storage.prototype, "setItem");
+    await openPage();
+    expect(screen.queryByText(credential.r1Secret)).toBeNull();
+    expect(screen.getByText(/Credential status is unavailable/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Rotate R1 Credential" }));
+    await screen.findByText(credential.r1Secret);
+    expect(rotateEdgeR1Credential).toHaveBeenCalledExactlyOnceWith("t", "s");
+    expect(issueEdgeR1Credential).not.toHaveBeenCalled();
+    expect(BmsApi.rotateSiteEdgeSecret).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(copy).toHaveBeenCalledWith(credential.r1Secret));
+    expect(storage).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss R1 credential" }));
+    expect(screen.queryByText(credential.r1Secret)).toBeNull();
+  });
+  it.each(["non-root", "unauthenticated"])("hides both R1 actions for %s", async (state) => {
+    session.root = state !== "non-root";
+    session.authenticated = state !== "unauthenticated";
+    await openPage();
+    expect(screen.queryByRole("button", { name: "Rotate R1 Credential" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Issue R1 credential" })).toBeNull();
+    expect(rotateEdgeR1Credential).not.toHaveBeenCalled();
+  });
+  it("sanitizes ambiguous failures without retry or fallback", async () => {
+    vi.mocked(rotateEdgeR1Credential).mockRejectedValue(new Error(credential.r1Secret));
+    await openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Rotate R1 Credential" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Credential state may have changed");
+    expect(screen.queryByText(credential.r1Secret)).toBeNull();
+    expect(rotateEdgeR1Credential).toHaveBeenCalledTimes(1);
+    expect(issueEdgeR1Credential).not.toHaveBeenCalled();
+  });
+  it.each(["scope", "session", "unmount", "role"])("blocks duplicates and stale rotation completion after %s change", async (change) => {
+    let resolve!: (value: typeof credential) => void;
+    vi.mocked(rotateEdgeR1Credential).mockReturnValue(new Promise((done) => { resolve = done; }));
+    const view = await openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Rotate R1 Credential" }));
+    fireEvent.click(screen.getByRole("button", { name: "Rotating R1 credential…" }));
+    expect(rotateEdgeR1Credential).toHaveBeenCalledTimes(1);
+    if (change === "scope") fireEvent.click(screen.getByRole("button", { name: "Change site" }));
+    if (change === "session") act(() => session.listeners.forEach((listener) => listener()));
+    if (change === "unmount") view.unmount();
+    if (change === "role") session.root = false;
+    await act(async () => resolve(credential));
+    expect(screen.queryByText(credential.r1Secret)).toBeNull();
+  });
+  it.each(["scope", "session"])("clears a displayed replacement on %s change", async (change) => {
+    await openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Rotate R1 Credential" }));
+    await screen.findByText(credential.r1Secret);
+    if (change === "scope") fireEvent.click(screen.getByRole("button", { name: "Change site" }));
+    else act(() => session.listeners.forEach((listener) => listener()));
+    await waitFor(() => expect(screen.queryByText(credential.r1Secret)).toBeNull());
+  });
+  it("keeps legacy rotation on its existing API and response flow", async () => {
+    vi.mocked(BmsApi.rotateSiteEdgeSecret).mockResolvedValue({ edgeControllerId: "edge", edgeKey: "key", edgeSecret: "legacy-test-secret", configYaml: "test-config" });
+    await openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Rotate Edge Secret" }));
+    await screen.findByText("legacy-test-secret");
+    expect(BmsApi.rotateSiteEdgeSecret).toHaveBeenCalledExactlyOnceWith("t", "s");
+    expect(rotateEdgeR1Credential).not.toHaveBeenCalled();
+    expect(issueEdgeR1Credential).not.toHaveBeenCalled();
   });
 });
