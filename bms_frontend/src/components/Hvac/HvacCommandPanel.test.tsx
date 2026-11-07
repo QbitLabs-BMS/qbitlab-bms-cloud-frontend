@@ -3,6 +3,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BmsApi } from "@/api/bms";
 import { createR1DemoCommand, requestR1State } from "@/api/r1Demo";
 import Panel from "./HvacCommandPanel";
+import HvacWsTable from "@/components/ViewHvacDetails/HvacWsTable";
+const telemetry = vi.hoisted(() => ({ clients: [] as any[], api: vi.fn() }));
+vi.mock("@/api/http", () => ({ api: telemetry.api }));
+vi.mock("sockjs-client", () => ({ default: class {} }));
+vi.mock("@stomp/stompjs", () => ({ Client: class {
+  callback: any;
+  constructor(options: any) { Object.assign(this, options); telemetry.clients.push(this); }
+  activate = vi.fn();
+  deactivate = vi.fn();
+  subscribe(_topic: string, callback: any) { this.callback = callback; return { unsubscribe: vi.fn() }; }
+} }));
 const session = vi.hoisted(() => ({ root: true, authenticated: true, listeners: new Set<() => void>() }));
 vi.mock("@/keycloak", () => ({ keycloak: { get authenticated() { return session.authenticated; }, hasRealmRole: () => session.root }, onSessionLoss: (listener: () => void) => { session.listeners.add(listener); return () => session.listeners.delete(listener); } }));
 vi.mock("@/api/r1Demo", async (original) => ({ ...await original<typeof import("@/api/r1Demo")>(), requestR1State: vi.fn(), createR1DemoCommand: vi.fn() }));
@@ -111,4 +122,52 @@ describe("R1 Simulator routing", () => {
     await act(async () => resolve({ commandId: id, activationId, executionDeadlineUtc: "2026-11-07T00:00:00Z", status: "PENDING" }));
   });
 
+});
+
+it("keeps DEMO controls mounted and drafts intact while WebSocket readings change", async () => {
+  telemetry.clients.length = 0;
+  telemetry.api.mockResolvedValue([{ ...props.selectedHvac, unitName: "Demo HVAC", temperature: 20, setpoint: 22, onState: true }]);
+  render(<HvacWsTable tenantId="t" siteId="s" edgeControllerId={id} />);
+  fireEvent.click(await screen.findByText("Demo HVAC"));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Turn On" })).toBeEnabled());
+  const input = screen.getByRole("spinbutton");
+  const refresh = screen.getByRole("button", { name: "Refresh DEMO state" });
+  fireEvent.change(input, { target: { value: "25" } });
+  input.focus();
+  const stateCalls = vi.mocked(requestR1State).mock.calls.length;
+  const historyCalls = vi.mocked(BmsApi.listHvacCommands).mock.calls.length;
+  const client = telemetry.clients[0];
+  act(() => client.onConnect());
+  for (const temperature of [26, 27]) {
+    act(() => client.callback({ body: JSON.stringify({ deviceId: "device", temperature, setpoint: 19, onState: false }) }));
+    expect(screen.getByText(`${temperature}.00`)).toBeInTheDocument();
+    expect(screen.getByRole("spinbutton")).toBe(input);
+    expect(input).toHaveValue(25);
+    expect(input).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Refresh DEMO state" })).toBe(refresh);
+    expect(screen.getByText("Selected value: true")).toBeInTheDocument();
+  }
+  expect(requestR1State).toHaveBeenCalledTimes(stateCalls);
+  expect(BmsApi.listHvacCommands).toHaveBeenCalledTimes(historyCalls);
+  expect(telemetry.api).toHaveBeenCalledTimes(1);
+  expect(telemetry.clients).toHaveLength(1);
+});
+it("reserves warning space while DEMO safety refresh is pending", async () => {
+  await open();
+  const refresh = screen.getByRole("button", { name: "Refresh DEMO state" });
+  const warning = screen.getByText(/R1 DEMO commands are disabled/);
+  expect(warning).toHaveClass("invisible");
+  vi.mocked(requestR1State).mockReturnValue(new Promise(() => {}));
+  fireEvent.click(refresh);
+  expect(screen.getByRole("status")).toBe(warning);
+  expect(warning).not.toHaveClass("invisible");
+  expect(screen.getByRole("button", { name: "Refresh DEMO state" })).toBe(refresh);
+  expect(screen.getByRole("button", { name: "Turn On" })).toBeDisabled();
+});
+it("initializes drafts when the selected target changes", async () => {
+  const view = await open();
+  fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "25" } });
+  view.rerender(<Panel {...props} selectedHvac={{ ...props.selectedHvac, hvacId: activationId, setpoint: 18, onState: false }} />);
+  expect(screen.getByRole("spinbutton")).toHaveValue(18);
+  expect(screen.getByText("Selected value: false")).toBeInTheDocument();
 });

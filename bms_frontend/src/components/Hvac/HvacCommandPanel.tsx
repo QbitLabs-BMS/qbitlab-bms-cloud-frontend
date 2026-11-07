@@ -265,16 +265,19 @@ export default function HvacCommandPanel({
     return tableHasActiveCommand || bannerHasActiveCommand;
   }, [recentCommands, lastCommand?.status]);
 
+  // Seed command drafts on target changes only; live readings must not overwrite edits.
   useEffect(() => {
     if (!selectedHvac) return;
 
     setOnState(selectedHvac.onState ?? true);
     setSetpoint(Number(selectedHvac.setpoint ?? 22));
   }, [
+    tenantId,
+    siteId,
+    edgeControllerId,
     selectedHvac?.hvacId,
     selectedHvac?.externalDeviceId,
-    selectedHvac?.onState,
-    selectedHvac?.setpoint,
+    selectedHvac?.protocol,
   ]);
 
   useEffect(() => {
@@ -657,7 +660,8 @@ export default function HvacCommandPanel({
         </BmsCard>
       </div>
 
-      {isSimulator && !demoReady && <p role="status" className="mb-4 text-amber-100">R1 DEMO commands are disabled. ROOT_ADMIN and a confirmed current DEMO/OPEN activation are required. {demo.error}</p>}
+      {/* Reserve the warning space while ready so safety refreshes do not shift controls. */}
+      {isSimulator && <p role={demoReady ? undefined : "status"} aria-hidden={demoReady} className={`mb-4 text-amber-100${demoReady ? " invisible" : ""}`}>R1 DEMO commands are disabled. ROOT_ADMIN and a confirmed current DEMO/OPEN activation are required. {demo.error}</p>}
       {isSimulator && demo.root && <BmsButton disabled={loading} onClick={() => void demo.refresh()}>Refresh DEMO state</BmsButton>}
       {!canSendCommand && (
         <BmsCard
