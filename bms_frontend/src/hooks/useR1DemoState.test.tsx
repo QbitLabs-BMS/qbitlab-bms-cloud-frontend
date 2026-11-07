@@ -19,3 +19,38 @@ it("invalidates cached activation while a periodic refresh is pending, without b
   expect(requestR1State).toHaveBeenLastCalledWith("t", "s", "state");
   expect(storage).not.toHaveBeenCalled();
 });
+
+it("expires presentation during a stalled check and ignores superseded responses and unmount", async () => {
+  vi.useFakeTimers();
+  vi.mocked(requestR1State).mockReset();
+  const state = { edgeControllerId: "edge", edgeKey: "key", epoch: 1, mode: "DEMO", gateState: "OPEN", activationId: "a" };
+  vi.mocked(requestR1State).mockResolvedValueOnce(state);
+  const { result, unmount } = renderHook(() => useR1DemoState("t", "s", "edge"));
+  await act(async () => {});
+  let old!: (value: typeof state) => void;
+  let latest!: (value: typeof state) => void;
+  vi.mocked(requestR1State)
+    .mockReturnValueOnce(new Promise(resolve => { old = resolve; }))
+    .mockReturnValueOnce(new Promise(resolve => { latest = resolve; }));
+  await act(async () => { vi.advanceTimersByTime(15_000); });
+  expect(result.current.verifying).toBe(true);
+  expect(result.current.backgroundVerification).toBe(true);
+  expect(result.current.state).toBeNull();
+  expect(result.current.displayState?.gateState).toBe("OPEN");
+  await act(async () => { vi.advanceTimersByTime(15_000); });
+  expect(result.current.displayState).toBeNull();
+  expect(result.current.expired).toBe(true);
+  await act(async () => { old(state); });
+  expect(result.current.state).toBeNull();
+  await act(async () => { latest({ ...state, gateState: "CLOSED" }); });
+  expect(result.current.state?.gateState).toBe("CLOSED");
+  expect(result.current.expired).toBe(false);
+  expect(requestR1State).toHaveBeenCalledTimes(3);
+  let late!: (value: typeof state) => void;
+  vi.mocked(requestR1State).mockReturnValueOnce(new Promise(resolve => { late = resolve; }));
+  let pending!: ReturnType<typeof result.current.refresh>;
+  act(() => { pending = result.current.refresh(); });
+  unmount();
+  await act(async () => { late(state); expect(await pending).toBeNull(); vi.advanceTimersByTime(60_000); });
+  expect(requestR1State).toHaveBeenCalledTimes(4);
+});

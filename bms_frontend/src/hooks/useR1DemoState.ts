@@ -6,6 +6,9 @@ import { keycloak, onSessionLoss } from "@/keycloak";
 export function useR1DemoState(tenantId: string, siteId: string, controllerId: string) {
   const scope = `${tenantId}/${siteId}/${controllerId}`;
   const [snapshot, setSnapshot] = useState<{ scope: string; state: R1State; readAt: number } | null>(null);
+  const [expiredScope, setExpiredScope] = useState<string | null>(null);
+  const [backgroundVerification, setBackgroundVerification] = useState(false);
+  const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sessionValid, setSessionValid] = useState(true);
   const generation = useRef(0);
@@ -13,18 +16,25 @@ export function useR1DemoState(tenantId: string, siteId: string, controllerId: s
   const mutation = useRef(false);
   const root = sessionValid && keycloak.authenticated && keycloak.hasRealmRole("ROOT_ADMIN");
   const invalidate = useCallback(() => { sequence.current += 1; setSnapshot(null); }, []);
-  const refresh = useCallback(async (action: "state" | "demo/activate" | "demo/close" = "state") => {
+  const refresh = useCallback(async (action: "state" | "demo/activate" | "demo/close" = "state", background = false) => {
     if (mutation.current) return null;
     if (action !== "state") mutation.current = true;
     const current = generation.current;
     const request = ++sequence.current;
-    setSnapshot(null);
-    if (!root || !tenantId || !siteId || !controllerId) { mutation.current = false; return null; }
-    setError(null);
+    if (!root || !tenantId || !siteId || !controllerId) {
+      mutation.current = false;
+      setSnapshot(null);
+      setVerifying(false);
+      return null;
+    }
+    setBackgroundVerification(background);
+    setVerifying(true);
     try {
       const state = await requestR1State(tenantId, siteId, action);
       if (generation.current !== current || sequence.current !== request || !keycloak.authenticated || !keycloak.hasRealmRole("ROOT_ADMIN")) return null;
       if (state.edgeControllerId !== controllerId) throw new Error();
+      setExpiredScope(null);
+      setError(null);
       setSnapshot({ scope, state, readAt: Date.now() });
       return state;
     } catch {
@@ -34,6 +44,7 @@ export function useR1DemoState(tenantId: string, siteId: string, controllerId: s
       }
       return null;
     } finally {
+      if (generation.current === current && sequence.current === request) setVerifying(false);
       if (action !== "state") mutation.current = false;
     }
   }, [root, tenantId, siteId, controllerId, scope]);
@@ -44,9 +55,9 @@ export function useR1DemoState(tenantId: string, siteId: string, controllerId: s
       invalidate();
       setSessionValid(false);
     });
-    void refresh();
-    const interval = window.setInterval(() => { void refresh(); }, 15_000);
-    const onFocus = () => { void refresh(); };
+    void refresh("state", true);
+    const interval = window.setInterval(() => { void refresh("state", true); }, 15_000);
+    const onFocus = () => { void refresh("state", true); };
     window.addEventListener("focus", onFocus);
     return () => {
       generation.current += 1;
@@ -55,6 +66,16 @@ export function useR1DemoState(tenantId: string, siteId: string, controllerId: s
       unsubscribe();
     };
   }, [refresh, invalidate]);
-  const state = root && snapshot?.scope === scope && Date.now() - snapshot.readAt < 30_000 ? snapshot.state : null;
-  return { state, root, error, refresh, invalidate };
+  // Expiry must also update the UI when telemetry and the network are idle.
+  useEffect(() => {
+    if (!snapshot) return;
+    const timer = window.setTimeout(() => {
+      setExpiredScope(snapshot.scope);
+      setSnapshot(current => current === snapshot ? null : current);
+    }, Math.max(0, snapshot.readAt + 30_000 - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [snapshot]);
+  const displayState = root && snapshot?.scope === scope && Date.now() - snapshot.readAt < 30_000 ? snapshot.state : null;
+  const state = verifying ? null : displayState;
+  return { state, displayState, verifying, backgroundVerification, expired: expiredScope === scope, root, error, refresh, invalidate };
 }

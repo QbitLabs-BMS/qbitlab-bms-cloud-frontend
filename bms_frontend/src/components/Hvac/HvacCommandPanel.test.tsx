@@ -152,17 +152,63 @@ it("keeps DEMO controls mounted and drafts intact while WebSocket readings chang
   expect(telemetry.api).toHaveBeenCalledTimes(1);
   expect(telemetry.clients).toHaveLength(1);
 });
-it("reserves warning space while DEMO safety refresh is pending", async () => {
+it.each(["background", "manual"])("keeps controls stable during successful %s verification", async (kind) => {
+  const intervals = vi.spyOn(window, "setInterval");
   await open();
-  const refresh = screen.getByRole("button", { name: "Refresh DEMO state" });
-  const warning = screen.getByText(/R1 DEMO commands are disabled/);
-  expect(warning).toHaveClass("invisible");
-  vi.mocked(requestR1State).mockReturnValue(new Promise(() => {}));
-  fireEvent.click(refresh);
-  expect(screen.getByRole("status")).toBe(warning);
-  expect(warning).not.toHaveClass("invisible");
-  expect(screen.getByRole("button", { name: "Refresh DEMO state" })).toBe(refresh);
+  vi.useFakeTimers();
+  try {
+    const refresh = screen.getByRole("button", { name: "Refresh DEMO state" });
+    const input = screen.getByRole("spinbutton");
+    const power = screen.getByRole("button", { name: "Turn On" });
+    const status = screen.getByRole("status");
+    expect(status).toHaveAccessibleName("Last verified DEMO/OPEN. Commands require current verification.");
+    const statusMarkup = status.innerHTML;
+    const statusClasses = status.className;
+    const classes = power.className;
+    fireEvent.change(input, { target: { value: "25" } });
+    input.focus();
+    let finish!: (value: typeof state) => void;
+    vi.mocked(requestR1State).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    // Exercise the actual registered DEMO polling callback without advancing history timers.
+    if (kind === "background") act(() => {
+      const poll = intervals.mock.calls.find(([, delay]) => delay === 15_000)?.[0];
+      expect(poll).toBeTypeOf("function");
+      (poll as () => void)();
+    });
+    else fireEvent.click(refresh);
+    expect(power).toBeDisabled();
+    expect(status).toHaveAccessibleName(kind === "background"
+      ? "Last verified DEMO/OPEN. Commands require current verification."
+      : "Verification in progress. Commands are disabled.");
+    if (kind === "background") {
+      expect(status.innerHTML).toBe(statusMarkup);
+      expect(status.className).toBe(statusClasses);
+      expect(input).toHaveFocus();
+      expect(screen.getByText("Last verified DEMO/OPEN. Commands require current verification.")).toBeVisible();
+      expect(screen.getByText("Verification in progress. Commands are disabled.")).toHaveClass("invisible");
+      expect(screen.getByText("Verification in progress. Commands are disabled.")).toHaveAttribute("aria-hidden", "true");
+    }
+    expect(power.className).toBe(classes);
+    expect(power).toHaveClass("disabled:opacity-50", "transition-none");
+    expect(power).not.toHaveClass("disabled:opacity-100");
+    expect(status).toHaveClass("grid");
+    await act(async () => finish(state));
+    expect(power).toBeEnabled();
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status).toHaveAccessibleName("Last verified DEMO/OPEN. Commands require current verification.");
+    expect(screen.getByRole("spinbutton")).toBe(input);
+    expect(input).toHaveValue(25);
+    expect(screen.getByRole("button", { name: "Refresh DEMO state" })).toBe(refresh);
+  } finally { vi.useRealTimers(); }
+});
+it.each(["closed", "failed"])("shows genuine %s verification warnings", async (kind) => {
+  await open();
+  if (kind === "closed") vi.mocked(requestR1State).mockResolvedValue({ ...state, gateState: "CLOSED" });
+  else vi.mocked(requestR1State).mockRejectedValue(new Error());
+  fireEvent.click(screen.getByRole("button", { name: "Refresh DEMO state" }));
+  await waitFor(() => expect(screen.getByRole("status")).toHaveAccessibleName(kind === "closed" ? "DEMO gate is closed. Commands are disabled." : /Verification failed/));
   expect(screen.getByRole("button", { name: "Turn On" })).toBeDisabled();
+  if (kind === "failed") expect(screen.getByRole("status")).toHaveAccessibleName(/state is unknown/);
 });
 it("initializes drafts when the selected target changes", async () => {
   const view = await open();
@@ -170,4 +216,18 @@ it("initializes drafts when the selected target changes", async () => {
   view.rerender(<Panel {...props} selectedHvac={{ ...props.selectedHvac, hvacId: activationId, setpoint: 18, onState: false }} />);
   expect(screen.getByRole("spinbutton")).toHaveValue(18);
   expect(screen.getByText("Selected value: false")).toBeInTheDocument();
+});
+
+it("shows expired verification after a stalled poll without enabling commands", async () => {
+  vi.useFakeTimers();
+  try {
+    render(<Panel {...props} />);
+    await act(async () => {});
+    vi.mocked(requestR1State).mockReturnValue(new Promise(() => {}));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh DEMO state" }));
+    await act(async () => { vi.advanceTimersByTime(30_000); });
+    expect(screen.getByRole("button", { name: "Turn On" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Turn On" })).toHaveClass("disabled:opacity-50");
+    expect(screen.getByRole("status")).toHaveAccessibleName(/Verification expired/);
+  } finally { vi.useRealTimers(); }
 });

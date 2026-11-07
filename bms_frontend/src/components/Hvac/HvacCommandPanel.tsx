@@ -145,6 +145,25 @@ export default function HvacCommandPanel({
   const isProduction = import.meta.env.PROD;
   const demo = useR1DemoState(tenantId, siteId, edgeControllerId);
   const demoReady = demo.root && isDemoOpen(demo.state, edgeControllerId);
+  const demoMessages = {
+    ready: "Last verified DEMO/OPEN. Commands require current verification.",
+    pending: "Verification in progress. Commands are disabled.",
+    failed: `Verification failed. Commands are disabled. ${demo.error ?? ""}`,
+    expired: "Verification expired or unavailable. Commands are disabled. Refresh DEMO state.",
+    closed: "DEMO gate is closed. Commands are disabled.",
+    unauthorized: "ROOT_ADMIN authorization is required. Commands are disabled.",
+  };
+  const demoStatus = !demo.root ? "unauthorized"
+    : demo.error ? "failed"
+    : demo.expired ? "expired"
+    // A fresh prior OPEN result is informational only; demo.state remains null while checking.
+    : demo.verifying && demo.backgroundVerification && isDemoOpen(demo.displayState, edgeControllerId) ? "ready"
+    : demo.verifying && demo.backgroundVerification && demo.displayState?.gateState === "CLOSED" ? "closed"
+    : demo.verifying ? "pending"
+    : demoReady ? "ready"
+    : demo.state?.gateState === "CLOSED" ? "closed" : "expired";
+  // Preserve disabled contrast, but avoid an opacity animation on every safety check.
+  const demoButtonClass = isSimulator ? "transition-none" : "";
   const canSetSetpoint = isSimulator ? demoReady : isAdmin || isSiteManager || isTechnician;
   const canSetOnOff = isSimulator ? demoReady : isAdmin || isSiteManager || isTechnician;
   const generation = useRef(0);
@@ -660,8 +679,14 @@ export default function HvacCommandPanel({
         </BmsCard>
       </div>
 
-      {/* Reserve the warning space while ready so safety refreshes do not shift controls. */}
-      {isSimulator && <p role={demoReady ? undefined : "status"} aria-hidden={demoReady} className={`mb-4 text-amber-100${demoReady ? " invisible" : ""}`}>R1 DEMO commands are disabled. ROOT_ADMIN and a confirmed current DEMO/OPEN activation are required. {demo.error}</p>}
+      {/* Overlapping status slots reserve the same height at every viewport width. */}
+      {isSimulator && <div role="status" aria-label={demoMessages[demoStatus]} className="mb-4 grid text-amber-100">
+        {Object.entries(demoMessages).map(([status, message]) => <p
+          key={status}
+          aria-hidden={status !== demoStatus}
+          className={`col-start-1 row-start-1 ${status === demoStatus ? "visible" : "invisible"}`}
+        >{message}</p>)}
+      </div>}
       {isSimulator && demo.root && <BmsButton disabled={loading} onClick={() => void demo.refresh()}>Refresh DEMO state</BmsButton>}
       {!canSendCommand && (
         <BmsCard
@@ -716,6 +741,7 @@ export default function HvacCommandPanel({
             <BmsButton
               type="button"
               variant="success"
+              className={demoButtonClass}
               disabled={loading || !canSendCommand || !canSetOnOff}
               onClick={() => {
                 setOnState(true);
@@ -728,6 +754,7 @@ export default function HvacCommandPanel({
             <BmsButton
               type="button"
               variant="danger"
+              className={demoButtonClass}
               disabled={loading || !canSendCommand || !canSetOnOff}
               onClick={() => {
                 setOnState(false);
@@ -762,7 +789,7 @@ export default function HvacCommandPanel({
               variant="primary"
               disabled={loading || !canSendCommand || !canSetSetpoint}
               onClick={() => sendCommand("SET_SETPOINT", Number(setpoint))}
-              className="shrink-0"
+              className={`shrink-0 ${demoButtonClass}`}
             >
               Send
             </BmsButton>
