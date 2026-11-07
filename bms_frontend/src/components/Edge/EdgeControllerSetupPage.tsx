@@ -22,6 +22,7 @@ import {
 } from "@/api/bms";
 import { BmsButton, BmsCard, BmsInput } from "@/components/UI";
 import { issueEdgeR1Credential, rotateEdgeR1Credential, type EdgeR1CredentialResponse } from "@/api/edgeCredentials";
+import R1DemoControls from "./R1DemoControls";
 import { keycloak, onSessionLoss } from "@/keycloak";
 
 type RegisterForm = {
@@ -421,7 +422,7 @@ function R1CredentialPanel({ tenantId, siteId, edge }: { tenantId: string; siteI
     <section className="mt-6 space-y-3 border-t border-white/10 pt-5" aria-label="R1 credential provisioning">
       <h2 className="text-lg font-semibold text-white">R1 credential management</h2>
       <p className="text-sm text-slate-300">Assigned Edge Controller: {edge.name} ({edge.edgeControllerId})</p>
-      <p className="text-sm text-slate-300">Credential status is unavailable here. Issue only for initial provisioning; rotate only an existing eligible credential. The backend validates eligibility.</p>
+      <p className="text-sm text-slate-300">Issue only for initial provisioning; rotate only an existing eligible credential. The backend validates credential lifecycle eligibility. DEMO activation state is shown below.</p>
       <p className="text-sm text-amber-100">This controller may serve multiple sites. Rotation invalidates its existing R1 secret and may interrupt R1 command processing and recovery across shared sites until the replacement is installed. Legacy telemetry and heartbeat credentials remain unchanged.</p>
       <p className="text-sm text-slate-300">Issue the initial R1 credential over HTTPS. Issuance does not activate DEMO commands or physical HVAC controls.</p>
       <BmsButton type="button" disabled={pending !== null || credential !== null} onClick={() => void manageCredential()}>
@@ -443,6 +444,7 @@ function R1CredentialPanel({ tenantId, siteId, edge }: { tenantId: string; siteI
         }}>Dismiss R1 credential</BmsButton>
       </>}
       {message && <p role="status">{message}</p>}
+      <R1DemoControls key={`${credential?.epoch ?? "unknown"}/${pending ?? "idle"}`} tenantId={tenantId} siteId={siteId} controllerId={edge.edgeControllerId} />
     </section>
   );
 }

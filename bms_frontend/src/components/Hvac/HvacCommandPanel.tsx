@@ -1,6 +1,6 @@
 /* eslint-disable react-hooks/exhaustive-deps */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   BmsApi,
@@ -10,6 +10,10 @@ import {
   type HvacProtocol,
 } from "@/api/bms";
 import { BmsButton, BmsCard, BmsInput } from "@/components/UI";
+
+import { keycloak, onSessionLoss } from "@/keycloak";
+import { createR1DemoCommand, isDemoOpen } from "@/api/r1Demo";
+import { useR1DemoState } from "@/hooks/useR1DemoState";
 
 import BmsDatePicker from "@/components/common/BmsDatePicker";
 import BmsTimePicker from "@/components/common/BmsTimePicker";
@@ -135,16 +139,32 @@ export default function HvacCommandPanel({
     selectedHvac?.protocol,
   ]);
 
-  const protocol = useMemo<HvacProtocol>(() => {
-    return ((selectedHvac?.protocol ?? "SIMULATOR").toUpperCase() ||
-      "SIMULATOR") as HvacProtocol;
-  }, [selectedHvac?.protocol]);
-
+  const protocol = useMemo<HvacProtocol>(() =>
+    (selectedHvac?.protocol ?? "").trim().toUpperCase(), [selectedHvac?.protocol]);
   const isSimulator = protocol === "SIMULATOR";
   const isProduction = import.meta.env.PROD;
+  const demo = useR1DemoState(tenantId, siteId, edgeControllerId);
+  const demoReady = demo.root && isDemoOpen(demo.state, edgeControllerId);
+  const canSetSetpoint = isSimulator ? demoReady : isAdmin || isSiteManager || isTechnician;
+  const canSetOnOff = isSimulator ? demoReady : isAdmin || isSiteManager || isTechnician;
+  const generation = useRef(0);
+  const commandBusy = useRef(false);
+  useEffect(() => {
+    generation.current += 1;
+    commandBusy.current = false;
+    setLoading(false);
+    setRecentCommands([]);
+    setLastCommand(null);
+    setStatusMessage(null);
+    const unsubscribe = onSessionLoss(() => {
+      generation.current += 1;
+      setLastCommand(null);
+      setRecentCommands([]);
+      setStatusMessage(null);
+    });
+    return () => { generation.current += 1; unsubscribe(); };
+  }, [tenantId, siteId, edgeControllerId, selectedHvac?.hvacId, selectedHvac?.protocol, selectedHvac?.externalDeviceId]);
 
-  const canSetSetpoint = isAdmin || isSiteManager || isTechnician;
-  const canSetOnOff = isAdmin || isSiteManager || isTechnician;
   const canRestart = isAdmin || isSiteManager || isTechnician;
 
   const canSimulateFault = isAdmin && isSimulator && !isProduction;
@@ -265,12 +285,13 @@ export default function HvacCommandPanel({
   const refreshRecentCommands = useCallback(async () => {
     if (!tenantId || !siteId) return;
 
+    const current = generation.current;
     try {
       const data = await BmsApi.listHvacCommands(tenantId, siteId);
-      setRecentCommands(data);
+      if (current === generation.current) setRecentCommands(data);
     } catch (error) {
       console.error("Failed to load recent HVAC commands", error);
-      setRecentCommands([]);
+      if (current === generation.current) setRecentCommands([]);
     }
   }, [tenantId, siteId]);
 
@@ -402,6 +423,7 @@ export default function HvacCommandPanel({
     commandType: HvacCommandType,
     value?: boolean | number | string | null
   ) {
+    if (commandBusy.current) return;
     if (!canSendCommand || !selectedHvac) {
       setStatusMessage(
         "Please select a mapped HVAC with hvacId, externalDeviceId, protocol, and edgeControllerId."
@@ -449,6 +471,9 @@ export default function HvacCommandPanel({
       }
     }
 
+    const current = generation.current;
+    commandBusy.current = true;
+    const isDemoCommand = isSimulator && (commandType === "SET_ON_OFF" || commandType === "SET_SETPOINT");
     try {
       setLoading(true);
       setStatusMessage(null);
@@ -456,14 +481,32 @@ export default function HvacCommandPanel({
 
       const payload = buildCommandPayload(commandType, value);
 
-      const command = await BmsApi.createHvacCommand(tenantId, siteId, {
-        edgeControllerId,
-        hvacId: selectedHvac.hvacId!,
-        externalDeviceId: selectedHvac.externalDeviceId!,
-        protocol,
-        commandType,
-        payload,
-      });
+      let command: EdgeCommandResponse;
+      if (isDemoCommand) {
+        const expected = demo.state;
+        if (!demoReady || !isDemoOpen(expected, edgeControllerId)) throw new Error("R1 DEMO activation is unknown or closed.");
+        const fresh = await demo.refresh();
+        if (current !== generation.current) return;
+        if (!isDemoOpen(fresh, edgeControllerId) || fresh.activationId !== expected.activationId || fresh.epoch !== expected.epoch) {
+          demo.invalidate();
+          throw new Error("R1 DEMO activation changed. Review current state before submitting.");
+        }
+        const request = commandType === "SET_ON_OFF"
+          ? { commandType: "SET_ON_OFF" as const, payload: { value: Boolean(value) } }
+          : { commandType: "SET_SETPOINT" as const, payload: { value: Number(value) } };
+        const result = await createR1DemoCommand(tenantId, siteId, {
+          ...request, activationId: fresh.activationId!, hvacId: selectedHvac.hvacId!,
+        });
+        command = { commandId: result.commandId, status: result.status, tenantId, siteId,
+          hvacId: selectedHvac.hvacId!, edgeControllerId, externalDeviceId: selectedHvac.externalDeviceId!,
+          protocol, commandType, payload: request.payload };
+      } else {
+        command = await BmsApi.createHvacCommand(tenantId, siteId, {
+          edgeControllerId, hvacId: selectedHvac.hvacId!, externalDeviceId: selectedHvac.externalDeviceId!,
+          protocol, commandType, payload,
+        });
+      }
+      if (current !== generation.current || isDemoCommand && (!keycloak.authenticated || !keycloak.hasRealmRole("ROOT_ADMIN"))) return;
 
       setLastCommand(command);
       setStatusMessage(getCommandMessage(command));
@@ -472,9 +515,16 @@ export default function HvacCommandPanel({
       await refreshRecentCommands();
 
       window.setTimeout(() => {
-        refreshRecentCommands();
+        if (current === generation.current) void refreshRecentCommands();
       }, 1200);
     } catch (error: any) {
+      if (current !== generation.current) return;
+      if (isDemoCommand) {
+        demo.invalidate();
+        setStatusMessage("R1 DEMO command could not be confirmed. Check history and refresh activation state; do not retry blindly. No legacy command was submitted.");
+        void refreshRecentCommands();
+        return;
+      }
       console.error(error);
 
       setStatusMessage(
@@ -484,7 +534,7 @@ export default function HvacCommandPanel({
           "Failed to queue command"
       );
     } finally {
-      setLoading(false);
+      if (current === generation.current) { commandBusy.current = false; setLoading(false); }
     }
   }
 
@@ -607,6 +657,8 @@ export default function HvacCommandPanel({
         </BmsCard>
       </div>
 
+      {isSimulator && !demoReady && <p role="status" className="mb-4 text-amber-100">R1 DEMO commands are disabled. ROOT_ADMIN and a confirmed current DEMO/OPEN activation are required. {demo.error}</p>}
+      {isSimulator && demo.root && <BmsButton disabled={loading} onClick={() => void demo.refresh()}>Refresh DEMO state</BmsButton>}
       {!canSendCommand && (
         <BmsCard
           variant="glass"

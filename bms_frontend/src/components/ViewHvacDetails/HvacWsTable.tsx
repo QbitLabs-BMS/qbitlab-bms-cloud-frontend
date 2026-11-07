@@ -659,7 +659,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                           externalDeviceId,
                           hvacName: row.hvacName,
                           unitName: row.unitName,
-                          protocol: row.protocol ?? "SIMULATOR",
+                          protocol: row.protocol ?? null,
                           temperature: row.temperature,
                           setpoint: row.setpoint,
                           onState: row.onState,

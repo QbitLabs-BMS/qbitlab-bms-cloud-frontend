@@ -5,6 +5,8 @@ import { BmsApi } from "@/api/bms";
 import { issueEdgeR1Credential, rotateEdgeR1Credential } from "@/api/edgeCredentials";
 import Page from "./EdgeControllerSetupPage";
 
+vi.mock("./R1DemoControls", () => ({ default: () => null }));
+
 const session = vi.hoisted(() => ({ root: true, authenticated: true, listeners: new Set<() => void>() }));
 vi.mock("@/keycloak", () => ({
   keycloak: { get authenticated() { return session.authenticated; }, hasRealmRole: (role: string) => session.root && role === "ROOT_ADMIN" },
@@ -151,7 +153,7 @@ describe("R1 rotation management", () => {
     const storage = vi.spyOn(Storage.prototype, "setItem");
     await openPage();
     expect(screen.queryByText(credential.r1Secret)).toBeNull();
-    expect(screen.getByText(/Credential status is unavailable/)).toBeVisible();
+    expect(screen.getByText(/backend validates credential lifecycle eligibility/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Rotate R1 Credential" }));
     await screen.findByText(credential.r1Secret);
     expect(rotateEdgeR1Credential).toHaveBeenCalledExactlyOnceWith("t", "s");
