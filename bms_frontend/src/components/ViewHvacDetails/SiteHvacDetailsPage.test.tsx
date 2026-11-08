@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { useEffect, useRef, type ReactNode } from "react";
 import { BmsApi } from "@/api/bms";
 import SiteHvacDetailsPage from "./SiteHvacDetailsPage";
@@ -127,4 +127,35 @@ describe("HVAC Details functions and Back navigation", () => {
     expect(screen.queryByRole("button", { name: "Fault Mapping" })).toBeNull();
     expect(screen.queryByRole("button", { name: "HVAC Configuration" })).toBeNull();
   });
+});
+
+function SitesDestination() {
+  const { tenantId } = useParams();
+  return <p>Sites management for {tenantId}</p>;
+}
+
+it.each([
+  { role: "ADMIN", tenant: "tenant-a" },
+  { role: "BMS_ADMIN", tenant: "tenant-b" },
+])("returns $role to the same tenant's Sites management after direct entry and refresh", async ({ role, tenant }) => {
+  auth.roles = [role];
+  vi.mocked(BmsApi.getCurrentUser).mockResolvedValue({ keycloakUserId: "user", roles: [role] });
+  const url = `/user/tenants/${tenant}/sites/site/hvacs?hvacId=h`;
+  const openDetails = () => render(<MemoryRouter initialEntries={[url]}><Location /><Routes>
+    <Route path="/user/tenants/:tenantId/sites/:siteId/hvacs" element={<SiteHvacDetailsPage />} />
+    <Route path="/admin/tenants/query/:tenantId/sites" element={<SitesDestination />} />
+    <Route path="/admin/update-tenant" element={<p>Tenants list</p>} />
+    <Route path="/user/tenants/:tenantId/sites" element={<p>User Sites</p>} />
+  </Routes></MemoryRouter>);
+  // Reload from the URL alone: neither origin state nor prior browser history is required.
+  const initial = openDetails();
+  await screen.findByRole("button", { name: "Select test HVAC" });
+  initial.unmount();
+  openDetails();
+  await screen.findByRole("button", { name: "Select test HVAC" });
+  fireEvent.click(screen.getByRole("button", { name: "Back to Sites" }));
+  expect(await screen.findByText(`Sites management for ${tenant}`)).toBeVisible();
+  expect(screen.getByTestId("location").textContent).toBe(`/admin/tenants/query/${tenant}/sites`);
+  expect(screen.queryByText("Tenants list")).toBeNull();
+  expect(screen.queryByText("User Sites")).toBeNull();
 });

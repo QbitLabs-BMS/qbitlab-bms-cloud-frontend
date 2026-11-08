@@ -231,7 +231,7 @@ export default function SiteHvacDetailsPage() {
         {/* ================= Back Button ================= */}
 
         <ViewportReveal>
-          <BackButton label={sitesParent(tenantId).label} onClick={() => navigate(sitesParent(tenantId).path)} />
+          <BackButton label={sitesParent(tenantId, true).label} onClick={() => navigate(sitesParent(tenantId, true).path)} />
         </ViewportReveal>
 
         {/* ================= Hero ================= */}
