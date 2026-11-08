@@ -269,3 +269,64 @@ it("keeps filter geometry and drafts stable across selected history filters", as
   expect(input).toHaveValue(25);
   expect(screen.getByRole("spinbutton")).toBe(input);
 });
+
+it.each(["Turn On", "Turn Off"])("protects %s preflight from poll/focus and submits once with visible history", async (button) => {
+  const intervals = vi.spyOn(window, "setInterval");
+  await open();
+  const historyCalls = vi.mocked(BmsApi.listHvacCommands).mock.calls.length;
+  let finish!: (value: typeof state) => void;
+  vi.mocked(requestR1State).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  fireEvent.click(screen.getByRole("button", { name: button }));
+  const poll = intervals.mock.calls.find(([, delay]) => delay === 15_000)![0] as () => void;
+  act(() => { poll(); window.dispatchEvent(new Event("focus")); });
+  expect(requestR1State).toHaveBeenCalledTimes(2);
+  expect(createR1DemoCommand).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: button })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: button }));
+  vi.mocked(BmsApi.listHvacCommands).mockResolvedValue([{
+    commandId: id, status: "PENDING", tenantId: "t", siteId: "s", hvacId: id,
+    externalDeviceId: "device", protocol: "SIMULATOR", commandType: "SET_ON_OFF",
+    payload: { value: button === "Turn On" },
+  }]);
+  await act(async () => { finish(state); });
+  await screen.findByText("Status: PENDING");
+  expect(createR1DemoCommand).toHaveBeenCalledExactlyOnceWith("t", "s", {
+    activationId, hvacId: id, commandType: "SET_ON_OFF", payload: { value: button === "Turn On" },
+  });
+  expect(vi.mocked(BmsApi.listHvacCommands).mock.calls.length).toBeGreaterThan(historyCalls);
+  expect(screen.getByRole("table")).toHaveTextContent("SET_ON_OFF");
+  expect(screen.getByRole("table")).toHaveTextContent("PENDING");
+  expect(BmsApi.createHvacCommand).not.toHaveBeenCalled();
+  act(() => poll());
+  await waitFor(() => expect(requestR1State).toHaveBeenCalledTimes(3));
+  expect(createR1DemoCommand).toHaveBeenCalledTimes(1);
+});
+
+it.each(["failed", "closed", "controller", "activation", "epoch"])("never submits after %s command preflight", async (kind) => {
+  await open();
+  if (kind === "failed") vi.mocked(requestR1State).mockRejectedValueOnce(new Error("verification failed"));
+  else vi.mocked(requestR1State).mockResolvedValueOnce({ ...state,
+    ...(kind === "closed" ? { gateState: "CLOSED" } : {}),
+    ...(kind === "controller" ? { edgeControllerId: activationId } : {}),
+    ...(kind === "activation" ? { activationId: id } : {}),
+    ...(kind === "epoch" ? { epoch: state.epoch + 1 } : {}),
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Turn On" }));
+  await screen.findByText(/No legacy command was submitted/);
+  expect(createR1DemoCommand).not.toHaveBeenCalled();
+  expect(BmsApi.createHvacCommand).not.toHaveBeenCalled();
+});
+
+it.each(["scope", "controller", "session", "unmount"])("does not submit when %s changes during command preflight", async (change) => {
+  const view = await open();
+  let finish!: (value: typeof state) => void;
+  vi.mocked(requestR1State).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  fireEvent.click(screen.getByRole("button", { name: "Turn On" }));
+  if (change === "scope") view.rerender(<Panel {...props} siteId="other" />);
+  if (change === "controller") view.rerender(<Panel {...props} edgeControllerId={activationId} />);
+  if (change === "session") act(() => session.listeners.forEach(listener => listener()));
+  if (change === "unmount") view.unmount();
+  await act(async () => { finish(state); });
+  expect(createR1DemoCommand).not.toHaveBeenCalled();
+  expect(BmsApi.createHvacCommand).not.toHaveBeenCalled();
+});

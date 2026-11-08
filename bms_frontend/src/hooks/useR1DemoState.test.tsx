@@ -54,3 +54,41 @@ it("expires presentation during a stalled check and ignores superseded responses
   await act(async () => { late(state); expect(await pending).toBeNull(); vi.advanceTimersByTime(60_000); });
   expect(requestR1State).toHaveBeenCalledTimes(4);
 });
+
+it("protects foreground verification from polling and focus, then resumes background checks", async () => {
+  vi.useFakeTimers();
+  vi.mocked(requestR1State).mockReset();
+  const state = { edgeControllerId: "edge", edgeKey: "key", epoch: 1, mode: "DEMO", gateState: "OPEN", activationId: "a" };
+  vi.mocked(requestR1State).mockResolvedValueOnce(state);
+  const { result } = renderHook(() => useR1DemoState("t", "s", "edge"));
+  await act(async () => {});
+  let finish!: (value: typeof state) => void;
+  vi.mocked(requestR1State).mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValue(state);
+  let pending!: ReturnType<typeof result.current.refresh>;
+  act(() => { pending = result.current.refresh(); });
+  await act(async () => {
+    vi.advanceTimersByTime(15_000);
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(requestR1State).toHaveBeenCalledTimes(2);
+  expect(result.current.state).toBeNull();
+  await act(async () => { finish(state); expect(await pending).toEqual(state); });
+  expect(result.current.state?.gateState).toBe("OPEN");
+  await act(async () => { vi.advanceTimersByTime(15_000); });
+  expect(requestR1State).toHaveBeenCalledTimes(3);
+});
+
+it("releases foreground protection after failed verification without authorizing cached state", async () => {
+  vi.mocked(requestR1State).mockReset();
+  const state = { edgeControllerId: "edge", edgeKey: "key", epoch: 1, mode: "DEMO", gateState: "OPEN", activationId: "a" };
+  vi.mocked(requestR1State).mockResolvedValue(state);
+  const { result } = renderHook(() => useR1DemoState("t", "s", "edge"));
+  await act(async () => {});
+  vi.mocked(requestR1State).mockRejectedValueOnce(new Error("failed verification"));
+  await act(async () => { expect(await result.current.refresh()).toBeNull(); });
+  expect(result.current.state).toBeNull();
+  expect(result.current.error).toBeTruthy();
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(requestR1State).toHaveBeenCalledTimes(3);
+  expect(result.current.state?.gateState).toBe("OPEN");
+});

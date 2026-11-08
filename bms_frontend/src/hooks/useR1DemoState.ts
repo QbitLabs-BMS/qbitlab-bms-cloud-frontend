@@ -14,10 +14,12 @@ export function useR1DemoState(tenantId: string, siteId: string, controllerId: s
   const generation = useRef(0);
   const sequence = useRef(0);
   const mutation = useRef(false);
+  // Foreground reads include command preflight. Polling/focus must not supersede them.
+  const foregroundRequest = useRef<object | null>(null);
   const root = sessionValid && keycloak.authenticated && keycloak.hasRealmRole("ROOT_ADMIN");
   const invalidate = useCallback(() => { sequence.current += 1; setSnapshot(null); }, []);
   const refresh = useCallback(async (action: "state" | "demo/activate" | "demo/close" = "state", background = false) => {
-    if (mutation.current) return null;
+    if (mutation.current || foregroundRequest.current) return null;
     if (action !== "state") mutation.current = true;
     const current = generation.current;
     const request = ++sequence.current;
@@ -27,6 +29,8 @@ export function useR1DemoState(tenantId: string, siteId: string, controllerId: s
       setVerifying(false);
       return null;
     }
+    const owner = background ? null : {};
+    if (owner) foregroundRequest.current = owner;
     setBackgroundVerification(background);
     setVerifying(true);
     try {
@@ -44,6 +48,7 @@ export function useR1DemoState(tenantId: string, siteId: string, controllerId: s
       }
       return null;
     } finally {
+      if (owner && foregroundRequest.current === owner) foregroundRequest.current = null;
       if (generation.current === current && sequence.current === request) setVerifying(false);
       if (action !== "state") mutation.current = false;
     }
@@ -61,6 +66,7 @@ export function useR1DemoState(tenantId: string, siteId: string, controllerId: s
     window.addEventListener("focus", onFocus);
     return () => {
       generation.current += 1;
+      foregroundRequest.current = null;
       window.clearInterval(interval);
       window.removeEventListener("focus", onFocus);
       unsubscribe();
