@@ -74,15 +74,35 @@ describe("R1 Simulator routing", () => {
     session.root = false; await act(async () => { render(<Panel {...props} />); });
     expect(screen.getByRole("button", { name: "Turn On" })).toBeDisabled(); expect(requestR1State).not.toHaveBeenCalled();
   });
-  it.each(["BACNET", "MODBUS_TCP", "MODBUS_RTU"])("preserves %s physical submission", async (protocol) => {
+  it.each(["BACNET", "MODBUS_TCP", "MODBUS_RTU", "UNKNOWN"])("keeps %s physical submission unavailable even for admins", async (protocol) => {
     session.root = false;
     vi.mocked(BmsApi.getCurrentUser).mockResolvedValue({ roles: ["ADMIN"] } as Awaited<ReturnType<typeof BmsApi.getCurrentUser>>);
-    vi.mocked(BmsApi.createHvacCommand).mockResolvedValue({ commandId: id, status: "PENDING", ...props.selectedHvac, tenantId: "t", siteId: "s", commandType: "SET_ON_OFF" });
-    render(<Panel {...props} selectedHvac={{ ...props.selectedHvac, protocol }} />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "Turn On" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Turn On" }));
-    await waitFor(() => expect(BmsApi.createHvacCommand).toHaveBeenCalledWith("t", "s", expect.objectContaining({ protocol, payload: { value: true, on: true } })));
+    await act(async () => { render(<Panel {...props} selectedHvac={{ ...props.selectedHvac, protocol }} />); });
+    for (const name of ["Turn On", "Turn Off", "Send", "Restart HVAC", "Clear Fault"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name }));
+    }
+    expect(screen.getByText(/Physical commands are unavailable/)).toBeInTheDocument();
+    expect(BmsApi.createHvacCommand).not.toHaveBeenCalled();
     expect(createR1DemoCommand).not.toHaveBeenCalled();
+  });
+  it.each(["UNCERTAIN", "UNKNOWN", "FUTURE_STATUS"])("does not describe %s as queued or successful", async status => {
+    await open();
+    vi.mocked(BmsApi.listHvacCommands).mockResolvedValue([{ commandId: id, status, tenantId: "t", siteId: "s", hvacId: id, externalDeviceId: "device", protocol: "SIMULATOR", commandType: "SET_ON_OFF" }]);
+    fireEvent.click(screen.getByRole("button", { name: "Turn On" }));
+    await screen.findByText(`Status: ${status}`);
+    expect(screen.getAllByText(/Command outcome is uncertain or unknown/).length).toBeGreaterThan(0);
+    expect(createR1DemoCommand).toHaveBeenCalledTimes(1);
+  });
+  it("distinguishes failed history loading and recovers on refresh", async () => {
+    vi.mocked(BmsApi.listHvacCommands).mockRejectedValue(new Error("offline"));
+    await open();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Command history could not be loaded");
+    expect(screen.queryByText("No commands for this filter.")).toBeNull();
+    vi.mocked(BmsApi.listHvacCommands).mockResolvedValue([]);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByText("No commands for this filter.");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
   it.each(["scope", "controller", "session"])("ignores a pending state response after %s change", async (change) => {
     let resolve!: (value: typeof state) => void;

@@ -6,7 +6,8 @@ import Page from "./HvacDeviceMappingPage";
 import LegacyPanel from "./HvacPointMappingPanel";
 import { BmsApi } from "@/api/bms";
 import { HvacManufacturerPointsApi } from "@/api/hvacManufacturerPoints";
-vi.mock("@/keycloak", () => ({ keycloak: { authenticated: true, hasRealmRole: (role: string) => role === "BMS_ADMIN", hasResourceRole: () => false } }));
+const permissions = vi.hoisted(() => ({ roles: ["BMS_ADMIN"] }));
+vi.mock("@/keycloak", () => ({ keycloak: { authenticated: true, hasRealmRole: (role: string) => permissions.roles.includes(role), hasResourceRole: () => false } }));
 vi.mock("@/api/bms", () => ({ BmsApi: {
   getDiscoveredDevices: vi.fn(), getHvacsByTenantSite: vi.fn(), getHvacMappings: vi.fn(), getSiteEdgeAssignment: vi.fn(),
   getHvacPointMapping: vi.fn(), upsertHvacPointMapping: vi.fn(), createSimulatorPointMappingDefaults: vi.fn(), deleteHvacPointMapping: vi.fn(), createHvacMapping: vi.fn(), unmapByMappingId: vi.fn(),
@@ -19,6 +20,7 @@ const legacy = { temperaturePoint: "inputRegister:30001", setpointPoint: "holdin
 const parent = { id: "p", ...mapping, protocol: "MODBUS_RTU", ...legacy, configVersion: 1 };
 beforeEach(() => {
   Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
+  permissions.roles = ["BMS_ADMIN"];
   vi.resetAllMocks(); vi.spyOn(window, "confirm").mockReturnValue(true);
   vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([{ externalDeviceId: "d", discoveredDeviceId: "d", tenantId: "t", siteId: "s", protocol: "MODBUS_RTU" }]);
   vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", protocol: "MODBUS_RTU" }]);
@@ -131,4 +133,38 @@ describe("mapping integration and legacy regression", () => {
     await waitFor(() => expect(BmsApi.unmapByMappingId).toHaveBeenCalledWith("t", "s", "m"));
     await waitFor(() => expect(screen.queryByText("Manufacturer Point Configuration")).not.toBeInTheDocument());
   });
+});
+
+it.each(["MODBUS_TCP", "MODBUS_RTU"])("round-trips %s target fields", async protocol => {
+ const target = protocol === "MODBUS_TCP" ? { modbusTcpHost: "192.168.1.10", modbusTcpPort: 502, modbusUnitId: 1, modbusRtuBusId: null } : { modbusRtuBusId: "bus_A", modbusUnitId: 7, modbusTcpHost: null, modbusTcpPort: null };
+ vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...parent, protocol, ...target });
+ vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", protocol }]);
+ vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([{ externalDeviceId: "d", protocol }] as Awaited<ReturnType<typeof BmsApi.getDiscoveredDevices>>);
+ render(<LegacyPanel tenantId="t" siteId="s" mapping={mapping} protocol={protocol} onClose={() => {}} />);
+ await screen.findByDisplayValue(protocol === "MODBUS_TCP" ? "192.168.1.10" : "bus_A");
+ fireEvent.click(screen.getByRole("button", { name: "Save Mapping" }));
+ await waitFor(() => expect(BmsApi.upsertHvacPointMapping).toHaveBeenCalledWith("t", "s", "h", expect.objectContaining(target)));
+});
+it("allows site managers to read but prevents mapping mutations and simulator defaults", async () => {
+ permissions.roles = ["SITE_MANAGER"];
+ vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...parent, protocol: "SIMULATOR" });
+ render(<LegacyPanel tenantId="t" siteId="s" mapping={mapping} protocol="SIMULATOR" onClose={() => {}} />);
+ await screen.findByDisplayValue("Simulator");
+ for (const name of ["Save Mapping", "Delete Points", "Simulator Defaults"]) {
+  expect(screen.getByRole("button", { name })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name }));
+ }
+ expect(BmsApi.upsertHvacPointMapping).not.toHaveBeenCalled();
+ expect(BmsApi.deleteHvacPointMapping).not.toHaveBeenCalled();
+ expect(BmsApi.createSimulatorPointMappingDefaults).not.toHaveBeenCalled();
+});
+
+it("reserves simulator defaults for ROOT_ADMIN without granting mapping mutation", async () => {
+ permissions.roles = ["ROOT_ADMIN"];
+ render(<LegacyPanel tenantId="t" siteId="s" mapping={mapping} protocol="SIMULATOR" edgeControllerId="edge" onClose={() => {}} />);
+ const defaults = await screen.findByRole("button", { name: "Simulator Defaults" });
+ expect(screen.getByRole("button", { name: "Save Mapping" })).toBeDisabled();
+ expect(BmsApi.getHvacPointMapping).not.toHaveBeenCalled();
+ fireEvent.click(defaults);
+ await waitFor(() => expect(BmsApi.createSimulatorPointMappingDefaults).toHaveBeenCalledWith("t", "s", "h", { edgeControllerId: "edge", externalDeviceId: "d", unitName: "Unit" }));
 });

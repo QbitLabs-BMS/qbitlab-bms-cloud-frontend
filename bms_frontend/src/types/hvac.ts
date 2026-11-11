@@ -50,3 +50,23 @@ export type HvacCurrentState = {
   telemetryTime: string;
   source?: string;
 };
+
+export type HvacPointReading = {
+  pointId: string;
+  pointKey: string;
+  valueType: string;
+  numericValue?: number | null;
+  booleanValue?: boolean | null;
+  textValue?: string | null;
+  engineeringUnit?: string | null;
+};
+export type HvacPointTelemetry = {
+  tenantId: string;
+  siteId: string;
+  hvacId: string;
+  externalDeviceId: string;
+  configVersion: number;
+  timestamp: string;
+  source: string;
+  readings: HvacPointReading[];
+};

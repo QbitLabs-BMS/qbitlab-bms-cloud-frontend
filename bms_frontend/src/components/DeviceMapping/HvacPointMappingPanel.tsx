@@ -1,3 +1,4 @@
+import { keycloak } from "@/keycloak";
 import { HVAC_PROTOCOLS, HVAC_PROTOCOL_LABELS, canonicalProtocol, protocolError } from "@/utils/hvacProtocol";
  /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -195,6 +196,10 @@ function responseToForm(
     protocol: cleanProtocol(response.protocol ?? fallback.protocol),
     externalDeviceId: response.externalDeviceId ?? fallback.externalDeviceId,
     unitName: response.unitName ?? fallback.unitName,
+    modbusTcpHost: response.modbusTcpHost ?? null,
+    modbusTcpPort: response.modbusTcpPort ?? null,
+    modbusUnitId: response.modbusUnitId ?? null,
+    modbusRtuBusId: response.modbusRtuBusId ?? null,
 
     temperaturePoint: response.temperaturePoint ?? "",
     setpointPoint: response.setpointPoint ?? "",
@@ -227,6 +232,10 @@ export default function HvacPointMappingPanel({
   compatibilityIssue,
   expectedProtocol,
 }: Props) {
+  const hasRole = (role: string) => Boolean(keycloak.authenticated && (keycloak.hasRealmRole(role) || keycloak.hasResourceRole(role, "bms-frontend")));
+  const canRead = hasRole("BMS_ADMIN") || hasRole("SITE_MANAGER");
+  const canMutate = hasRole("BMS_ADMIN");
+  const canDefaults = hasRole("ROOT_ADMIN");
   const defaultForm = useMemo(
     () => buildDefaultForm(mapping, edgeControllerId, protocol),
     [mapping, edgeControllerId, protocol]
@@ -267,6 +276,7 @@ export default function HvacPointMappingPanel({
     setForm((prev) => ({
       ...prev,
       protocol: nextProtocol,
+      modbusTcpHost: null, modbusTcpPort: null, modbusUnitId: null, modbusRtuBusId: null,
 
       temperaturePoint: points.temperaturePoint,
       setpointPoint: points.setpointPoint,
@@ -289,7 +299,10 @@ export default function HvacPointMappingPanel({
   };
 
   const loadPointMapping = async () => {
+    if (!canRead) { setLoading(false); return; }
     const generation = ++loadGeneration.current;
+    setExisting(null);
+    setForm(defaultForm);
     setLoading(true);
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -308,6 +321,7 @@ export default function HvacPointMappingPanel({
         return;
       }
 
+      if (data.tenantId !== tenantId || data.siteId !== siteId || data.hvacId !== mapping.hvacId || data.externalDeviceId !== mapping.externalDeviceId) throw new Error("Point mapping scope mismatch. Refresh before editing.");
       setExisting(data);
       setForm(responseToForm(data, defaultForm));
     } catch (error: any) {
@@ -332,10 +346,10 @@ export default function HvacPointMappingPanel({
     void loadPointMapping();
     return () => { loadGeneration.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tenantId, siteId, mapping.hvacId]);
+  }, [tenantId, siteId, mapping.hvacId, mapping.externalDeviceId]);
 
   const saveManual = async () => {
-    if (invalidSelection || compatibilityIssue || loading || !canonicalProtocol(currentProtocol)) return;
+    if (!canMutate || invalidSelection || compatibilityIssue || loading || !canonicalProtocol(currentProtocol)) return;
     if (!["SIMULATOR", "BACNET", "BACNET_IP", "MODBUS", "MODBUS_TCP", "MODBUS_RTU"].includes(currentProtocol)) {
       setErrorMessage("Select a supported protocol before saving.");
       return;
@@ -362,6 +376,7 @@ export default function HvacPointMappingPanel({
         form
       );
 
+      if (generation !== loadGeneration.current) return;
       setExisting(saved);
       setForm(responseToForm(saved, form));
       setSuccessMessage("Point mapping saved successfully.");
@@ -377,12 +392,13 @@ export default function HvacPointMappingPanel({
   };
 
   const createSimulatorDefaults = async () => {
-    if (compatibilityIssue || invalidSelection || loading || currentProtocol !== "SIMULATOR") return;
+    if (!canDefaults || compatibilityIssue || invalidSelection || loading || currentProtocol !== "SIMULATOR") return;
     if (!edgeControllerId) {
       setErrorMessage("Edge controller assignment is missing for this site.");
       return;
     }
 
+    const generation = loadGeneration.current;
     setSaving(true);
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -399,6 +415,7 @@ export default function HvacPointMappingPanel({
         }
       );
 
+      if (generation !== loadGeneration.current) return;
       setExisting(saved);
       setForm(
         responseToForm(saved, buildDefaultForm(mapping, edgeControllerId, "SIMULATOR"))
@@ -416,6 +433,7 @@ export default function HvacPointMappingPanel({
   };
 
   const deletePointMapping = async () => {
+    if (!canMutate) return;
     if (!window.confirm("Delete point mapping for this HVAC?")) {
       return;
     }
@@ -511,6 +529,8 @@ export default function HvacPointMappingPanel({
     if (["MODBUS", "MODBUS_TCP", "MODBUS_RTU"].includes(currentProtocol)) return row.modbus;
     return currentProtocol === "SIMULATOR" ? row.simulator : "";
   };
+
+  if (!canRead && !canDefaults) return <BmsCard variant="section">Point mapping requires BMS_ADMIN or SITE_MANAGER access.</BmsCard>;
 
   return (
     <BmsCard variant="section" className="p-5">
@@ -668,6 +688,14 @@ export default function HvacPointMappingPanel({
             </label>
           </div>
 
+          {(currentProtocol === "MODBUS_TCP" || currentProtocol === "MODBUS_RTU") && <fieldset disabled={!canMutate || saving} className="grid gap-3 md:grid-cols-3">
+            <legend>Modbus target</legend>
+            {currentProtocol === "MODBUS_TCP" ? <>
+              <BmsInput label="TCP host" value={form.modbusTcpHost ?? ""} onChange={e => updateField("modbusTcpHost", e.target.value || null)} />
+              <BmsInput label="TCP port" type="number" min={1} max={65535} value={form.modbusTcpPort ?? ""} onChange={e => updateField("modbusTcpPort", e.target.value === "" ? null : Number(e.target.value))} />
+            </> : <BmsInput label="RTU bus ID" value={form.modbusRtuBusId ?? ""} onChange={e => updateField("modbusRtuBusId", e.target.value || null)} />}
+            <BmsInput label={currentProtocol === "MODBUS_RTU" ? "RTU slave ID" : "TCP unit ID"} type="number" min={currentProtocol === "MODBUS_RTU" ? 1 : 0} max={247} value={form.modbusUnitId ?? ""} onChange={e => updateField("modbusUnitId", e.target.value === "" ? null : Number(e.target.value))} />
+          </fieldset>}
           <div className="overflow-x-auto rounded-3xl border border-white/10">
             <table className="min-w-full border-separate border-spacing-0">
               <thead>
@@ -786,7 +814,7 @@ export default function HvacPointMappingPanel({
                   type="button"
                   variant="secondary"
                   onClick={() => void createSimulatorDefaults()}
-                  disabled={saving || loading || Boolean(compatibilityIssue) || invalidSelection}
+                  disabled={!canDefaults || saving || loading || Boolean(compatibilityIssue) || invalidSelection}
                 >
                   <Sparkles className="h-4 w-4" />
                   Simulator Defaults
@@ -808,7 +836,7 @@ export default function HvacPointMappingPanel({
                   type="button"
                   variant="danger"
                   onClick={() => void deletePointMapping()}
-                  disabled={saving}
+                  disabled={!canMutate || saving}
                 >
                   Delete Points
                 </BmsButton>
@@ -818,7 +846,7 @@ export default function HvacPointMappingPanel({
                 type="button"
                 variant="primary"
                 onClick={() => void saveManual()}
-                disabled={saving || loading || Boolean(compatibilityIssue) || invalidSelection || !canonicalProtocol(currentProtocol)}
+                disabled={!canMutate || saving || loading || Boolean(compatibilityIssue) || invalidSelection || !canonicalProtocol(currentProtocol)}
               >
                 <Save className="h-4 w-4" />
                 {saving ? "Saving..." : "Save Mapping"}

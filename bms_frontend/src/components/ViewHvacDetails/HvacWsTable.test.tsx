@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ clients: [] as any[], listeners: new Set<() => void>(), api: vi.fn(), auth: { authenticated: true, token: 'fresh', updateToken: vi.fn(), isTokenExpired: vi.fn(() => false) } }));
 vi.mock('@/keycloak', () => ({ keycloak: mocks.auth, onSessionLoss: (fn: () => void) => { mocks.listeners.add(fn); return () => mocks.listeners.delete(fn); } }));
@@ -7,10 +7,10 @@ vi.mock('@/api/http', () => ({ api: mocks.api }));
 vi.mock('sockjs-client', () => ({ default: class {} }));
 vi.mock('@/components/Hvac/HvacCommandPanel', () => ({ default: () => null }));
 vi.mock('@stomp/stompjs', () => ({ Client: class {
-  connectHeaders = {}; callback: any; topic = ''; unsubscribe = vi.fn(); deactivate = vi.fn();
+  callbacks: Record<string, any> = {}; connectHeaders = {}; callback: any; topic = ''; unsubscribe = vi.fn(); deactivate = vi.fn();
   constructor(options: any) { Object.assign(this, options); mocks.clients.push(this); }
   activate = vi.fn();
-  subscribe(topic: string, callback: any) { this.topic = topic; this.callback = callback; return { unsubscribe: this.unsubscribe }; }
+  subscribe(topic: string, callback: any) { this.callbacks[topic] = callback; this.topic = topic; this.callback = callback; return { unsubscribe: this.unsubscribe }; }
 } }));
 import HvacWsTable from './HvacWsTable';
 beforeEach(() => { mocks.clients.length = 0; mocks.auth.authenticated = true; mocks.auth.token = 'fresh'; mocks.auth.updateToken.mockReset().mockResolvedValue(false); mocks.api.mockReset().mockResolvedValue([{ hvacId: 'h', hvacName: 'Simulator', externalDeviceId: 'hvac-1', temperature: 20 }]); });
@@ -94,4 +94,57 @@ it('does not restore old rows under a new site while its request is pending', as
  await act(async () => { resolveNew([{ hvacId: 'h', hvacName: 'New Site HVAC', externalDeviceId: 'new-device' }]); });
  expect(onSelect).toHaveBeenCalledTimes(2);
  expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ externalDeviceId: 'new-device' }));
+});
+
+const pointFrame = { tenantId: "t", siteId: "s", hvacId: "h", externalDeviceId: "hvac-1", configVersion: 2, source: "EDGE:one", timestamp: "2026-11-11T00:00:00Z", readings: [{ pointId: "p", pointKey: "vendor-pressure", valueType: "float32", numericValue: 42 }] };
+it("subscribes to scoped point events, rejects identity mismatches and clears on logout", async () => {
+ render(<HvacWsTable tenantId="t" siteId="s" />);
+ fireEvent.click(await screen.findByText("Simulator"));
+ const client = mocks.clients[0]; await connect(client);
+ const send = (event: unknown) => act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify(event) }));
+ for (const mismatch of [{ tenantId: "other" }, { siteId: "other" }, { hvacId: "other" }, { externalDeviceId: "other" }]) send({ ...pointFrame, ...mismatch });
+ expect(screen.queryByText("vendor-pressure")).toBeNull();
+ send(pointFrame);
+ expect(screen.getByText("vendor-pressure")).toBeInTheDocument();
+ send({ ...pointFrame, configVersion: 1, readings: [] });
+ expect(screen.getByText("vendor-pressure")).toBeInTheDocument();
+ act(() => mocks.listeners.forEach(fn => fn()));
+ expect(screen.queryByText("vendor-pressure")).toBeNull();
+ send(pointFrame);
+ expect(screen.queryByText("vendor-pressure")).toBeNull();
+});
+it("clears point readings when the selected device changes and ignores the old device", async () => {
+ mocks.api.mockResolvedValue([{ hvacId: "h", hvacName: "First", externalDeviceId: "hvac-1" }, { hvacId: "h2", hvacName: "Second", externalDeviceId: "hvac-2" }]);
+ render(<HvacWsTable tenantId="t" siteId="s" />);
+ fireEvent.click(await screen.findByText("First"));
+ const client = mocks.clients[0]; await connect(client);
+ const send = () => act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify(pointFrame) }));
+ send(); expect(screen.getByText("vendor-pressure")).toBeInTheDocument();
+ fireEvent.click(screen.getByText("Second"));
+ expect(screen.queryByText("vendor-pressure")).toBeNull();
+ send(); expect(screen.queryByText("vendor-pressure")).toBeNull();
+});
+
+it("clears point data across site changes, rejects malformed and late frames", async () => {
+ const view = render(<HvacWsTable tenantId="t" siteId="s" />);
+ fireEvent.click(await screen.findByText("Simulator"));
+ const old = mocks.clients[0]; await connect(old);
+ const point = old.callbacks["/topic/tenants/t/sites/s/hvac-points"];
+ act(() => point({ body: JSON.stringify(pointFrame) }));
+ expect(screen.getByText("vendor-pressure")).toBeInTheDocument();
+ view.rerender(<HvacWsTable tenantId="t" siteId="new" />);
+ fireEvent.click(await screen.findByText("Simulator"));
+ await connect(mocks.clients[1]);
+ act(() => { point({ body: JSON.stringify(pointFrame) }); mocks.clients[1].callbacks["/topic/tenants/t/sites/new/hvac-points"]({ body: "invalid JSON" }); });
+ expect(screen.queryByText("vendor-pressure")).toBeNull();
+});
+it("clears point readings on transport disconnect", async () => {
+ render(<HvacWsTable tenantId="t" siteId="s" />);
+ fireEvent.click(await screen.findByText("Simulator"));
+ const client = mocks.clients[0]; await connect(client);
+ act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify(pointFrame) }));
+ expect(screen.getByText("vendor-pressure")).toBeInTheDocument();
+ act(() => client.onWebSocketClose({}));
+ act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify(pointFrame) }));
+ expect(screen.queryByText("vendor-pressure")).toBeNull();
 });

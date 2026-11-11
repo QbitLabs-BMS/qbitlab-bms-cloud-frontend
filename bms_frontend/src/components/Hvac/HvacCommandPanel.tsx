@@ -84,6 +84,8 @@ export default function HvacCommandPanel({
   const [customToDate, setCustomToDate] = useState("");
   const [customToTime, setCustomToTime] = useState("");
 
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const sessionEnded = useRef(false);
   const [loading, setLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastCommand, setLastCommand] = useState<EdgeCommandResponse | null>(
@@ -174,6 +176,8 @@ export default function HvacCommandPanel({
   const commandBusy = useRef(false);
   useEffect(() => {
     generation.current += 1;
+    sessionEnded.current = false;
+    setHistoryError(null);
     commandBusy.current = false;
     setLoading(false);
     setRecentCommands([]);
@@ -181,6 +185,9 @@ export default function HvacCommandPanel({
     setStatusMessage(null);
     const unsubscribe = onSessionLoss(() => {
       generation.current += 1;
+      sessionEnded.current = true;
+      setHistoryError(null);
+      setCurrentUser(null);
       setLastCommand(null);
       setRecentCommands([]);
       setStatusMessage(null);
@@ -191,7 +198,7 @@ export default function HvacCommandPanel({
   const canRestart = isAdmin || isSiteManager || isTechnician;
 
   const canSimulateFault = isAdmin && isSimulator && !isProduction;
-  const canClearFault = (isAdmin || isSiteManager) && !isProduction;
+  const canClearFault = isSimulator && (isAdmin || isSiteManager) && !isProduction;
 
   function buildCustomDateTime(
     date: string,
@@ -309,15 +316,21 @@ export default function HvacCommandPanel({
   }, [selectedHvac?.hvacId, selectedHvac?.externalDeviceId]);
 
   const refreshRecentCommands = useCallback(async () => {
-    if (!tenantId || !siteId) return;
+    if (!tenantId || !siteId || sessionEnded.current || !keycloak.authenticated) return;
 
     const current = generation.current;
     try {
       const data = await BmsApi.listHvacCommands(tenantId, siteId);
-      if (current === generation.current) setRecentCommands(data);
+      if (current === generation.current) {
+        setRecentCommands(data.filter(command => command.tenantId === tenantId && command.siteId === siteId));
+        setHistoryError(null);
+      }
     } catch (error) {
       console.error("Failed to load recent HVAC commands", error);
-      if (current === generation.current) setRecentCommands([]);
+      if (current === generation.current) {
+        setRecentCommands([]);
+        setHistoryError("Command history could not be loaded. Refresh to check the outcome; do not retry a command blindly.");
+      }
     }
   }, [tenantId, siteId]);
 
@@ -340,6 +353,10 @@ export default function HvacCommandPanel({
   }, [tenantId, siteId, hasActiveCommands, refreshRecentCommands]);
 
   function getCommandMessage(command: EdgeCommandResponse) {
+    if (command.status === "UNCERTAIN" || command.status === "UNKNOWN" || !["PENDING", "PICKED_UP", "COMPLETED", "FAILED", "REJECTED", "EXPIRED", "CANCELLED"].includes(command.status ?? "")) {
+      return "Command outcome is uncertain or unknown. Verify equipment state and command history; do not retry blindly.";
+    }
+    if (command.status === "CANCELLED") return "Command cancelled.";
     if (command.status === "REJECTED") {
       return (
         command.rejectedReason ||
@@ -353,7 +370,7 @@ export default function HvacCommandPanel({
     }
 
     if (command.status === "EXPIRED") {
-      return command.errorMessage || "Command expired before edge picked it up.";
+      return command.errorMessage || "Command expired. Verify equipment state before submitting another command.";
     }
 
     if (command.status === "COMPLETED") {
@@ -449,7 +466,11 @@ export default function HvacCommandPanel({
     commandType: HvacCommandType,
     value?: boolean | number | string | null
   ) {
-    if (commandBusy.current) return;
+    if (commandBusy.current || sessionEnded.current || !keycloak.authenticated) return;
+    if (!isSimulator) {
+      setStatusMessage("Physical commands are unavailable: backend authorization has not been verified.");
+      return;
+    }
     if (!canSendCommand || !selectedHvac) {
       setStatusMessage(
         "Please select a mapped HVAC with hvacId, externalDeviceId, protocol, and edgeControllerId."
@@ -553,12 +574,8 @@ export default function HvacCommandPanel({
       }
       console.error(error);
 
-      setStatusMessage(
-        error?.response?.data?.message ||
-          error?.response?.data?.error ||
-          error?.message ||
-          "Failed to queue command"
-      );
+      setStatusMessage("Command submission could not be confirmed. Check history and equipment state; do not retry blindly.");
+      void refreshRecentCommands();
     } finally {
       if (current === generation.current) { commandBusy.current = false; setLoading(false); }
     }
@@ -571,6 +588,8 @@ export default function HvacCommandPanel({
       case "PENDING":
       case "PICKED_UP":
         return "bg-cyan-500/10 text-cyan-200 border-cyan-400/20";
+      case "UNCERTAIN":
+      case "UNKNOWN":
       case "EXPIRED":
         return "bg-amber-500/10 text-amber-200 border-amber-400/20";
       case "REJECTED":
@@ -676,8 +695,7 @@ export default function HvacCommandPanel({
 
           {!isSimulator && (
             <p className="mt-3 rounded-2xl border border-cyan-300/20 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-100">
-              Real device mode: BACnet/Modbus commands are limited to safe
-              writable actions configured by backend safety rules.
+              Physical commands are unavailable: backend authorization has not been verified. Monitoring and mapping do not authorize equipment control.
             </p>
           )}
         </BmsCard>
@@ -712,7 +730,7 @@ export default function HvacCommandPanel({
               style={{ minHeight: "3rem" }}
               variant="success"
               className={demoButtonClass}
-              disabled={loading || !canSendCommand || !canSetOnOff}
+              disabled={!isSimulator || loading || !canSendCommand || !canSetOnOff}
               onClick={() => {
                 setOnState(true);
                 sendCommand("SET_ON_OFF", true);
@@ -726,7 +744,7 @@ export default function HvacCommandPanel({
               style={{ minHeight: "3rem" }}
               variant="danger"
               className={demoButtonClass}
-              disabled={loading || !canSendCommand || !canSetOnOff}
+              disabled={!isSimulator || loading || !canSendCommand || !canSetOnOff}
               onClick={() => {
                 setOnState(false);
                 sendCommand("SET_ON_OFF", false);
@@ -761,7 +779,7 @@ export default function HvacCommandPanel({
               type="button"
               style={{ minHeight: "3rem" }}
               variant="primary"
-              disabled={loading || !canSendCommand || !canSetSetpoint}
+              disabled={!isSimulator || loading || !canSendCommand || !canSetSetpoint}
               onClick={() => sendCommand("SET_SETPOINT", Number(setpoint))}
               className={`shrink-0 ${demoButtonClass}`}
             >
@@ -783,7 +801,7 @@ export default function HvacCommandPanel({
               type="button"
               style={{ minHeight: "3rem" }}
               variant="secondary"
-              disabled={loading || !canSendCommand || !canRestart}
+              disabled={!isSimulator || loading || !canSendCommand || !canRestart}
               onClick={() => sendCommand("RESTART_HVAC", null)}
             >
               Restart HVAC
@@ -902,6 +920,7 @@ export default function HvacCommandPanel({
           </BmsButton>
         </div>
 
+        {historyError && <p role="alert">{historyError}</p>}
         <div role="group" aria-label="Command history filters" className="mb-3 flex min-w-0 flex-wrap items-center gap-2">
           {(["ALL", "ACTIVE", "COMPLETED", "REJECTED", "EXPIRED"] as const).map(
             (filter) => (
@@ -1032,7 +1051,7 @@ export default function HvacCommandPanel({
                     colSpan={canAuditCommands ? 9 : 8}
                     className="px-3 py-4 text-center text-slate-500"
                   >
-                    {isTechnicianOnly
+                    {historyError ? "Command history unavailable." : isTechnicianOnly
                       ? "You have no commands for this filter."
                       : "No commands for this filter."}
                   </td>
@@ -1057,12 +1076,12 @@ export default function HvacCommandPanel({
                           command.status
                         )}`}
                       >
-                        {command.status ?? "-"}
+                        {command.status ?? "UNKNOWN"}
                       </span>
                     </td>
 
                     <td className="max-w-62.5 truncate px-3 py-2 text-xs text-slate-400">
-                      {command.rejectedReason ||
+                      {["UNCERTAIN", "UNKNOWN"].includes(command.status ?? "UNKNOWN") ? getCommandMessage(command) : command.rejectedReason ||
                         command.errorMessage ||
                         command.safetyCheckResult ||
                         "-"}

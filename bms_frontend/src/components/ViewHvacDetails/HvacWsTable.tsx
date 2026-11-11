@@ -25,6 +25,8 @@ import { api } from "@/api/http";
 import { keycloak, onSessionLoss } from "@/keycloak";
 
 import type { HvacDto } from "@/api/bms";
+import HvacPointMonitoringPanel from "@/components/Hvac/HvacPointMonitoringPanel";
+import type { HvacPointTelemetry } from "@/types/hvac";
 import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
 
 function resolveExternalDeviceId(row: any): string | undefined {
@@ -90,6 +92,11 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
 }) => {
   const [rows, setRows] = useState<HvacSiteDetailsDto[]>([]);
   const [selectedHvac, setSelectedHvac] = useState<any | null>(null);
+  const [pointEvent, setPointEvent] = useState<HvacPointTelemetry | null>(null);
+  const selectedRef = useRef(selectedHvac);
+  selectedRef.current = selectedHvac;
+  useEffect(() => { setPointEvent(null); }, [tenantId, siteId, edgeControllerId, selectedHvac?.hvacId, selectedHvac?.externalDeviceId, selectedHvac?.protocol]);
+  const pointSubscriptionRef = useRef<StompSubscription | null>(null);
   const restoredSelectionRef = useRef<string | null>(null);
 
   const [loading, setLoading] = useState<boolean>(true);
@@ -181,7 +188,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
         );
 
         if (!isCurrent()) return;
-        const mappedRows = Array.isArray(data) ? data : [];
+        const mappedRows = Array.isArray(data) ? data.filter(row => (!row.tenantId || row.tenantId === tenantId) && (!row.siteId || row.siteId === siteId)) : [];
         const mergedRows = mergeMappedRowsWithLiveData(mappedRows);
 
         rowsRef.current = mergedRows;
@@ -197,6 +204,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
           rowsRef.current = [];
           setRows([]);
           setSelectedHvac(null);
+          setPointEvent(null);
           void clientRef.current?.deactivate();
         }
         setError(
@@ -268,6 +276,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
     if (!tenantId || !siteId) return;
 
     let disposed = false;
+    let connectionGeneration = 0;
     const isCurrent = () => !disposed && !blockedRef.current && Boolean(keycloak.authenticated) &&
       scopeRef.current.tenantId === tenantId && scopeRef.current.siteId === siteId;
     const deny = () => {
@@ -280,6 +289,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
       rowsRef.current = [];
       setRows([]);
       setSelectedHvac(null);
+      setPointEvent(null);
       void client.deactivate();
     };
 
@@ -323,11 +333,28 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
       debug: () => undefined,
 
       onConnect: () => {
+        const connection = ++connectionGeneration;
         if (!isCurrent()) { void client.deactivate(); return; }
         subscriptionRef.current?.unsubscribe();
 
+        pointSubscriptionRef.current?.unsubscribe();
+        setPointEvent(null);
+        pointSubscriptionRef.current = client.subscribe(`${topic}-points`, (message: IMessage) => {
+          if (!isCurrent() || connection !== connectionGeneration) return;
+          try {
+            const event: HvacPointTelemetry = JSON.parse(message.body);
+            const selected = selectedRef.current;
+            if (!selected || event.tenantId !== tenantId || event.siteId !== siteId ||
+              event.hvacId !== selected.hvacId || event.externalDeviceId !== selected.externalDeviceId ||
+              !Number.isSafeInteger(event.configVersion) || event.configVersion < 1 ||
+              typeof event.source !== "string" || !Number.isFinite(Date.parse(event.timestamp)) ||
+              !Array.isArray(event.readings) || event.readings.some(reading => !reading || typeof reading.pointId !== "string" || typeof reading.pointKey !== "string" || typeof reading.valueType !== "string")) return;
+            setPointEvent(previous => previous && (event.configVersion < previous.configVersion ||
+              event.configVersion === previous.configVersion && Date.parse(event.timestamp) < Date.parse(previous.timestamp)) ? previous : event);
+          } catch { /* Invalid frames cannot replace verified scoped readings. */ }
+        });
         subscriptionRef.current = client.subscribe(topic, (message: IMessage) => {
-          if (!isCurrent()) return;
+          if (!isCurrent() || connection !== connectionGeneration) return;
           try {
             const parsed = JSON.parse(message.body);
 
@@ -338,6 +365,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
             const nextLiveMap = new Map(liveByDeviceIdRef.current);
 
             for (const row of liveRows) {
+              if (row.tenantId && row.tenantId !== tenantId || row.siteId && row.siteId !== siteId) continue;
               const key = (row.deviceId || "").trim().toLowerCase();
 
               if (key) {
@@ -430,6 +458,8 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
       },
 
       onWebSocketClose: (event) => {
+        connectionGeneration++;
+        if (!disposed) setPointEvent(null);
         if (manuallyClosingRef.current) {
           return;
         }
@@ -450,10 +480,12 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
       subscriptionRef.current?.unsubscribe();
       subscriptionRef.current = null;
 
+      pointSubscriptionRef.current?.unsubscribe();
+      pointSubscriptionRef.current = null;
       client.deactivate();
       clientRef.current = null;
     };
-  }, [tenantId, siteId, updateRows]);
+  }, [tenantId, siteId, edgeControllerId, updateRows]);
 
   /**
    * Refresh mapped rows when browser tab becomes active again.
@@ -776,6 +808,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
         </div>
       </div>
 
+      {selectedHvac && <HvacPointMonitoringPanel event={pointEvent && pointEvent.tenantId === tenantId && pointEvent.siteId === siteId && pointEvent.hvacId === selectedHvac.hvacId && pointEvent.externalDeviceId === selectedHvac.externalDeviceId ? pointEvent : null} />}
       {canUseCommandPanel ? (
         <HvacCommandPanel
           tenantId={tenantId}

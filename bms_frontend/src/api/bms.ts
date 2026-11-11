@@ -847,6 +847,10 @@ export type OpenAiHvacInsightResponse = {
 export type HvacPointMappingProtocol = CanonicalHvacProtocol | string;
 
 export type HvacPointMappingRequest = {
+  modbusTcpHost?: string | null;
+  modbusTcpPort?: number | null;
+  modbusUnitId?: number | null;
+  modbusRtuBusId?: string | null;
   edgeControllerId?: string | null;
 
   protocol: HvacPointMappingProtocol;
@@ -875,6 +879,10 @@ export type HvacPointMappingRequest = {
 };
 
 export type HvacPointMappingResponse = {
+  modbusTcpHost?: string | null;
+  modbusTcpPort?: number | null;
+  modbusUnitId?: number | null;
+  modbusRtuBusId?: string | null;
   id: string;
 
   tenantId: string;
