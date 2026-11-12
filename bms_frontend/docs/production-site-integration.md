@@ -1,38 +1,35 @@
 # PRODUCTION site selection integration
 
-The existing Edge Controller Setup page sends the confirmed bodyless PUT to
+The existing Edge Controller Setup page sends the bodyless PUT to
 `/api/admin/tenants/{tenantId}/sites/{siteId}/edge-assignments/{edgeControllerId}/production-site`
 using the shared Keycloak-authenticated API client. Only authenticated ROOT_ADMIN
 or ADMIN users see the action; backend authorization remains authoritative for
-tenant and assignment access. The action neither reassigns a controller nor calls
-Simulator, DEMO activation, mapping, registration, or physical command APIs.
+tenant and assignment access. Confirmation and HTTP error messages are preserved.
 
-After acceptance, the page re-reads the existing assigned-controller endpoint.
-Selection remains explicitly unavailable; no browser state is used as ownership
-proof. Failed refresh is distinguished from a failed selection request.
+After acceptance, the page refreshes the existing GET
+`/api/admin/tenants/{tenantId}/sites/{siteId}/edge-controller`.
+Its response is the authority for selection; PUT success alone never determines
+ownership. The old status is hidden while refreshing and after a failed refresh.
 
-## Backend contract gap
+The backend read contract supplied by the backend owner (implemented locally on
+Windows Acer; the inspected GitHub branch still has the older DTO) adds nullable
+UUID fields `productionTenantId`, `productionSiteId`, boolean
+`productionSiteSelected`, and string `productionSiteSelectionState`:
 
-GitHub could not resolve commit `257feb0` (422: No commit found for SHA).
-Read-only inspection of branch `8-c7a3-qualification-closure-backend`, at tree
-`e9a28921c3b4f54c53027809222f6533d3c591c6`, found:
+| State | Display |
+| --- | --- |
+| UNASSIGNED | No PRODUCTION Site Selected |
+| SELECTED_HERE | Current PRODUCTION Site |
+| SELECTED_OTHER_SITE | Another PRODUCTION Site Selected |
+| INVALID | PRODUCTION Site Configuration Invalid |
+| REDACTED | PRODUCTION Site Selected — Details Restricted |
 
-- GET `/api/admin/tenants/{tenantId}/sites/{siteId}/edge-controller` returns
-  `EdgeControllerViewResponse`, with controller, assignment, tenant/site,
-  active, and telemetry metadata, but no selected PRODUCTION site.
-- GET `/api/admin/tenants/{tenantId}/sites/{siteId}/edge-assignment` returns
-  `SiteEdgeAssignmentResponse`, also without PRODUCTION selection.
-- GET `/api/admin/tenants/{tenantId}/sites/{siteId}/edge-assignments` returns
-  assignment id, controller id, tenant/site id, active, and createdAt only.
-- The remote branch's `EdgeSiteAssignmentController` does not yet contain the
-  confirmed PUT. The frontend uses the user's confirmed local backend contract.
+For SELECTED_OTHER_SITE, only identities actually returned by the authorized GET
+are displayed. REDACTED and INVALID never display identity fields. Missing,
+unknown, inconsistent current-site, or mismatched assignment responses show
+selection unavailable. Fields are optional in the frontend type to support older
+servers without inventing ownership. No extra read endpoint is used.
 
-To display current ownership, the backend must supply a documented authorized
-read response indicating whether this exact tenant/site/controller assignment is
-currently selected for PRODUCTION (including explicit no-selection semantics).
-If it instead returns the selected site identity, define the tenant/site scope and
-cross-tenant disclosure rules. This can extend an existing response; no new
-endpoint is assumed here. Also verify ROOT_ADMIN can read the setup endpoint:
-the inspected GET annotation lists ADMIN, BMS_ADMIN, SITE_MANAGER only.
-
-No backend files were modified.
+Deployment requires the backend read extension described above. No backend files
+were modified. Simulator, DEMO activation, mapping, registration, and physical
+command APIs are unchanged.

@@ -673,6 +673,12 @@ export type EdgeControllerViewResponse = {
 
   active: boolean;
 
+  // Optional for compatibility with servers that predate selection readback.
+  productionTenantId?: string | null;
+  productionSiteId?: string | null;
+  productionSiteSelected?: boolean | null;
+  productionSiteSelectionState?: string | null;
+
   lastSeenAt?: string | null;
   registeredAt?: string | null;
   revokedAt?: string | null;

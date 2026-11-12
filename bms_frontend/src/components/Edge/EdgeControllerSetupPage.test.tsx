@@ -25,7 +25,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   session.root = true;
   session.authenticated = true;
-  vi.mocked(BmsApi.getSiteEdgeController).mockResolvedValue({ edgeControllerId: "edge", edgeKey: "key", name: "Existing edge", status: "OFFLINE" } as Awaited<ReturnType<typeof BmsApi.getSiteEdgeController>>);
+  vi.mocked(BmsApi.getSiteEdgeController).mockResolvedValue({ edgeControllerId: "edge", edgeKey: "key", name: "Existing edge", status: "OFFLINE", tenantId: "t", siteId: "s", active: true } as Awaited<ReturnType<typeof BmsApi.getSiteEdgeController>>);
   vi.mocked(issueEdgeR1Credential).mockResolvedValue(credential);
   vi.mocked(rotateEdgeR1Credential).mockResolvedValue({ ...credential, epoch: 2 });
   vi.spyOn(window, "confirm").mockReturnValue(true);
@@ -219,6 +219,85 @@ describe("R1 rotation management", () => {
 
 
 describe("PRODUCTION site selection", () => {
+  it.each([
+    [true, "t", "s", "Current PRODUCTION Site"],
+    [false, null, null, "No PRODUCTION Site Selected"],
+    [undefined, null, null, "Selection status unavailable"],
+    [true, "private-tenant", "private-site", "Selection status unavailable"],
+  ])("renders selection %s without disclosing other identities", async (selected, selectedTenant, selectedSite, label) => {
+    const edge = await BmsApi.getSiteEdgeController("t", "s");
+    vi.mocked(BmsApi.getSiteEdgeController).mockClear().mockResolvedValue({ ...edge,
+      productionTenantId: selectedTenant, productionSiteId: selectedSite,
+      productionSiteSelected: selected, productionSiteSelectionState: selected === true ? "SELECTED_HERE" : selected === false ? "UNASSIGNED" : undefined,
+    });
+    await openPage();
+    expect(screen.getByText(new RegExp(label))).toBeVisible();
+    expect(screen.queryByText(/private-tenant|private-site/)).toBeNull();
+  });
+
+  it.each([
+    ["SELECTED_OTHER_SITE", "Another PRODUCTION Site Selected", true],
+    ["REDACTED", "PRODUCTION Site Selected — Details Restricted", false],
+    ["INVALID", "PRODUCTION Site Configuration Invalid", false],
+    ["UNKNOWN_FUTURE_STATE", "Selection status unavailable", false],
+  ])("renders %s with authorized identity handling", async (state, label, reveal) => {
+    const edge = await BmsApi.getSiteEdgeController("t", "s");
+    vi.mocked(BmsApi.getSiteEdgeController).mockResolvedValue({ ...edge,
+      productionSiteSelectionState: state, productionSiteSelected: false,
+      productionTenantId: "returned-tenant", productionSiteId: "returned-site",
+    });
+    await openPage();
+    expect(screen.getByText(new RegExp(label))).toBeVisible();
+    expect(Boolean(screen.queryByText(/returned-tenant/))).toBe(reveal);
+    expect(Boolean(screen.queryByText(/returned-site/))).toBe(reveal);
+  });
+
+  it("does not infer another site's identity when absent", async () => {
+    const edge = await BmsApi.getSiteEdgeController("t", "s");
+    vi.mocked(BmsApi.getSiteEdgeController).mockResolvedValue({ ...edge,
+      productionSiteSelectionState: "SELECTED_OTHER_SITE", productionSiteSelected: false,
+      productionTenantId: null, productionSiteId: null,
+    });
+    await openPage();
+    expect(screen.getByText("Another PRODUCTION Site Selected")).toBeVisible();
+  });
+
+  it("uses the authoritative refreshed GET after PUT", async () => {
+    const edge = await BmsApi.getSiteEdgeController("t", "s");
+    vi.mocked(BmsApi.getSiteEdgeController).mockClear()
+      .mockResolvedValueOnce({ ...edge, productionSiteSelected: false, productionSiteSelectionState: "UNASSIGNED" })
+      .mockResolvedValue({ ...edge, productionSiteSelected: true, productionSiteSelectionState: "SELECTED_HERE", productionTenantId: "t", productionSiteId: "s" });
+    vi.mocked(setProductionSite).mockResolvedValue(undefined);
+    await openPage();
+    expect(screen.getByText(/No PRODUCTION Site Selected/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Set as PRODUCTION Site" }));
+    expect(await screen.findByText(/Current PRODUCTION Site/)).toBeVisible();
+    expect(BmsApi.getSiteEdgeController).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not infer selection when the refreshed GET still reports false", async () => {
+    const edge = await BmsApi.getSiteEdgeController("t", "s");
+    vi.mocked(BmsApi.getSiteEdgeController).mockResolvedValue({ ...edge, productionSiteSelected: false, productionSiteSelectionState: "UNASSIGNED" });
+    vi.mocked(setProductionSite).mockResolvedValue(undefined);
+    await openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Set as PRODUCTION Site" }));
+    await screen.findByText(/Assigned controller refreshed/);
+    expect(screen.getByText(/No PRODUCTION Site Selected/)).toBeVisible();
+  });
+
+  it("invalidates old selection when refresh fails", async () => {
+    const edge = await BmsApi.getSiteEdgeController("t", "s");
+    vi.mocked(BmsApi.getSiteEdgeController).mockResolvedValueOnce({ ...edge, productionSiteSelected: true, productionSiteSelectionState: "SELECTED_HERE" })
+      .mockRejectedValue({ status: 403 });
+    vi.mocked(setProductionSite).mockResolvedValue(undefined);
+    await openPage();
+    expect(screen.getByText(/Current PRODUCTION Site/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Set as PRODUCTION Site" }));
+    await screen.findByText(/refreshing the assignment failed/);
+    expect(screen.queryByText(/Current PRODUCTION Site/)).toBeNull();
+    expect(screen.getByText(/Selection status unavailable/)).toBeVisible();
+  });
+
   it("requires confirmation and refreshes without claiming ownership", async () => {
     vi.mocked(setProductionSite).mockResolvedValue(undefined);
     await openPage();

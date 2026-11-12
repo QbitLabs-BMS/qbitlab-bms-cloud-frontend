@@ -364,10 +364,36 @@ export default function EdgeControllerSetupPage() {
   );
 }
 
+function productionSelectionLabel(edge: EdgeControllerViewResponse, tenantId: string, siteId: string) {
+  if (edge.tenantId !== tenantId || edge.siteId !== siteId) return "Selection status unavailable for this assignment.";
+  switch (edge.productionSiteSelectionState) {
+    case "SELECTED_HERE":
+      if (edge.productionSiteSelected !== true
+        || (edge.productionTenantId != null && edge.productionTenantId !== tenantId)
+        || (edge.productionSiteId != null && edge.productionSiteId !== siteId)) {
+        return "Selection status unavailable for this assignment.";
+      }
+      return "Current PRODUCTION Site";
+    case "UNASSIGNED":
+      return edge.productionSiteSelected === false && edge.productionTenantId == null && edge.productionSiteId == null
+        ? "No PRODUCTION Site Selected" : "Selection status unavailable for this assignment.";
+    case "SELECTED_OTHER_SITE": {
+      // Only this state permits displaying the authorized identity returned by the backend.
+      const identity = [edge.productionTenantId ? `Tenant: ${edge.productionTenantId}` : null,
+        edge.productionSiteId ? `Site: ${edge.productionSiteId}` : null].filter(Boolean).join(" · ");
+      return `Another PRODUCTION Site Selected${identity ? ` · ${identity}` : ""}`;
+    }
+    case "INVALID": return "PRODUCTION Site Configuration Invalid";
+    case "REDACTED": return "PRODUCTION Site Selected — Details Restricted";
+    default: return "Selection status unavailable: the server did not return a recognized PRODUCTION selection.";
+  }
+}
+
 function ProductionSitePanel({ tenantId, siteId, edge, onRefresh }: { tenantId: string; siteId: string; edge: EdgeControllerViewResponse; onRefresh: (edge: EdgeControllerViewResponse | null) => void }) {
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [sessionValid, setSessionValid] = useState(true);
+  const [selectionFresh, setSelectionFresh] = useState(true);
   const generation = useRef(0);
   const busy = useRef(false);
   const canManage = sessionValid && canManageProductionSite();
@@ -389,16 +415,18 @@ function ProductionSitePanel({ tenantId, siteId, edge, onRefresh }: { tenantId: 
     busy.current = true;
     const current = generation.current;
     setPending(true);
+    setSelectionFresh(false);
     setMessage(null);
     try {
       await setProductionSite(tenantId, siteId, edge.edgeControllerId);
       if (current !== generation.current || !canManageProductionSite()) return;
-      setMessage("PRODUCTION site selection accepted. Refreshing the assigned controller; current PRODUCTION ownership cannot yet be verified here.");
+      setMessage("PRODUCTION site selection accepted. Refreshing selection status…");
       try {
         const refreshed = await BmsApi.getSiteEdgeController(tenantId, siteId);
         if (current !== generation.current || !canManageProductionSite()) return;
         onRefresh(refreshed);
-        setMessage("PRODUCTION site selection accepted. Assigned controller refreshed. Current PRODUCTION ownership remains unavailable.");
+        setSelectionFresh(true);
+        setMessage("PRODUCTION site selection accepted. Assigned controller refreshed.");
       } catch (error) {
         if (current === generation.current) setMessage(`PRODUCTION site selection accepted, but refreshing the assignment failed. ${productionSiteError(error)}`);
       }
@@ -412,7 +440,9 @@ function ProductionSitePanel({ tenantId, siteId, edge, onRefresh }: { tenantId: 
   return <section aria-label="PRODUCTION site management" className="mt-6 space-y-3 border-t border-white/10 pt-5">
     <h2 className="text-lg font-semibold text-white">PRODUCTION site</h2>
     <p className="text-sm text-slate-300">Assigned controller: {edge.name} ({edge.edgeControllerId})</p>
-    <p className="text-sm text-amber-100">Selection status unavailable: the current controller response does not expose the selected PRODUCTION site.</p>
+    <p className="text-sm text-slate-300">{sessionValid && keycloak.authenticated && selectionFresh
+      ? productionSelectionLabel(edge, tenantId, siteId)
+      : "Selection status unavailable. Refresh the page to verify the current PRODUCTION selection."}</p>
     {!assignmentValid && <p className="text-sm text-amber-100">A valid active assignment for this tenant and site is required before selecting PRODUCTION ownership.</p>}
     {canManage && <BmsButton type="button" disabled={pending || !assignmentValid} onClick={() => void selectProductionSite()}>
       {pending ? "Setting PRODUCTION site…" : "Set as PRODUCTION Site"}
