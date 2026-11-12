@@ -58,7 +58,8 @@ export function validateManufacturerPoint(point: ManufacturerPointRequest, proto
 export default function ManufacturerPointConfigurationPanel({ tenantId, siteId, hvacId, compatibilityIssue, onParentChanged }: PointScope & { compatibilityIssue?: string | null; onParentChanged?: () => void }) {
   const scope = useMemo(() => ({ tenantId, siteId, hvacId }), [tenantId, siteId, hvacId]);
   const hasRole = (role: string) => Boolean(keycloak.authenticated && (keycloak.hasRealmRole(role) || keycloak.hasResourceRole(role, "bms-frontend")));
-  const canModify = hasRole("BMS_ADMIN");
+  const canManagePoints = () => hasRole("ROOT_ADMIN") || hasRole("BMS_ADMIN");
+  const canModify = canManagePoints();
   const canRead = canModify || hasRole("SITE_MANAGER");
   const [parent, setParent] = useState<HvacPointMappingResponse | null>(null);
   const [points, setPoints] = useState<ManufacturerPoint[]>([]);
@@ -128,7 +129,7 @@ export default function ManufacturerPointConfigurationPanel({ tenantId, siteId, 
   const field = <K extends keyof ManufacturerPointRequest>(name: K, value: ManufacturerPointRequest[K]) => setForm((previous) => previous ? { ...previous, [name]: value } : previous);
 
   async function mutate(action: () => Promise<unknown>) {
-    if (!canModify || !hasRole("BMS_ADMIN") || !ready || !physical || mutationLock.current) return;
+    if (!canModify || !canManagePoints() || !ready || !physical || mutationLock.current) return;
     mutationLock.current = true; setBusy(true); setError(null); setNotice(null);
     const current = generation.current;
     try {
@@ -159,7 +160,7 @@ export default function ManufacturerPointConfigurationPanel({ tenantId, siteId, 
       const current = generation.current;
       const freshParent = await BmsApi.getHvacPointMapping(tenantId, siteId, hvacId);
       const freshPoints = await pointsApi.list(scope);
-      if (current !== generation.current || !hasRole("BMS_ADMIN")) return;
+      if (current !== generation.current || !canManagePoints()) return;
       if (!freshParent || freshParent.tenantId !== tenantId || freshParent.siteId !== siteId || freshParent.hvacId !== hvacId || freshParent.externalDeviceId !== parent?.externalDeviceId || freshParent.protocol !== parent.protocol) throw new Error("Parent mapping changed. Refresh and review before saving.");
       if (editingId && !freshPoints.some(point => point.id === editingId)) throw new Error("This point no longer exists. Refresh before editing.");
       const freshConflict = pointConflict(request, freshPoints, freshParent, editingId, converting);
@@ -170,7 +171,7 @@ export default function ManufacturerPointConfigurationPanel({ tenantId, siteId, 
         try {
           await BmsApi.upsertHvacPointMapping(tenantId, siteId, hvacId, { ...parentMappingRequest(freshParent), [converting]: null });
           cleared = true;
-          if (current !== generation.current || !hasRole("BMS_ADMIN")) return;
+          if (current !== generation.current || !canManagePoints()) return;
           onParentChanged?.();
           await pointsApi.create(scope, request);
         } catch (failure) {
@@ -183,7 +184,7 @@ export default function ManufacturerPointConfigurationPanel({ tenantId, siteId, 
     });
   }
 
-  if (!canRead) return <BmsCard variant="section" className="mt-6 p-5">Manufacturer Point Configuration requires BMS_ADMIN or SITE_MANAGER access. Only BMS_ADMIN can modify points.</BmsCard>;
+  if (!canRead) return <BmsCard variant="section" className="mt-6 p-5">Manufacturer Point Configuration requires ROOT_ADMIN, BMS_ADMIN or SITE_MANAGER access. Only ROOT_ADMIN or BMS_ADMIN can modify points.</BmsCard>;
   return <BmsCard variant="section" className="mt-6 space-y-4 p-5">
     <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-xl font-semibold text-white">Manufacturer Point Configuration</h2><p className="text-sm text-slate-400">{protocol} · Configuration version: {ready ? parent?.configVersion ?? "—" : "—"}</p></div><div className="flex gap-2"><BmsButton disabled={loading || busy} onClick={() => { setForm(null); setDeleting(null); void refresh().catch((failure: unknown) => setError((protocolError(failure) ?? manufacturerPointError(failure)))); }}>Refresh points</BmsButton>{canModify && physical && <BmsButton variant="primary" disabled={!ready || loading || busy} onClick={() => openEditor()}>Add point</BmsButton>}</div></div>
     <p className="text-sm text-slate-400">Read/write flags describe point configuration. They do not authorize equipment commands. Existing legacy points and disabled points reserve their keys and addresses. Physical command gates remain OFF / NO-GO.</p>

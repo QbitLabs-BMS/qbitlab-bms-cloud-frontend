@@ -63,6 +63,16 @@ describe("manufacturer point configuration", () => {
     expect(screen.queryByRole("button", { name: "Edit pressure" })).not.toBeInTheDocument();
     if (role === "ADMIN") expect(api.list).not.toHaveBeenCalled();
   });
+  it.each([false, true])("allows ROOT_ADMIN physical point editing with client-role=%s", async client => {
+    auth.role = "ROOT_ADMIN"; auth.client = client;
+    await loaded();
+    expect(BmsApi.getHvacPointMapping).toHaveBeenCalledWith("t", "s", "h");
+    expect(screen.getByRole("button", { name: "Add point" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Edit pressure" }));
+    set("Display name", "Root reviewed pressure");
+    fireEvent.click(screen.getByRole("button", { name: "Save point" }));
+    await waitFor(() => expect(api.replace).toHaveBeenCalledWith(scope, "p", expect.objectContaining({ displayName: "Root reviewed pressure" })));
+  });
   it("accepts the bms-frontend BMS_ADMIN client role", async () => { auth.client = true; await loaded(); expect(screen.getByRole("button", { name: "Add point" })).toBeEnabled(); });
   it.each(["SIMULATOR", "UNKNOWN", "MODBUS", "BACNET_IP"])("does not request children for %s", async (protocol) => {
     vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue(parent(protocol)); render(<Panel {...scope} />);

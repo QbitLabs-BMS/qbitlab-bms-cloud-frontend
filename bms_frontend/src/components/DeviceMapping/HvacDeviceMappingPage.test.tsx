@@ -39,6 +39,17 @@ describe("mapping integration and legacy regression", () => {
     await screen.findByText("Manufacturer Point Configuration"); await waitFor(() => expect(HvacManufacturerPointsApi.list).toHaveBeenCalledWith({ tenantId: "t", siteId: "s", hvacId: "h" }));
     expect(screen.getByDisplayValue("Modbus RTU")).toBeInTheDocument();
   });
+  it.each(["MODBUS_RTU", "MODBUS_TCP", "BACNET"])("shows the generic editor below the legacy form for ROOT_ADMIN with a persisted %s mapping", async protocol => {
+    permissions.roles = ["ROOT_ADMIN"];
+    vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...parent, protocol });
+    vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", protocol }]);
+    vi.mocked(BmsApi.getDiscoveredDevices).mockResolvedValue([{ externalDeviceId: "d", discoveredDeviceId: "d", tenantId: "t", siteId: "s", protocol }]);
+    renderPage(); fireEvent.click(await screen.findByRole("button", { name: /Configure Points/ }));
+    await screen.findByRole("heading", { name: "Manufacturer Point Configuration" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add point" })).toBeEnabled());
+    expect(HvacManufacturerPointsApi.list).toHaveBeenCalledWith({ tenantId: "t", siteId: "s", hvacId: "h" });
+    expect(BmsApi.createSimulatorPointMappingDefaults).not.toHaveBeenCalled();
+  });
   it.each(["MODBUS_RTU", "MODBUS_TCP", "BACNET"])("preserves %s and all seven legacy values", async (protocol) => {
     vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...parent, protocol });
     vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", protocol }]);
