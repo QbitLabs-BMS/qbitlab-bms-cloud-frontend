@@ -22,6 +22,7 @@ import {
 } from "@/api/bms";
 import { BmsButton, BmsCard, BmsInput } from "@/components/UI";
 import { issueEdgeR1Credential, rotateEdgeR1Credential, type EdgeR1CredentialResponse } from "@/api/edgeCredentials";
+import { canManageProductionSite, productionSiteError, setProductionSite } from "@/api/productionSite";
 import R1DemoControls from "./R1DemoControls";
 import { keycloak, onSessionLoss } from "@/keycloak";
 
@@ -89,29 +90,36 @@ export default function EdgeControllerSetupPage() {
     return form.name.trim().length > 0 && !saving;
   }, [form.name, saving]);
 
+  const loadGeneration = useRef(0);
+
   useEffect(() => {
+    setEdge(null);
     void loadEdge();
+    return () => { loadGeneration.current += 1; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tenantId, siteId]);
 
   async function loadEdge() {
     if (!tenantId || !siteId) return;
 
+    const current = ++loadGeneration.current;
     try {
       setLoading(true);
       setError(null);
 
       const data = await BmsApi.getSiteEdgeController(tenantId, siteId);
+      if (current !== loadGeneration.current) return;
       setEdge(data);
     } catch (err: any) {
-      if (err?.response?.status === 404) {
+      if (current !== loadGeneration.current) return;
+      if ((err?.status ?? err?.response?.status) === 404) {
         setEdge(null);
       } else {
         console.error(err);
-        setError("Failed to load edge controller details.");
+        setError(productionSiteError(err));
       }
     } finally {
-      setLoading(false);
+      if (current === loadGeneration.current) setLoading(false);
     }
   }
 
@@ -324,6 +332,7 @@ export default function EdgeControllerSetupPage() {
                     onRotate={handleRotateSecret}
                     onRevoke={handleRevoke}
                   />
+                  <ProductionSitePanel key={`production/${tenantId}/${siteId}/${edge.edgeControllerId}`} tenantId={tenantId} siteId={siteId} edge={edge} onRefresh={setEdge} />
                   <R1CredentialPanel key={`${tenantId}/${siteId}/${edge.edgeControllerId}`} tenantId={tenantId} siteId={siteId} edge={edge} />
                 </>
               ) : (
@@ -353,6 +362,63 @@ export default function EdgeControllerSetupPage() {
       </main>
     </div>
   );
+}
+
+function ProductionSitePanel({ tenantId, siteId, edge, onRefresh }: { tenantId: string; siteId: string; edge: EdgeControllerViewResponse; onRefresh: (edge: EdgeControllerViewResponse | null) => void }) {
+  const [pending, setPending] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [sessionValid, setSessionValid] = useState(true);
+  const generation = useRef(0);
+  const busy = useRef(false);
+  const canManage = sessionValid && canManageProductionSite();
+  const assignmentValid = Boolean(edge.edgeControllerId) && edge.active !== false && edge.status !== "REVOKED"
+    && (!edge.tenantId || edge.tenantId === tenantId) && (!edge.siteId || edge.siteId === siteId);
+
+  useEffect(() => {
+    const unsubscribe = onSessionLoss(() => {
+      generation.current += 1;
+      setSessionValid(false);
+      setMessage(null);
+    });
+    return () => { generation.current += 1; unsubscribe(); };
+  }, []);
+
+  async function selectProductionSite() {
+    if (!sessionValid || !canManageProductionSite() || !assignmentValid || busy.current) return;
+    if (!window.confirm(`Set site ${siteId} in tenant ${tenantId} as the PRODUCTION site for ${edge.name} (${edge.edgeControllerId})? This changes the controller's selected PRODUCTION site and may replace its previous selection.`)) return;
+    busy.current = true;
+    const current = generation.current;
+    setPending(true);
+    setMessage(null);
+    try {
+      await setProductionSite(tenantId, siteId, edge.edgeControllerId);
+      if (current !== generation.current || !canManageProductionSite()) return;
+      setMessage("PRODUCTION site selection accepted. Refreshing the assigned controller; current PRODUCTION ownership cannot yet be verified here.");
+      try {
+        const refreshed = await BmsApi.getSiteEdgeController(tenantId, siteId);
+        if (current !== generation.current || !canManageProductionSite()) return;
+        onRefresh(refreshed);
+        setMessage("PRODUCTION site selection accepted. Assigned controller refreshed. Current PRODUCTION ownership remains unavailable.");
+      } catch (error) {
+        if (current === generation.current) setMessage(`PRODUCTION site selection accepted, but refreshing the assignment failed. ${productionSiteError(error)}`);
+      }
+    } catch (error) {
+      if (current === generation.current) setMessage(productionSiteError(error));
+    } finally {
+      if (current === generation.current) { busy.current = false; setPending(false); }
+    }
+  }
+
+  return <section aria-label="PRODUCTION site management" className="mt-6 space-y-3 border-t border-white/10 pt-5">
+    <h2 className="text-lg font-semibold text-white">PRODUCTION site</h2>
+    <p className="text-sm text-slate-300">Assigned controller: {edge.name} ({edge.edgeControllerId})</p>
+    <p className="text-sm text-amber-100">Selection status unavailable: the current controller response does not expose the selected PRODUCTION site.</p>
+    {!assignmentValid && <p className="text-sm text-amber-100">A valid active assignment for this tenant and site is required before selecting PRODUCTION ownership.</p>}
+    {canManage && <BmsButton type="button" disabled={pending || !assignmentValid} onClick={() => void selectProductionSite()}>
+      {pending ? "Setting PRODUCTION site…" : "Set as PRODUCTION Site"}
+    </BmsButton>}
+    {message && <p role="status" className="text-sm text-slate-300">{message}</p>}
+  </section>;
 }
 
 function R1CredentialPanel({ tenantId, siteId, edge }: { tenantId: string; siteId: string; edge: EdgeControllerViewResponse }) {

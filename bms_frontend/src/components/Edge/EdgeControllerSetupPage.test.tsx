@@ -3,8 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { BmsApi } from "@/api/bms";
 import { issueEdgeR1Credential, rotateEdgeR1Credential } from "@/api/edgeCredentials";
+import { setProductionSite } from "@/api/productionSite";
 import Page from "./EdgeControllerSetupPage";
 
+vi.mock("@/api/productionSite", async importOriginal => ({ ...await importOriginal<typeof import("@/api/productionSite")>(), setProductionSite: vi.fn() }));
 vi.mock("./R1DemoControls", () => ({ default: () => null }));
 
 const session = vi.hoisted(() => ({ root: true, authenticated: true, listeners: new Set<() => void>() }));
@@ -212,5 +214,47 @@ describe("R1 rotation management", () => {
     expect(BmsApi.rotateSiteEdgeSecret).toHaveBeenCalledExactlyOnceWith("t", "s");
     expect(rotateEdgeR1Credential).not.toHaveBeenCalled();
     expect(issueEdgeR1Credential).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("PRODUCTION site selection", () => {
+  it("requires confirmation and refreshes without claiming ownership", async () => {
+    vi.mocked(setProductionSite).mockResolvedValue(undefined);
+    await openPage();
+    vi.mocked(window.confirm).mockReturnValue(false);
+    fireEvent.click(screen.getByRole("button", { name: "Set as PRODUCTION Site" }));
+    expect(setProductionSite).not.toHaveBeenCalled();
+    vi.mocked(window.confirm).mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "Set as PRODUCTION Site" }));
+    await screen.findByText(/Assigned controller refreshed/);
+    expect(setProductionSite).toHaveBeenCalledExactlyOnceWith("t", "s", "edge");
+    expect(BmsApi.getSiteEdgeController).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(/Selection status unavailable/)).toBeVisible();
+  });
+  it.each([401, 403, 404, 409])("displays HTTP %s failures", async status => {
+    vi.mocked(setProductionSite).mockRejectedValue({ status });
+    await openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Set as PRODUCTION Site" }));
+    const message = await screen.findByRole("status");
+    expect(message.textContent).toMatch(/unauthorized|not authorized|not found|conflicts/);
+    expect(BmsApi.getSiteEdgeController).toHaveBeenCalledTimes(1);
+  });
+  it("hides selection for unauthorized users", async () => {
+    session.root = false;
+    await openPage();
+    expect(screen.queryByRole("button", { name: "Set as PRODUCTION Site" })).toBeNull();
+  });
+  it("blocks duplicates and discards a result after site navigation", async () => {
+    let resolve!: () => void;
+    vi.mocked(setProductionSite).mockReturnValue(new Promise<void>(done => { resolve = done; }));
+    await openPage();
+    fireEvent.click(screen.getByRole("button", { name: "Set as PRODUCTION Site" }));
+    fireEvent.click(screen.getByRole("button", { name: "Setting PRODUCTION site…" }));
+    expect(setProductionSite).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Change site" }));
+    await act(async () => resolve());
+    expect(screen.queryByText(/selection accepted/)).toBeNull();
+    expect(BmsApi.getSiteEdgeController).toHaveBeenCalledTimes(2);
   });
 });
