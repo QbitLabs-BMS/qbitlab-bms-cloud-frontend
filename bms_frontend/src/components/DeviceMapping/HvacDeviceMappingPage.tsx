@@ -34,6 +34,7 @@ const HvacDeviceMappingPage: FC = () => {
   const [assignmentFailure, setAssignmentFailure] = useState<{ hvacId: string; sourceId: string; message: string } | null>(null);
   const [validatingHvacId, setValidatingHvacId] = useState<string | null>(null);
   const [parents, setParents] = useState<Record<string, HvacPointMappingResponse | null>>({});
+  const [legacyRevision, setLegacyRevision] = useState(0);
   const [pointRevision, setPointRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -529,6 +530,7 @@ const HvacDeviceMappingPage: FC = () => {
             {selectedPointMapping && (
               <div id="point-mapping-panel">
                 <HvacPointMappingPanel
+                  key={`${tenantId}/${siteId}/${selectedPointMapping.hvacId}/${legacyRevision}`}
                   tenantId={tenantId}
                   siteId={siteId}
                   mapping={mappings.find(m => m.hvacId === selectedPointMapping.hvacId) ?? selectedPointMapping}
@@ -545,6 +547,7 @@ const HvacDeviceMappingPage: FC = () => {
                   siteId={siteId}
                   hvacId={selectedPointMapping.hvacId}
                   compatibilityIssue={reviewMapping(selectedPointMapping)}
+                  onParentChanged={() => setLegacyRevision(value => value + 1)}
                 />
               </div>
             )}

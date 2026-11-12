@@ -2058,6 +2058,7 @@ export const BmsApi = {
             `/api/admin/tenants/${tenantId}/sites/${siteId}/hvacs/${hvacId}/point-mapping`,
             {
                 method: "PUT",
+                handle403Redirect: false,
                 body: JSON.stringify(req),
                 headers: {
                     "Content-Type": "application/json",

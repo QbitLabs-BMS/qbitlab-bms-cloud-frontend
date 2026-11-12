@@ -5,7 +5,7 @@ import { BmsApi } from "@/api/bms";
 import { HvacManufacturerPointsApi as api, type ManufacturerPoint, type ManufacturerPointRequest } from "@/api/hvacManufacturerPoints";
 const auth = vi.hoisted(() => ({ role: "BMS_ADMIN", client: false }));
 vi.mock("@/keycloak", () => ({ keycloak: { authenticated: true, hasRealmRole: (role: string) => !auth.client && auth.role === role, hasResourceRole: (role: string, client: string) => auth.client && client === "bms-frontend" && auth.role === role } }));
-vi.mock("@/api/bms", () => ({ BmsApi: { getHvacPointMapping: vi.fn() } }));
+vi.mock("@/api/bms", () => ({ BmsApi: { getHvacPointMapping: vi.fn(), upsertHvacPointMapping: vi.fn() } }));
 vi.mock("@/api/hvacManufacturerPoints", async (original) => ({ ...await original<typeof import("@/api/hvacManufacturerPoints")>(), HvacManufacturerPointsApi: { list: vi.fn(), create: vi.fn(), replace: vi.fn(), delete: vi.fn() } }));
 const scope = { tenantId: "t", siteId: "s", hvacId: "h" };
 const point: ManufacturerPoint = { id: "p", pointKey: "pressure", displayName: "Pressure", manufacturerRef: null, manufacturerMetadata: { vendor: { bytes: [1, 2], enabled: false } }, description: null, protocolRef: "holdingRegister:20", dataType: "float32", scaleFactor: null, valueOffset: null, byteOrder: null, wordOrder: "little", readable: true, writable: false, minValue: null, maxValue: null, enabled: true };
@@ -30,16 +30,16 @@ describe("manufacturer point configuration", () => {
     const { id: _id, ...request } = point;
     await waitFor(() => expect(api.replace).toHaveBeenCalledWith(scope, "p", { ...request, displayName: "Updated pressure" }));
     await screen.findByText(/Configuration version: 2/);
-    expect(api.list).toHaveBeenCalledTimes(2);
-    expect(BmsApi.getHvacPointMapping).toHaveBeenCalledTimes(2);
+    expect(api.list).toHaveBeenCalledTimes(3);
+    expect(BmsApi.getHvacPointMapping).toHaveBeenCalledTimes(3);
   });
   it("creates a full point request", async () => {
     await loaded(); fireEvent.click(screen.getByRole("button", { name: "Add point" }));
     set("Point key", "supply"); set("Display name", "Supply"); set("Protocol reference", "holdingRegister:40");
     fireEvent.click(screen.getByRole("button", { name: "Save point" }));
     await waitFor(() => expect(api.create).toHaveBeenCalledWith(scope, expect.objectContaining({ pointKey: "supply", protocolRef: "holdingRegister:40", manufacturerMetadata: null })));
-    expect(Object.keys(vi.mocked(api.create).mock.calls[0][1])).toHaveLength(16);
-    await waitFor(() => expect(api.list).toHaveBeenCalledTimes(2));
+    expect(Object.keys(vi.mocked(api.create).mock.calls[0][1])).toHaveLength(17);
+    await waitFor(() => expect(api.list).toHaveBeenCalledTimes(3));
   });
   it("deletes only the selected point and refreshes", async () => {
     await loaded(); fireEvent.click(screen.getByRole("button", { name: "Delete pressure" }));
@@ -86,7 +86,7 @@ describe("manufacturer point configuration", () => {
   });
   it("does not repeat a successful mutation when refresh fails", async () => {
     await loaded(); fireEvent.click(screen.getByRole("button", { name: "Edit pressure" }));
-    vi.mocked(api.list).mockRejectedValue({ status: 500 }); fireEvent.click(screen.getByRole("button", { name: "Save point" }));
+    vi.mocked(api.list).mockResolvedValueOnce([point]).mockRejectedValue({ status: 500 }); fireEvent.click(screen.getByRole("button", { name: "Save point" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Point change saved, but refresh failed");
     expect(api.replace).toHaveBeenCalledTimes(1); expect(screen.getByRole("button", { name: "Add point" })).toBeDisabled();
     vi.mocked(api.list).mockResolvedValue([point]); fireEvent.click(screen.getByRole("button", { name: "Refresh points" }));
@@ -94,6 +94,76 @@ describe("manufacturer point configuration", () => {
   });
   it.each([400, 401, 403, 404, 409, 500])("displays HTTP %s without relying on an error body", async (status) => {
     vi.mocked(api.list).mockRejectedValue({ status }); render(<Panel {...scope} />); expect(await screen.findByRole("alert")).not.toBeEmptyDOMElement();
+  });
+});
+
+describe("explicit legacy conversion", () => {
+  const original = { ...parent("MODBUS_RTU", 3), edgeControllerId: "edge", unitName: "HVAC-T",
+    temperaturePoint: "inputRegister:1:int16:scale=0.1", setpointPoint: "holdingRegister:10",
+    onoffPoint: "coil:2", fanSpeedPoint: "holdingRegister:20", flowRatePoint: null,
+    faultPoint: "discreteInput:3", ambientTempPoint: "inputRegister:30",
+    modbusRtuBusId: "bus1", modbusUnitId: 7, modbusTcpHost: null, modbusTcpPort: null,
+    writableSetpoint: true, writableOnoff: false, writableFanSpeed: false, writableFlowRate: false,
+    writableRestart: false, minSetpoint: 16, maxSetpoint: 30, enabled: true,
+  };
+  async function editor() {
+    vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue(original);
+    vi.mocked(api.list).mockResolvedValue([]);
+    render(<Panel {...scope} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Add point" }));
+    set("Point key", "temperature"); set("Display name", "Temperature");
+    set("Legacy reference to convert (optional)", "temperaturePoint");
+    set("Datatype", "int16"); set("Scale factor", "0.1"); set("Engineering unit", "°C");
+  }
+  it("preserves every parent request field and clears only the chosen legacy reference before child POST", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await editor();
+    vi.mocked(BmsApi.upsertHvacPointMapping).mockImplementation(async (_t, _s, _h, request) => {
+      expect(request).toEqual((({ id: _id, tenantId: _t, siteId: _s, hvacId: _h, configVersion: _v, ...body }) => ({ ...body, temperaturePoint: null }))(original));
+      vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...original, temperaturePoint: null, configVersion: 4 });
+      return { ...original, ...request, configVersion: 4 };
+    });
+    vi.mocked(api.create).mockImplementation(async (_scope, request) => {
+      expect(BmsApi.upsertHvacPointMapping).toHaveBeenCalledTimes(1);
+      vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...original, temperaturePoint: null, configVersion: 5 });
+      vi.mocked(api.list).mockResolvedValue([{ ...request, id: "temperature-child" }]);
+      return { ...request, id: "temperature-child" };
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save point" }));
+    await screen.findByText(/Configuration version: 5/);
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("separate requests"));
+    expect(api.create).toHaveBeenCalledExactlyOnceWith(scope, expect.objectContaining({ pointKey: "temperature", protocolRef: "inputRegister:1", dataType: "int16", scaleFactor: 0.1, valueOffset: 0, readable: true, writable: false, enabled: true, engineeringUnit: "°C" }));
+    expect(screen.getByText("Temperature")).toBeInTheDocument(); confirm.mockRestore();
+  });
+  it("does nothing when conversion confirmation is cancelled", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await editor(); fireEvent.click(screen.getByRole("button", { name: "Save point" }));
+    expect(BmsApi.upsertHvacPointMapping).not.toHaveBeenCalled(); expect(api.create).not.toHaveBeenCalled(); confirm.mockRestore();
+  });
+  it("provides recovery instructions when the parent is cleared but POST fails", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await editor(); vi.mocked(BmsApi.upsertHvacPointMapping).mockResolvedValue({ ...original, temperaturePoint: null, configVersion: 4 });
+    vi.mocked(api.create).mockRejectedValue({ status: 400, body: { message: "Overlapping physical point address" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save point" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("was cleared, but child creation failed"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Conversion is not atomic");
+    expect(screen.getByRole("alert")).toHaveTextContent("explicitly restore the original legacy reference");
+    expect(screen.getByRole("button", { name: "Save point" })).toBeDisabled();
+    expect(api.create).toHaveBeenCalledTimes(1); confirm.mockRestore();
+  });
+  it("does not POST if the parent PUT fails", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await editor(); vi.mocked(BmsApi.upsertHvacPointMapping).mockRejectedValue({ status: 403 });
+    fireEvent.click(screen.getByRole("button", { name: "Save point" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("parent update could not be confirmed"));
+    expect(api.create).not.toHaveBeenCalled(); confirm.mockRestore();
+  });
+  it("blocks stale parent snapshots before PUT", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await editor(); vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ ...original, configVersion: 4 });
+    fireEvent.click(screen.getByRole("button", { name: "Save point" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Parent configuration changed"));
+    expect(BmsApi.upsertHvacPointMapping).not.toHaveBeenCalled(); expect(api.create).not.toHaveBeenCalled(); confirm.mockRestore();
   });
 });
 

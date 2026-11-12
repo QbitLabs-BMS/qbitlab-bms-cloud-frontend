@@ -6,6 +6,7 @@ export type ManufacturerPointRequest = {
   manufacturerRef: string | null;
   manufacturerMetadata: Record<string, unknown> | null;
   description: string | null;
+  engineeringUnit?: string | null;
   protocolRef: string;
   dataType: string;
   scaleFactor: number | null;
@@ -42,5 +43,14 @@ export function manufacturerPointError(error: unknown): string {
     404: "The HVAC, parent mapping or point no longer exists. Refresh the mapping.",
     409: "Mapping version changed. Refresh and review before saving again.",
   };
-  return messages[status] ?? "Point request failed. Refresh and try again.";
+  const fallback = messages[status] ?? "Point request failed. Refresh and try again.";
+  // Render validation messages as plain text; never interpolate HTML.
+  if ((status === 400 || status === 409 || status === 422) && error && typeof error === "object") {
+    const failure = error as { message?: unknown; body?: { message?: unknown; errors?: unknown } };
+    const detail = failure.body?.message ?? failure.message;
+    const fields = failure.body?.errors;
+    const details = [typeof detail === "string" ? detail : "", fields && typeof fields === "object" ? JSON.stringify(fields) : ""].filter(Boolean).join(" · ");
+    return details ? `${fallback} ${details}` : fallback;
+  }
+  return fallback;
 }

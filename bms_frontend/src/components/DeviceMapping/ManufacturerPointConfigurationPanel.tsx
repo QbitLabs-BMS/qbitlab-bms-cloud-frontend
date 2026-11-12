@@ -1,3 +1,4 @@
+import { legacyPointFields, parentMappingRequest, pointConflict, type LegacyPointField } from "@/utils/manufacturerPointMapping";
 import { canonicalProtocol, protocolError } from "@/utils/hvacProtocol";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BmsApi, type HvacPointMappingResponse } from "@/api/bms";
@@ -10,7 +11,7 @@ const BACNET = ["BACNET"];
 const TYPES = ["bool", "int16", "uint16", "int32", "uint32", "float32", "float64"];
 const initialPoint = (): ManufacturerPointRequest => ({
   pointKey: "", displayName: "", manufacturerRef: null, manufacturerMetadata: null,
-  description: null, protocolRef: "", dataType: "float32", scaleFactor: 1, valueOffset: 0,
+  description: null, engineeringUnit: null, protocolRef: "", dataType: "float32", scaleFactor: 1, valueOffset: 0,
   byteOrder: null, wordOrder: null, readable: true, writable: false, minValue: null, maxValue: null, enabled: true,
 });
 
@@ -19,6 +20,7 @@ export function validateManufacturerPoint(point: ManufacturerPointRequest, proto
   if (![...MODBUS, ...BACNET].includes(protocol)) return "Manufacturer points require a supported physical parent protocol.";
   if (!/^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(point.pointKey)) return "Point key must be 1–100 ASCII characters, starting with a letter; use letters, numbers, underscore, dot or hyphen.";
   if (!point.displayName.trim() || point.displayName.length > 150) return "Display name is required and must be at most 150 characters.";
+  if (point.engineeringUnit != null && (!point.engineeringUnit.trim() || point.engineeringUnit.length > 64)) return "Engineering unit must be nonblank and at most 64 characters, or unspecified.";
   if ((point.manufacturerRef?.length ?? 0) > 255 || (point.description?.length ?? 0) > 500) return "Manufacturer reference is limited to 255 characters and description to 500.";
   if (!point.protocolRef.trim() || point.protocolRef.length > 255) return "Protocol reference is required and limited to 255 characters.";
   const type = point.dataType.toLowerCase();
@@ -53,7 +55,7 @@ export function validateManufacturerPoint(point: ManufacturerPointRequest, proto
   return null;
 }
 
-export default function ManufacturerPointConfigurationPanel({ tenantId, siteId, hvacId, compatibilityIssue }: PointScope & { compatibilityIssue?: string | null }) {
+export default function ManufacturerPointConfigurationPanel({ tenantId, siteId, hvacId, compatibilityIssue, onParentChanged }: PointScope & { compatibilityIssue?: string | null; onParentChanged?: () => void }) {
   const scope = useMemo(() => ({ tenantId, siteId, hvacId }), [tenantId, siteId, hvacId]);
   const hasRole = (role: string) => Boolean(keycloak.authenticated && (keycloak.hasRealmRole(role) || keycloak.hasResourceRole(role, "bms-frontend")));
   const canModify = hasRole("BMS_ADMIN");
@@ -71,6 +73,7 @@ export default function ManufacturerPointConfigurationPanel({ tenantId, siteId, 
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [form, setForm] = useState<ManufacturerPointRequest | null>(null);
+  const [converting, setConverting] = useState<LegacyPointField | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [metadata, setMetadata] = useState("");
   const [metadataChanged, setMetadataChanged] = useState(false);
@@ -104,7 +107,7 @@ export default function ManufacturerPointConfigurationPanel({ tenantId, siteId, 
   const filtered = useMemo(() => {
     const query = search.toLowerCase().trim();
     return points.filter((point) =>
-      (!query || [point.pointKey, point.displayName, point.protocolRef, point.manufacturerRef, point.description, point.dataType].some((value) => value?.toLowerCase().includes(query))) &&
+      (!query || [point.pointKey, point.displayName, point.protocolRef, point.manufacturerRef, point.description, point.engineeringUnit, point.dataType].some((value) => value?.toLowerCase().includes(query))) &&
       (status === "ALL" || (point.enabled ?? true) === (status === "ENABLED")) &&
       (access === "ALL" || (access === "WRITABLE" ? point.writable : point.readable ?? true)));
   }, [points, search, status, access]);
@@ -120,19 +123,21 @@ export default function ManufacturerPointConfigurationPanel({ tenantId, siteId, 
       setEditingId(id); setForm(request);
       setMetadata(request.manufacturerMetadata === null ? "" : JSON.stringify(request.manufacturerMetadata, null, 2));
     } else { setEditingId(null); setForm(initialPoint()); setMetadata(""); }
-    setMetadataChanged(false); setError(null); setNotice(null);
+    setConverting(null); setMetadataChanged(false); setError(null); setNotice(null);
   }
   const field = <K extends keyof ManufacturerPointRequest>(name: K, value: ManufacturerPointRequest[K]) => setForm((previous) => previous ? { ...previous, [name]: value } : previous);
 
   async function mutate(action: () => Promise<unknown>) {
-    if (!canModify || !ready || !physical || mutationLock.current) return;
+    if (!canModify || !hasRole("BMS_ADMIN") || !ready || !physical || mutationLock.current) return;
     mutationLock.current = true; setBusy(true); setError(null); setNotice(null);
+    const current = generation.current;
     try {
       await action();
+      if (current !== generation.current) return;
       setForm(null); setDeleting(null); setNotice("Point change saved.");
       try { await refresh(); }
       catch (failure) { setError(`Point change saved, but refresh failed. ${(protocolError(failure) ?? manufacturerPointError(failure))} Use Refresh; do not repeat the mutation.`); }
-    } catch (failure) { setError((protocolError(failure) ?? manufacturerPointError(failure))); }
+    } catch (failure) { if (current === generation.current) setError(failure instanceof Error ? failure.message : (protocolError(failure) ?? manufacturerPointError(failure))); }
     finally { mutationLock.current = false; setBusy(false); }
   }
   async function save() {
@@ -147,26 +152,60 @@ export default function ManufacturerPointConfigurationPanel({ tenantId, siteId, 
     }
     const validation = validateManufacturerPoint(request, protocol);
     if (validation) { setError(validation); return; }
-    await mutate(() => editingId ? pointsApi.replace(scope, editingId, request) : pointsApi.create(scope, request));
+    const conflict = parent && pointConflict(request, points, parent, editingId, converting);
+    if (conflict) { setError(conflict); return; }
+    if (converting && !window.confirm(`Convert legacy ${converting} at configuration version ${parent?.configVersion ?? "unknown"}? This first clears only ${converting} using the complete parent mapping, then creates this child point. These are separate requests. A failed child creation requires manual review and recovery. Physical command gates remain OFF / NO-GO.`)) return;
+    await mutate(async () => {
+      const current = generation.current;
+      const freshParent = await BmsApi.getHvacPointMapping(tenantId, siteId, hvacId);
+      const freshPoints = await pointsApi.list(scope);
+      if (current !== generation.current || !hasRole("BMS_ADMIN")) return;
+      if (!freshParent || freshParent.tenantId !== tenantId || freshParent.siteId !== siteId || freshParent.hvacId !== hvacId || freshParent.externalDeviceId !== parent?.externalDeviceId || freshParent.protocol !== parent.protocol) throw new Error("Parent mapping changed. Refresh and review before saving.");
+      if (editingId && !freshPoints.some(point => point.id === editingId)) throw new Error("This point no longer exists. Refresh before editing.");
+      const freshConflict = pointConflict(request, freshPoints, freshParent, editingId, converting);
+      if (freshConflict) throw new Error(freshConflict);
+      if (converting) {
+        if (freshParent.configVersion !== parent.configVersion || JSON.stringify(parentMappingRequest(freshParent)) !== JSON.stringify(parentMappingRequest(parent)) || !freshParent[converting]) throw new Error("Parent configuration changed. Refresh and review before converting a legacy point.");
+        let cleared = false;
+        try {
+          await BmsApi.upsertHvacPointMapping(tenantId, siteId, hvacId, { ...parentMappingRequest(freshParent), [converting]: null });
+          cleared = true;
+          if (current !== generation.current || !hasRole("BMS_ADMIN")) return;
+          onParentChanged?.();
+          await pointsApi.create(scope, request);
+        } catch (failure) {
+          if (current !== generation.current) return;
+          setReady(false);
+          throw new Error(`${cleared ? `Legacy ${converting} was cleared, but child creation failed.` : "The parent update could not be confirmed."} ${manufacturerPointError(failure)} Conversion is not atomic. Refresh parent and child points before retrying. If the child is absent, either add it using the reviewed configuration or explicitly restore the original legacy reference ${freshParent[converting]} in the legacy editor. Do not repeat conversion blindly.`);
+        }
+      } else if (editingId) await pointsApi.replace(scope, editingId, request);
+      else await pointsApi.create(scope, request);
+    });
   }
 
   if (!canRead) return <BmsCard variant="section" className="mt-6 p-5">Manufacturer Point Configuration requires BMS_ADMIN or SITE_MANAGER access. Only BMS_ADMIN can modify points.</BmsCard>;
   return <BmsCard variant="section" className="mt-6 space-y-4 p-5">
     <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-xl font-semibold text-white">Manufacturer Point Configuration</h2><p className="text-sm text-slate-400">{protocol} · Configuration version: {ready ? parent?.configVersion ?? "—" : "—"}</p></div><div className="flex gap-2"><BmsButton disabled={loading || busy} onClick={() => { setForm(null); setDeleting(null); void refresh().catch((failure: unknown) => setError((protocolError(failure) ?? manufacturerPointError(failure)))); }}>Refresh points</BmsButton>{canModify && physical && <BmsButton variant="primary" disabled={!ready || loading || busy} onClick={() => openEditor()}>Add point</BmsButton>}</div></div>
-    <p className="text-sm text-slate-400">Read/write flags describe point configuration. They do not authorize equipment commands. Existing legacy points and disabled points reserve their keys and addresses.</p>
+    <p className="text-sm text-slate-400">Read/write flags describe point configuration. They do not authorize equipment commands. Existing legacy points and disabled points reserve their keys and addresses. Physical command gates remain OFF / NO-GO.</p>
     {compatibilityIssue && <p role="alert" className="text-amber-300">{compatibilityIssue}</p>}
     {notice && <p role="status" className="text-emerald-300">{notice}</p>}
     {error && <p role="alert" className="text-rose-300">{error}</p>}
     {loading ? <p>Loading manufacturer points...</p> : ready && !parent ? <p>Save a parent point mapping in the legacy editor before adding manufacturer points.</p> : ready && !physical ? <p>{protocol === "SIMULATOR" ? "Simulator uses the existing seven legacy points; manufacturer points are unavailable." : "Configuration Review Required: unsupported or missing saved parent protocol. Review the persisted configuration before making changes."}</p> : ready && <>
       <div className="grid gap-3 md:grid-cols-3"><BmsInput label="Search points" value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} /><BmsSelect label="Enabled filter" value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}><option value="ALL">All statuses</option><option value="ENABLED">Enabled</option><option value="DISABLED">Disabled</option></BmsSelect><BmsSelect label="Permission filter" value={access} onChange={(e) => { setAccess(e.target.value); setPage(1); }}><option value="ALL">All permissions</option><option value="READABLE">Readable</option><option value="WRITABLE">Writable</option></BmsSelect></div>
-      <div className="overflow-x-auto rounded-2xl border border-white/10"><table className="min-w-full text-left text-sm"><thead className="bg-white/5"><tr>{["Point", "Address / datatype", "Scale / offset", "Order", "Bounds", "Permissions / status", "Actions"].map((title) => <th key={title} className="p-3">{title}</th>)}</tr></thead><tbody>{visible.map((point) => <tr key={point.id} className="border-t border-white/10"><td className="p-3"><div>{point.displayName}</div><div className="text-slate-400">{point.pointKey}</div><div>{point.manufacturerRef}</div></td><td className="p-3">{point.protocolRef} / {point.dataType}</td><td className="p-3">{point.scaleFactor ?? 1} / {point.valueOffset ?? 0}</td><td className="p-3">{point.byteOrder ?? "default"} / {point.wordOrder ?? "default"}</td><td className="p-3">{point.minValue ?? "—"} / {point.maxValue ?? "—"}</td><td className="p-3">{(point.readable ?? true) ? "Readable" : "Unreadable"} / {point.writable ? "Writable" : "Read only"} / {(point.enabled ?? true) ? "Enabled" : "Disabled"}</td><td className="p-3">{canModify && <div className="flex gap-2"><BmsButton disabled={busy || !ready || !physical} onClick={() => openEditor(point)}>Edit {point.pointKey}</BmsButton><BmsButton variant="danger" disabled={busy || !ready || !physical} onClick={() => { setError(null); setDeleting(point); }}>Delete {point.pointKey}</BmsButton></div>}</td></tr>)}</tbody></table>{!filtered.length && <p className="p-4">No matching points.</p>}</div>
+      <div className="overflow-x-auto rounded-2xl border border-white/10"><table className="min-w-full text-left text-sm"><thead className="bg-white/5"><tr>{["Point", "Address / datatype", "Scale / offset", "Order", "Bounds", "Permissions / status", "Actions"].map((title) => <th key={title} className="p-3">{title}</th>)}</tr></thead><tbody>{visible.map((point) => <tr key={point.id} className="border-t border-white/10"><td className="p-3"><div>{point.displayName}</div><div className="text-slate-400">{point.pointKey}</div><div>{point.manufacturerRef}</div></td><td className="p-3">{point.protocolRef} / {point.dataType}<div>{point.engineeringUnit}</div></td><td className="p-3">{point.scaleFactor ?? 1} / {point.valueOffset ?? 0}</td><td className="p-3">{point.byteOrder ?? "default"} / {point.wordOrder ?? "default"}</td><td className="p-3">{point.minValue ?? "—"} / {point.maxValue ?? "—"}</td><td className="p-3">{(point.readable ?? true) ? "Readable" : "Unreadable"} / {point.writable ? "Writable" : "Read only"} / {(point.enabled ?? true) ? "Enabled" : "Disabled"}</td><td className="p-3">{canModify && <div className="flex gap-2"><BmsButton disabled={busy || !ready || !physical} onClick={() => openEditor(point)}>Edit {point.pointKey}</BmsButton><BmsButton variant="danger" disabled={busy || !ready || !physical} onClick={() => { setError(null); setDeleting(point); }}>Delete {point.pointKey}</BmsButton></div>}</td></tr>)}</tbody></table>{!filtered.length && <p className="p-4">No matching points.</p>}</div>
       <div className="flex flex-wrap items-center gap-3"><span>{filtered.length} of {points.length} points · Page {currentPage} of {totalPages}</span><BmsSelect label="Points per page" value={pageSize} onChange={(e) => { setPageSize(Number(e.target.value)); setPage(1); }}>{[25, 50, 100].map((size) => <option key={size} value={size}>{size}</option>)}</BmsSelect><BmsButton disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)}>Previous</BmsButton><BmsButton disabled={currentPage === totalPages} onClick={() => setPage(currentPage + 1)}>Next</BmsButton></div>
     </>}
-    <BmsFormModal open={Boolean(form)} eyebrow="Manufacturer point" title={editingId ? "Edit point" : "Add point"} saving={busy} onClose={() => setForm(null)}>
+    <BmsFormModal constrainToViewport open={Boolean(form)} eyebrow="Manufacturer point" title={editingId ? "Edit point" : "Add point"} saving={busy} onClose={() => setForm(null)}>
       {form && <form onSubmit={(event) => { event.preventDefault(); void save(); }} className="space-y-4">
         {error && <p className="text-rose-300">{error}</p>}
+        {!editingId && <BmsSelect label="Legacy reference to convert (optional)" disabled={busy} value={converting ?? ""} onChange={event => {
+          const value = event.target.value as LegacyPointField | "";
+          setConverting(value || null);
+          if (value && parent?.[value]) field("protocolRef", parent[value]!.split(":").slice(0, 2).join(":"));
+        }}><option value="">None — add independent point</option>{legacyPointFields.filter(name => parent?.[name]).map(name => <option key={name} value={name}>{name}: {parent?.[name]}</option>)}</BmsSelect>}
+        {converting && <p className="text-amber-300">Explicit conversion clears only {converting}. Review datatype and scaling before confirming. Parent PUT and child POST are not atomic.</p>}
         <fieldset disabled={busy || !canModify} className="grid gap-3 md:grid-cols-2">
-          {([['pointKey', 'Point key'], ['displayName', 'Display name'], ['manufacturerRef', 'Manufacturer reference'], ['description', 'Description'], ['protocolRef', 'Protocol reference']] as const).map(([name, label]) => <BmsInput key={name} label={label} value={form[name] ?? ""} onChange={(e) => field(name, e.target.value)} />)}
+          {([['pointKey', 'Point key'], ['displayName', 'Display name'], ['manufacturerRef', 'Manufacturer reference'], ['description', 'Description'], ['engineeringUnit', 'Engineering unit'], ['protocolRef', 'Protocol reference']] as const).map(([name, label]) => <BmsInput key={name} label={label} value={form[name] ?? ""} onChange={(e) => field(name, name === "engineeringUnit" && e.target.value === "" ? null : e.target.value)} />)}
           <BmsSelect label="Datatype" value={form.dataType.toLowerCase()} onChange={(e) => field("dataType", e.target.value)}>{(BACNET.includes(protocol) ? [...TYPES, "string"] : TYPES).map((type) => <option key={type}>{type}</option>)}</BmsSelect>
           {([['scaleFactor', 'Scale factor'], ['valueOffset', 'Value offset'], ['minValue', 'Minimum value'], ['maxValue', 'Maximum value']] as const).map(([name, label]) => <BmsInput key={name} label={label} type="number" step="any" value={form[name] ?? ""} onChange={(e) => field(name, e.target.value === "" ? null : Number(e.target.value))} />)}
           {([['byteOrder', 'Byte order'], ['wordOrder', 'Word order']] as const).map(([name, label]) => <BmsSelect key={name} label={label} value={form[name] ?? ""} onChange={(e) => field(name, (e.target.value || null) as ManufacturerPointRequest[typeof name])}><option value="">Default / unspecified</option><option value="big">big</option><option value="little">little</option></BmsSelect>)}

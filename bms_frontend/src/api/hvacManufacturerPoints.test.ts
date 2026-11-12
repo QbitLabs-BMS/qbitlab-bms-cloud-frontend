@@ -4,7 +4,7 @@ import { HvacManufacturerPointsApi as service, manufacturerPointError, type Manu
 vi.mock("./http", () => ({ api: vi.fn() }));
 const scope = { tenantId: "tenant", siteId: "site", hvacId: "hvac" };
 const base = "/api/admin/tenants/tenant/sites/site/hvacs/hvac/point-mapping/points";
-const request: ManufacturerPointRequest = { pointKey: "pressure", displayName: "Pressure", manufacturerRef: null, manufacturerMetadata: { nested: { value: [1, true] } }, description: null, protocolRef: "holdingRegister:20", dataType: "float32", scaleFactor: null, valueOffset: null, byteOrder: null, wordOrder: "little", readable: true, writable: false, minValue: null, maxValue: 100, enabled: true };
+const request: ManufacturerPointRequest = { pointKey: "pressure", displayName: "Pressure", manufacturerRef: null, manufacturerMetadata: { nested: { value: [1, true] } }, description: null, engineeringUnit: "kPa", protocolRef: "holdingRegister:20", dataType: "float32", scaleFactor: null, valueOffset: null, byteOrder: null, wordOrder: "little", readable: true, writable: false, minValue: null, maxValue: 100, enabled: true };
 beforeEach(() => vi.resetAllMocks());
 describe("manufacturer point API", () => {
   it("lists an unpaginated array without query parameters", async () => {
@@ -12,12 +12,12 @@ describe("manufacturer point API", () => {
     expect(await service.list(scope)).toEqual([]);
     expect(api).toHaveBeenCalledWith(base, { handle403Redirect: false });
   });
-  it.each(["create", "replace"] as const)("%s sends all 16 fields including nulls and metadata", async (operation) => {
+  it.each(["create", "replace"] as const)("%s sends all 17 fields including nulls and metadata", async (operation) => {
     const response = { ...request, id: "point" }; vi.mocked(api).mockResolvedValue(response);
     const result = operation === "create" ? await service.create(scope, request) : await service.replace(scope, "point", request);
     expect(result).toEqual(response);
     expect(api).toHaveBeenCalledWith(operation === "create" ? base : `${base}/point`, { handle403Redirect: false, method: operation === "create" ? "POST" : "PUT", body: JSON.stringify(request) });
-    expect(Object.keys(JSON.parse(vi.mocked(api).mock.calls[0][1]!.body as string))).toHaveLength(16);
+    expect(Object.keys(JSON.parse(vi.mocked(api).mock.calls[0][1]!.body as string))).toHaveLength(17);
   });
   it("deletes without parsing a response body", async () => {
     vi.mocked(api).mockResolvedValue(undefined);
@@ -30,4 +30,8 @@ describe("manufacturer point API", () => {
     expect(manufacturerPointError(failure)).toBeTruthy();
   });
   it("handles network errors without status or JSON", () => expect(manufacturerPointError(new Error("network"))).toContain("request failed"));
+});
+
+it("shows backend field and address validation details", () => {
+  expect(manufacturerPointError({ status: 400, body: { message: "Overlapping physical point address", errors: { protocolRef: "Reserved by legacy temperature" } } })).toContain("Reserved by legacy temperature");
 });
