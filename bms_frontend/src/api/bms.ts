@@ -76,6 +76,11 @@ export type DiscoveredHvacDeviceDto = {
   tenantId: string;
   siteId: string;
 
+  adminDisplayName?: string | null;
+  adminDescription?: string | null;
+  metadataVersion?: number;
+  controllerDeviceId?: number | null;
+
   protocol?: string;
   deviceIdentifier?: string;
   deviceName?: string;

@@ -197,7 +197,7 @@ const AppRoutes: FC = () => {
       <Route
         path="/admin/tenants/:tenantId/sites/:siteId/hvac-device-mapping"
         element={
-          <ProtectedRoute allowedRoles={["ADMIN", "BMS_ADMIN"]}>
+          <ProtectedRoute allowedRoles={["ADMIN", "BMS_ADMIN", "ROOT_ADMIN"]}>
             <HvacDeviceMappingPage />
           </ProtectedRoute>
         }

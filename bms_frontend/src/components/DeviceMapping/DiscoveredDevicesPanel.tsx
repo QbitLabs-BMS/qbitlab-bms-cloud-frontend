@@ -1,9 +1,17 @@
 import { discoveredDeviceDragId } from "@/utils/hvacDeviceIdentity";
 import type { DiscoveredHvacDeviceDto } from "@/api/bms";
-import { BmsCard } from "@/components/UI";
+import { useEffect, useState } from "react";
+import { canonicalProtocol } from "@/utils/hvacProtocol";
+import { onSessionLoss } from "@/keycloak";
+import { canManageDiscoveredDevices } from "@/api/discoveredDevices";
+import DiscoveredDeviceDialog, { isManageablePhysicalDevice } from "./DiscoveredDeviceDialog";
+import { BmsButton, BmsCard } from "@/components/UI";
 import { Cpu, Move, RadioTower, Wifi, WifiOff } from "lucide-react";
 
 type Props = {
+  tenantId?: string;
+  siteId?: string;
+  onChanged?: (message: string) => Promise<void>;
   devices?: DiscoveredHvacDeviceDto[];
   draggingDeviceId: string | null;
   onStartDrag: (deviceId: string) => void;
@@ -11,11 +19,15 @@ type Props = {
 };
 
 export default function DiscoveredDevicesPanel({
+  tenantId, siteId, onChanged,
   devices = [],
   draggingDeviceId,
   onStartDrag,
   onEndDrag,
 }: Props) {
+  const [selection, setSelection] = useState<{ device: DiscoveredHvacDeviceDto; mode: "edit" | "delete" } | null>(null);
+  const [sessionValid, setSessionValid] = useState(true);
+  useEffect(() => onSessionLoss(() => { setSessionValid(false); setSelection(null); }), []);
   return (
     <BmsCard variant="section" className="p-5">
       <div className="mb-5 flex items-center justify-between gap-4 border-b border-white/10 pb-4">
@@ -79,7 +91,7 @@ export default function DiscoveredDevicesPanel({
 
                     <div className="min-w-0">
                       <h3 className="truncate text-base font-semibold text-white">
-                        {device.deviceName ||
+                        {device.adminDisplayName || device.deviceName ||
                           device.deviceIdentifier ||
                           "Unnamed Device"}
                       </h3>
@@ -138,6 +150,11 @@ export default function DiscoveredDevicesPanel({
                   </div>
                 </div>
 
+                {tenantId && siteId && onChanged && sessionValid && canManageDiscoveredDevices() && canonicalProtocol(device.protocol) && canonicalProtocol(device.protocol) !== "SIMULATOR" && <div
+                  className="mt-4 flex gap-2" draggable={false} onDragStart={event => { event.preventDefault(); event.stopPropagation(); }} onPointerDown={event => event.stopPropagation()}>
+                  <BmsButton type="button" disabled={!isManageablePhysicalDevice(device, tenantId, siteId)} onClick={() => setSelection({ device, mode: "edit" })}>Edit</BmsButton>
+                  <BmsButton type="button" variant="danger" disabled={!isManageablePhysicalDevice(device, tenantId, siteId)} onClick={() => setSelection({ device, mode: "delete" })}>Delete</BmsButton>
+                </div>}
                 <div className="mt-4 inline-flex items-center gap-2 rounded-2xl border border-white/10 bg-white/4 px-3 py-2 text-xs text-slate-400">
                   <Move className="h-3.5 w-3.5 text-blue-300" />
                   Drag to map
@@ -147,6 +164,7 @@ export default function DiscoveredDevicesPanel({
           })
         )}
       </div>
+      {selection && tenantId && siteId && onChanged && <DiscoveredDeviceDialog key={`${selection.device.discoveredDeviceId}/${selection.mode}`} device={selection.device} mode={selection.mode} tenantId={tenantId} siteId={siteId} onClose={() => setSelection(null)} onChanged={onChanged} />}
     </BmsCard>
   );
 }

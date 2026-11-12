@@ -1,3 +1,4 @@
+import { canManageDiscoveredDevices } from "@/api/discoveredDevices";
 import BackButton from "@/components/common/BackButton";
 import { discoveredDeviceDragId } from "@/utils/hvacDeviceIdentity";
 import { canonicalProtocol, protocolIssue, protocolError } from "@/utils/hvacProtocol";
@@ -483,6 +484,18 @@ const HvacDeviceMappingPage: FC = () => {
           <>
             <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
               <DiscoveredDevicesPanel
+                key={`${tenantId}/${siteId}`}
+                tenantId={tenantId}
+                siteId={siteId}
+                onChanged={async (message) => {
+                  if (!canManageDiscoveredDevices()) return;
+                  const generation = loadGeneration.current;
+                  const records = await BmsApi.getDiscoveredDevices(tenantId, siteId);
+                  if (generation !== loadGeneration.current || !canManageDiscoveredDevices()) return;
+                  if (!Array.isArray(records)) throw new Error("Invalid discovered-device response");
+                  setDiscoveredDevices(records);
+                  setSuccessMessage(message);
+                }}
                 devices={availableDiscoveredDevices}
                 draggingDeviceId={draggingDeviceId}
                 onStartDrag={handleStartDrag}
