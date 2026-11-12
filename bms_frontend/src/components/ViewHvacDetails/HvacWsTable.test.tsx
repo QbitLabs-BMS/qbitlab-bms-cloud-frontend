@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ clients: [] as any[], listeners: new Set<() => void>(), api: vi.fn(), auth: { authenticated: true, token: 'fresh', updateToken: vi.fn(), isTokenExpired: vi.fn(() => false) } }));
 vi.mock('@/keycloak', () => ({ keycloak: mocks.auth, onSessionLoss: (fn: () => void) => { mocks.listeners.add(fn); return () => mocks.listeners.delete(fn); } }));
@@ -13,7 +13,9 @@ vi.mock('@stomp/stompjs', () => ({ Client: class {
   subscribe(topic: string, callback: any) { this.callbacks[topic] = callback; this.topic = topic; this.callback = callback; return { unsubscribe: this.unsubscribe }; }
 } }));
 import HvacWsTable from './HvacWsTable';
-beforeEach(() => { mocks.clients.length = 0; mocks.auth.authenticated = true; mocks.auth.token = 'fresh'; mocks.auth.updateToken.mockReset().mockResolvedValue(false); mocks.api.mockReset().mockResolvedValue([{ hvacId: 'h', hvacName: 'Simulator', externalDeviceId: 'hvac-1', temperature: 20 }]); });
+import { HvacManufacturerPointsApi } from '@/api/hvacManufacturerPoints';
+vi.mock('@/api/hvacManufacturerPoints', () => ({ HvacManufacturerPointsApi: { list: vi.fn() } }));
+beforeEach(() => { vi.mocked(HvacManufacturerPointsApi.list).mockReset().mockResolvedValue([]); mocks.clients.length = 0; mocks.auth.authenticated = true; mocks.auth.token = 'fresh'; mocks.auth.updateToken.mockReset().mockResolvedValue(false); mocks.api.mockReset().mockResolvedValue([{ hvacId: 'h', hvacName: 'Simulator', externalDeviceId: 'hvac-1', temperature: 20 }]); });
 afterEach(cleanup);
 async function connect(client: any) { await act(async () => { await client.beforeConnect(); client.onConnect(); }); }
 it('refreshes before each CONNECT and subscribes only to the selected site; renders legacy telemetry', async () => {
@@ -113,7 +115,7 @@ it("subscribes to scoped point events, rejects identity mismatches and clears on
  send(pointFrame);
  expect(screen.queryByText("vendor-pressure")).toBeNull();
 });
-it("clears point readings when the selected device changes and ignores the old device", async () => {
+it("keeps each HVAC point reading attached to its own row when selection changes", async () => {
  mocks.api.mockResolvedValue([{ hvacId: "h", hvacName: "First", externalDeviceId: "hvac-1" }, { hvacId: "h2", hvacName: "Second", externalDeviceId: "hvac-2" }]);
  render(<HvacWsTable tenantId="t" siteId="s" />);
  fireEvent.click(await screen.findByText("First"));
@@ -121,8 +123,8 @@ it("clears point readings when the selected device changes and ignores the old d
  const send = () => act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify(pointFrame) }));
  send(); expect(screen.getByText("vendor-pressure")).toBeInTheDocument();
  fireEvent.click(screen.getByText("Second"));
- expect(screen.queryByText("vendor-pressure")).toBeNull();
- send(); expect(screen.queryByText("vendor-pressure")).toBeNull();
+ expect(within(screen.getByText("Second").closest("tr")!).queryByText("vendor-pressure")).toBeNull();
+ send(); expect(within(screen.getByText("First").closest("tr")!).getByText("vendor-pressure")).toBeInTheDocument();
 });
 
 it("clears point data across site changes, rejects malformed and late frames", async () => {
@@ -147,4 +149,40 @@ it("clears point readings on transport disconnect", async () => {
  act(() => client.onWebSocketClose({}));
  act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify(pointFrame) }));
  expect(screen.queryByText("vendor-pressure")).toBeNull();
+});
+
+it("shows flexible temperature and last update without selecting a command target, with custom metadata and no invented states", async () => {
+ mocks.api.mockResolvedValue([{ hvacId: "h", hvacName: "Physical sensor", protocol: "MODBUS_RTU", externalDeviceId: "hvac-1", temperature: null, onState: false, fault: false, setpoint: 0 }]);
+ vi.mocked(HvacManufacturerPointsApi.list).mockResolvedValue([{ id: "p", pointKey: "temperature", displayName: "Supply sensor", engineeringUnit: "°C", dataType: "int16", enabled: true, readable: true }] as any);
+ render(<HvacWsTable tenantId="t" siteId="s" />);
+ await screen.findByText("Physical sensor");
+ expect(screen.queryByText("OFF")).toBeNull(); expect(screen.queryByText("OK")).toBeNull();
+ const client = mocks.clients[0]; await connect(client);
+ const timestamp = new Date().toISOString();
+ act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify({ ...pointFrame, timestamp, readings: [{ pointId: "p", pointKey: "temperature", valueType: "int16", numericValue: 24.400000000000002, engineeringUnit: "°C" }] }) }));
+ expect(await screen.findByText("Supply sensor")).toBeInTheDocument();
+ expect(screen.getByText("24.4 °C")).toBeInTheDocument(); expect(screen.getByText("24.4")).toBeInTheDocument();
+ expect(screen.getByText(/Timestamp:/)).toHaveTextContent(timestamp);
+ expect(screen.queryByText("OFF")).toBeNull(); expect(screen.queryByText("OK")).toBeNull();
+ expect(screen.queryByText("24.400000000000002")).toBeNull();
+ expect(HvacManufacturerPointsApi.list).toHaveBeenCalledWith({ tenantId: "t", siteId: "s", hvacId: "h" });
+});
+it("merges partial point batches for the same version and resets values for a newer configuration", async () => {
+ render(<HvacWsTable tenantId="t" siteId="s" />); await screen.findByText("Simulator");
+ const client = mocks.clients[0]; await connect(client);
+ const send = (event: any) => act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify(event) }));
+ send(pointFrame);
+ send({ ...pointFrame, readings: [{ pointId: "b", pointKey: "contact", valueType: "bool", booleanValue: false }, { pointId: "c", pointKey: "mode", valueType: "string", textValue: "Standby" }] });
+ expect(screen.getByText("vendor-pressure")).toBeInTheDocument(); expect(screen.getByText("false")).toBeInTheDocument(); expect(screen.getByText("Standby")).toBeInTheDocument();
+ send({ ...pointFrame, configVersion: 3, readings: [] });
+ expect(screen.queryByText("vendor-pressure")).toBeNull(); expect(screen.queryByText("Standby")).toBeNull();
+});
+it("marks stale readings as last known rather than current temperature", async () => {
+ mocks.api.mockResolvedValue([{ hvacId: "h", hvacName: "Physical sensor", externalDeviceId: "hvac-1" }]);
+ render(<HvacWsTable tenantId="t" siteId="s" />); await screen.findByText("Physical sensor");
+ const client = mocks.clients[0]; await connect(client);
+ act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify({ ...pointFrame, timestamp: new Date(Date.now() - 120000).toISOString() }) }));
+ expect(screen.getByText("Stale — last known value")).toBeInTheDocument();
+ act(() => client.onWebSocketClose({}));
+ expect(screen.queryByText("42")).toBeNull(); expect(screen.getByRole("status")).toHaveTextContent("disconnected");
 });

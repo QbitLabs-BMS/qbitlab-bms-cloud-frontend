@@ -25,7 +25,7 @@ import { api } from "@/api/http";
 import { keycloak, onSessionLoss } from "@/keycloak";
 
 import type { HvacDto } from "@/api/bms";
-import HvacPointMonitoringPanel from "@/components/Hvac/HvacPointMonitoringPanel";
+import HvacPointMonitoringPanel, { POINT_STALE_MS, readingValue } from "@/components/Hvac/HvacPointMonitoringPanel";
 import type { HvacPointTelemetry } from "@/types/hvac";
 import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
 
@@ -92,10 +92,10 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
 }) => {
   const [rows, setRows] = useState<HvacSiteDetailsDto[]>([]);
   const [selectedHvac, setSelectedHvac] = useState<any | null>(null);
-  const [pointEvent, setPointEvent] = useState<HvacPointTelemetry | null>(null);
-  const selectedRef = useRef(selectedHvac);
-  selectedRef.current = selectedHvac;
-  useEffect(() => { setPointEvent(null); }, [tenantId, siteId, edgeControllerId, selectedHvac?.hvacId, selectedHvac?.externalDeviceId, selectedHvac?.protocol]);
+  const [pointEvents, setPointEvents] = useState<Record<string, HvacPointTelemetry>>({});
+  const [pointConnected, setPointConnected] = useState(false);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { setPointEvents({}); }, [tenantId, siteId, edgeControllerId]);
   const pointSubscriptionRef = useRef<StompSubscription | null>(null);
   const restoredSelectionRef = useRef<string | null>(null);
 
@@ -204,7 +204,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
           rowsRef.current = [];
           setRows([]);
           setSelectedHvac(null);
-          setPointEvent(null);
+          setPointEvents({});
           void clientRef.current?.deactivate();
         }
         setError(
@@ -243,6 +243,8 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
     setSelectedHvac(null);
     setError(null);
     setLoading(true);
+    setPointEvents({});
+    setPointConnected(false);
 
     loadMappedRows(true);
     return () => { generationRef.current += 1; };
@@ -260,6 +262,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
     if (!tenantId || !siteId) return;
 
     const interval = window.setInterval(() => {
+      setNow(Date.now());
       loadMappedRows(false);
     }, 15000);
 
@@ -289,7 +292,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
       rowsRef.current = [];
       setRows([]);
       setSelectedHvac(null);
-      setPointEvent(null);
+      setPointEvents({});
       void client.deactivate();
     };
 
@@ -338,19 +341,27 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
         subscriptionRef.current?.unsubscribe();
 
         pointSubscriptionRef.current?.unsubscribe();
-        setPointEvent(null);
+        setPointConnected(true);
+        setPointEvents({});
         pointSubscriptionRef.current = client.subscribe(`${topic}-points`, (message: IMessage) => {
           if (!isCurrent() || connection !== connectionGeneration) return;
           try {
             const event: HvacPointTelemetry = JSON.parse(message.body);
-            const selected = selectedRef.current;
-            if (!selected || event.tenantId !== tenantId || event.siteId !== siteId ||
-              event.hvacId !== selected.hvacId || event.externalDeviceId !== selected.externalDeviceId ||
+            const mapped = rowsRef.current.find(row => row.hvacId === event.hvacId && row.externalDeviceId === event.externalDeviceId);
+            if (!mapped || event.tenantId !== tenantId || event.siteId !== siteId ||
               !Number.isSafeInteger(event.configVersion) || event.configVersion < 1 ||
               typeof event.source !== "string" || !Number.isFinite(Date.parse(event.timestamp)) ||
-              !Array.isArray(event.readings) || event.readings.some(reading => !reading || typeof reading.pointId !== "string" || typeof reading.pointKey !== "string" || typeof reading.valueType !== "string")) return;
-            setPointEvent(previous => previous && (event.configVersion < previous.configVersion ||
-              event.configVersion === previous.configVersion && Date.parse(event.timestamp) < Date.parse(previous.timestamp)) ? previous : event);
+              !Array.isArray(event.readings) || event.readings.some(reading => !reading || typeof reading.pointId !== "string" || typeof reading.pointKey !== "string" || typeof reading.valueType !== "string") || new Set(event.readings.map(reading => reading.pointId)).size !== event.readings.length || Date.parse(event.timestamp) > Date.now() + POINT_STALE_MS) return;
+            setNow(Date.now());
+            setPointEvents(current => {
+              const previous = current[event.hvacId];
+              if (previous && previous.externalDeviceId === event.externalDeviceId && (event.configVersion < previous.configVersion ||
+                event.configVersion === previous.configVersion && Date.parse(event.timestamp) < Date.parse(previous.timestamp))) return current;
+              const readings = new Map(previous && previous.configVersion === event.configVersion && previous.externalDeviceId === event.externalDeviceId
+                ? previous.readings.map(reading => [reading.pointId, reading]) : []);
+              for (const reading of event.readings) readings.set(reading.pointId, { ...reading, observedAt: event.timestamp });
+              return { ...current, [event.hvacId]: { ...event, readings: [...readings.values()] } };
+            });
           } catch { /* Invalid frames cannot replace verified scoped readings. */ }
         });
         subscriptionRef.current = client.subscribe(topic, (message: IMessage) => {
@@ -454,12 +465,14 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
       },
 
       onWebSocketError: (event) => {
+        connectionGeneration++;
+        if (!disposed) { setPointEvents({}); setPointConnected(false); }
         console.error("[HVAC WS] WebSocket error:", event);
       },
 
       onWebSocketClose: (event) => {
         connectionGeneration++;
-        if (!disposed) setPointEvent(null);
+        if (!disposed) { setPointEvents({}); setPointConnected(false); }
         if (manuallyClosingRef.current) {
           return;
         }
@@ -644,25 +657,27 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
           </div>
         </div>
 
+        {!pointConnected && <p role="status" className="mb-3 text-sm text-amber-200">Live point telemetry disconnected — waiting for connection. Flexible readings are cleared.</p>}
         <div className="min-w-0 overflow-x-auto rounded-3xl border border-white/10">
           <table className="min-w-full border-collapse">
             <thead className="bg-white/5">
               <tr className="text-left text-xs uppercase tracking-wider text-slate-400">
                 <th className="px-4 py-3">Unit</th>
-                <th className="px-4 py-3">AMBIENT TEMP (°C)</th>
+                <th className="px-4 py-3">Temperature</th>
                 <th className="px-4 py-3">Setpoint</th>
                 <th className="px-4 py-3">On/Off</th>
                 <th className="px-4 py-3">Fan</th>
                 <th className="px-4 py-3">Flow</th>
                 <th className="px-4 py-3">Fault</th>
                 <th className="px-4 py-3">Last Update</th>
+                <th className="px-4 py-3">Monitoring points</th>
               </tr>
             </thead>
 
             <tbody className="bg-slate-950/30">
               {rows.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-10 text-center">
+                  <td colSpan={9} className="px-4 py-10 text-center">
                     <div className="mx-auto max-w-md rounded-2xl border border-dashed border-white/10 bg-white/5 p-6 text-sm text-slate-400">
                       No mapped HVAC devices found for this site.
                     </div>
@@ -671,6 +686,12 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
               ) : (
                 rows.map((row, index) => {
                   const externalDeviceId = resolveExternalDeviceId(row);
+                  const cached = pointEvents[row.hvacId];
+                  const event = cached?.tenantId === tenantId && cached?.siteId === siteId && cached?.externalDeviceId === row.externalDeviceId ? cached : null;
+                  const physical = ["MODBUS_TCP", "MODBUS_RTU", "BACNET"].includes(row.protocol ?? "");
+                  const hasLegacyTelemetry = Boolean(row.telemetryTime) || (!event && !physical);
+                  const temperature = event?.readings.find(reading => reading.pointKey === "temperature" && ["int16", "uint16", "int32", "uint32", "float32", "float64"].includes(reading.valueType) && readingValue(reading) !== "Unavailable" && typeof reading.numericValue === "number" && now - Date.parse(reading.observedAt ?? event.timestamp) <= POINT_STALE_MS);
+                  const lastUpdate = event && (!row.telemetryTime || Date.parse(event.timestamp) > Date.parse(row.telemetryTime)) ? event.timestamp : row.telemetryTime;
                   const isSelected =
                     selectedHvac?.hvacId === row.hvacId ||
                     selectedHvac?.externalDeviceId === externalDeviceId ||
@@ -745,14 +766,14 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                       <td className="whitespace-nowrap px-4 py-4 text-sm">
                         <span className="inline-flex items-center gap-2 rounded-full border border-cyan-400/20 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-300">
                           <Thermometer className="h-3.5 w-3.5" />
-                          {formatNumber(row.temperature)}
+                          {temperature ? `${readingValue(temperature)}${temperature.engineeringUnit ? ` ${temperature.engineeringUnit}` : ""}` : hasLegacyTelemetry ? formatNumber(row.temperature) : "-"}
                         </span>
                       </td>
 
                       <td className="whitespace-nowrap px-4 py-4 text-sm">
                         <span className="inline-flex items-center gap-2 rounded-full border border-blue-400/20 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-300">
                           <Gauge className="h-3.5 w-3.5" />
-                          {formatNumber(row.setpoint)}
+                          {hasLegacyTelemetry ? formatNumber(row.setpoint) : "-"}
                         </span>
                       </td>
 
@@ -764,12 +785,12 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                               : "border border-white/10 bg-white/5 text-slate-300"
                           }`}
                         >
-                          {row.onState ? "ON" : "OFF"}
+                          {!hasLegacyTelemetry || row.onState == null ? "-" : row.onState ? "ON" : "OFF"}
                         </span>
                       </td>
 
                       <td className="whitespace-nowrap px-4 py-4 text-sm text-slate-200">
-                        {row.fanSpeed !== null && row.fanSpeed !== undefined
+                        {hasLegacyTelemetry && row.fanSpeed !== null && row.fanSpeed !== undefined
                           ? `${formatNumber(row.fanSpeed, 0)}%`
                           : "-"}
                       </td>
@@ -777,7 +798,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                       <td className="whitespace-nowrap px-4 py-4 text-sm">
                         <span className="inline-flex items-center gap-2 rounded-full border border-sky-400/20 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-300">
                           <Wind className="h-3.5 w-3.5" />
-                          {row.flowRate !== null && row.flowRate !== undefined
+                          {hasLegacyTelemetry && row.flowRate !== null && row.flowRate !== undefined
                             ? `${formatNumber(row.flowRate)} m³/h`
                             : "-"}
                         </span>
@@ -792,12 +813,16 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                           }`}
                         >
                           <TriangleAlert className="h-3.5 w-3.5" />
-                          {row.fault ? "FAULT" : "OK"}
+                          {!hasLegacyTelemetry || row.fault == null ? "-" : row.fault ? "FAULT" : "OK"}
                         </span>
                       </td>
 
                       <td className="whitespace-nowrap px-4 py-4 text-sm text-slate-400">
-                        {formatTime(row.telemetryTime)}
+                        {formatTime(lastUpdate)}
+                      </td>
+                      <td className="px-4 py-4 text-sm" onClick={event => event.stopPropagation()}>
+                        {event || physical
+                          ? <HvacPointMonitoringPanel key={`${tenantId}/${siteId}/${row.hvacId}/${row.externalDeviceId}`} event={event} now={now} scope={{ tenantId, siteId, hvacId: row.hvacId }} /> : "—"}
                       </td>
                     </tr>
                   );
@@ -808,7 +833,6 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
         </div>
       </div>
 
-      {selectedHvac && <HvacPointMonitoringPanel event={pointEvent && pointEvent.tenantId === tenantId && pointEvent.siteId === siteId && pointEvent.hvacId === selectedHvac.hvacId && pointEvent.externalDeviceId === selectedHvac.externalDeviceId ? pointEvent : null} />}
       {canUseCommandPanel ? (
         <HvacCommandPanel
           tenantId={tenantId}

@@ -52,6 +52,8 @@ export type HvacCurrentState = {
 };
 
 export type HvacPointReading = {
+  /** Client-side timestamp retained when a later frame contains other points only. */
+  observedAt?: string;
   pointId: string;
   pointKey: string;
   valueType: string;
