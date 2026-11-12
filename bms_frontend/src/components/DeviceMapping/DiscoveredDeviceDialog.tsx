@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { useEffect, useRef, useState } from "react";
 import type { DiscoveredHvacDeviceDto } from "@/api/bms";
 import { BmsButton, BmsFormModal, BmsInput } from "@/components/UI";
@@ -61,16 +62,16 @@ export default function DiscoveredDeviceDialog({ device, mode, tenantId, siteId,
     ["Manufacturer", device.manufacturer], ["Model", device.model],
     ["Metadata version", device.metadataVersion],
   ];
-  return <BmsFormModal open={authorized} onClose={onClose} saving={pending} eyebrow="Discovered physical device"
+  return createPortal(<BmsFormModal constrainToViewport open={authorized} onClose={onClose} saving={pending} eyebrow="Discovered physical device"
     title={mode === "edit" ? "Edit administrator metadata" : "Delete discovered-device record"}
     subtitle={`Tenant: ${tenantId} · Site: ${siteId}`}
-    footer={<div className="flex justify-end gap-3">
+    footer={<div className="flex flex-wrap justify-end gap-3">
       <BmsButton type="button" variant="ghost" disabled={pending} onClick={onClose}>Cancel</BmsButton>
       <BmsButton type="button" variant={mode === "delete" ? "danger" : "primary"} disabled={pending || invalidated} onClick={() => void submit()}>
         {pending ? "Saving…" : mode === "edit" ? "Save metadata" : "Confirm delete"}
       </BmsButton>
     </div>}>
-    <div role="dialog" aria-modal="true" aria-label={mode === "edit" ? "Edit discovered device" : "Confirm discovered-device deletion"} className="max-h-[60vh] overflow-y-auto space-y-4">
+    <div role="dialog" aria-modal="true" aria-label={mode === "edit" ? "Edit discovered device" : "Confirm discovered-device deletion"} className="space-y-4">
       {error && <p role="alert" className="text-rose-300">{error}</p>}
       <dl className="grid gap-2 text-sm text-slate-300">{readOnly.map(([label, value]) => <div key={label}>
         <dt className="font-semibold">{label} (read-only)</dt><dd className="break-all">{value ?? "Not provided"}</dd>
@@ -83,5 +84,5 @@ export default function DiscoveredDeviceDialog({ device, mode, tenantId, siteId,
         </label>
       </> : <p className="text-sm text-amber-100">Delete only this site's discovered-device record for {device.adminDisplayName || device.deviceName || device.externalDeviceId}? Mapped devices and protected dependencies cannot be deleted. Logical HVACs and historical telemetry must remain intact.</p>}
     </div>
-  </BmsFormModal>;
+  </BmsFormModal>, document.body);
 }
