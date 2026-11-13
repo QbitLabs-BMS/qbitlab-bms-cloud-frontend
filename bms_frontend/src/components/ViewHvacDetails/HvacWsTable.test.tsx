@@ -161,6 +161,7 @@ it("shows flexible temperature and last update without selecting a command targe
  const timestamp = new Date().toISOString();
  act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify({ ...pointFrame, timestamp, readings: [{ pointId: "p", pointKey: "temperature", valueType: "int16", numericValue: 24.400000000000002, engineeringUnit: "°C" }] }) }));
  expect(await screen.findByText("Supply sensor")).toBeInTheDocument();
+ expect(screen.getByText("24.4°C")).toBeInTheDocument();
  expect(screen.getByText("24.4 °C")).toBeInTheDocument(); expect(screen.getByText("24.4")).toBeInTheDocument();
  expect(screen.getByText(/Timestamp:/)).toHaveTextContent(timestamp);
  expect(screen.queryByText("OFF")).toBeNull(); expect(screen.queryByText("OK")).toBeNull();
@@ -185,4 +186,17 @@ it("marks stale readings as last known rather than current temperature", async (
  expect(screen.getByText("Stale — last known value")).toBeInTheDocument();
  act(() => client.onWebSocketClose({}));
  expect(screen.queryByText("42")).toBeNull(); expect(screen.getByRole("status")).toHaveTextContent("disconnected");
+});
+
+it("updates Avg Temp on flexible frames and clears it on disconnect without inferring ON", async () => {
+ mocks.api.mockResolvedValue([{ hvacId: "h", hvacName: "Sensor", externalDeviceId: "hvac-1", onState: false }]);
+ render(<HvacWsTable tenantId="t" siteId="s" />); await screen.findByText("Sensor");
+ const client = mocks.clients[0]; await connect(client);
+ const send = (numericValue: number) => act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify({ ...pointFrame, timestamp: new Date().toISOString(), readings: [{ pointId: "p", pointKey: "probe", engineeringUnit: "°C", valueType: "float32", numericValue }] }) }));
+ send(24.4); expect(screen.getByText("24.4°C")).toBeInTheDocument();
+ expect(screen.getByText("Active Units").parentElement?.parentElement).toHaveTextContent("0");
+ send(25.2); expect(screen.getByText("25.2°C")).toBeInTheDocument();
+ act(() => client.onWebSocketClose({})); expect(screen.queryByText("25.2°C")).toBeNull();
+ await connect(client); expect(screen.queryByText("25.2°C")).toBeNull();
+ expect(mocks.clients).toHaveLength(1);
 });

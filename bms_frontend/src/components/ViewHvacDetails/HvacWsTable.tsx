@@ -27,6 +27,7 @@ import { keycloak, onSessionLoss } from "@/keycloak";
 import type { HvacDto } from "@/api/bms";
 import HvacPointMonitoringPanel, { POINT_STALE_MS, readingValue } from "@/components/Hvac/HvacPointMonitoringPanel";
 import type { HvacPointTelemetry } from "@/types/hvac";
+import { siteAverageTemperature } from "@/utils/siteTemperature";
 import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
 
 function resolveExternalDeviceId(row: any): string | undefined {
@@ -296,6 +297,13 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
       void client.deactivate();
     };
 
+    const clearTemperatures = () => {
+      liveByDeviceIdRef.current.clear();
+      updateRows(current => current.map(row => ({ ...row, temperature: null, telemetryTime: null })));
+      setPointEvents({});
+      setPointConnected(false);
+    };
+
     const wsEndpoint = resolveSockJsEndpoint();
     const topic = `/topic/tenants/${tenantId}/sites/${siteId}/hvac`;
 
@@ -367,6 +375,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
         subscriptionRef.current = client.subscribe(topic, (message: IMessage) => {
           if (!isCurrent() || connection !== connectionGeneration) return;
           try {
+            setNow(Date.now());
             const parsed = JSON.parse(message.body);
 
             const liveRows = Array.isArray(parsed)
@@ -466,13 +475,13 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
 
       onWebSocketError: (event) => {
         connectionGeneration++;
-        if (!disposed) { setPointEvents({}); setPointConnected(false); }
+        if (!disposed) clearTemperatures();
         console.error("[HVAC WS] WebSocket error:", event);
       },
 
       onWebSocketClose: (event) => {
         connectionGeneration++;
-        if (!disposed) { setPointEvents({}); setPointConnected(false); }
+        if (!disposed) clearTemperatures();
         if (manuallyClosingRef.current) {
           return;
         }
@@ -541,17 +550,10 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
     [rows]
   );
 
-  const avgTemp = useMemo(() => {
-    const values = rows
-      .map((row) => row.temperature)
-      .filter((value): value is number => value !== null && value !== undefined);
-
-    if (!values.length) return "-";
-
-    return (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(
-      1
-    );
-  }, [rows]);
+  const avgTemp = useMemo(
+    () => pointConnected ? siteAverageTemperature(rows, pointEvents, tenantId, siteId, now) : "-",
+    [rows, pointEvents, tenantId, siteId, now, pointConnected]
+  );
 
   const formatNumber = (value?: number | null, digits = 2) => {
     if (value === null || value === undefined || Number.isNaN(value)) {
