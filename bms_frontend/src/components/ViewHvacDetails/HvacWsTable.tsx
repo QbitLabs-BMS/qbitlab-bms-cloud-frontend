@@ -25,7 +25,7 @@ import { api } from "@/api/http";
 import { keycloak, onSessionLoss } from "@/keycloak";
 
 import type { HvacDto } from "@/api/bms";
-import HvacPointMonitoringPanel, { POINT_STALE_MS, readingValue } from "@/components/Hvac/HvacPointMonitoringPanel";
+import { POINT_STALE_MS, readingValue } from "@/utils/hvacPointTelemetry";
 import type { HvacPointTelemetry } from "@/types/hvac";
 import { siteAverageTemperature } from "@/utils/siteTemperature";
 import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
@@ -672,14 +672,13 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                 <th className="px-4 py-3">Flow</th>
                 <th className="px-4 py-3">Fault</th>
                 <th className="px-4 py-3">Last Update</th>
-                <th className="px-4 py-3">Monitoring points</th>
               </tr>
             </thead>
 
             <tbody className="bg-slate-950/30">
               {rows.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-4 py-10 text-center">
+                  <td colSpan={8} className="px-4 py-10 text-center">
                     <div className="mx-auto max-w-md rounded-2xl border border-dashed border-white/10 bg-white/5 p-6 text-sm text-slate-400">
                       No mapped HVAC devices found for this site.
                     </div>
@@ -821,10 +820,6 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
 
                       <td className="whitespace-nowrap px-4 py-4 text-sm text-slate-400">
                         {formatTime(lastUpdate)}
-                      </td>
-                      <td className="px-4 py-4 text-sm" onClick={event => event.stopPropagation()}>
-                        {event || physical
-                          ? <HvacPointMonitoringPanel key={`${tenantId}/${siteId}/${row.hvacId}/${row.externalDeviceId}`} event={event} now={now} scope={{ tenantId, siteId, hvacId: row.hvacId }} /> : "—"}
                       </td>
                     </tr>
                   );
