@@ -15,6 +15,7 @@ type BmsFormModalProps = {
 
   saving?: boolean;
   maxWidthClassName?: string;
+  constrainToViewport?: boolean;
 
   onClose: () => void;
 };
@@ -29,6 +30,7 @@ export function BmsFormModal({
   footer,
   saving = false,
   maxWidthClassName = "max-w-2xl",
+  constrainToViewport = false,
   onClose,
 }: BmsFormModalProps) {
   const dragControls = useDragControls();
@@ -59,6 +61,7 @@ export function BmsFormModal({
             <motion.div
               className={[
                 "relative w-[94vw] overflow-hidden rounded-3xl",
+                constrainToViewport ? "flex max-h-[calc(100dvh-2rem)] min-w-0 flex-col" : "",
                 "border border-cyan-300/15",
                 "bg-[linear-gradient(145deg,rgba(20,31,54,0.96),rgba(15,23,42,0.94)_48%,rgba(49,46,129,0.42))]",
                 "shadow-[0_28px_90px_rgba(0,0,0,0.52),inset_0_1px_0_rgba(255,255,255,0.05)]",
@@ -70,7 +73,7 @@ export function BmsFormModal({
               exit={{ opacity: 0, scale: 0.96, y: 12 }}
               transition={{ duration: 0.2, ease: "easeOut" }}
               onClick={(event) => event.stopPropagation()}
-              drag
+              drag={!constrainToViewport}
               dragControls={dragControls}
               dragListener={false}
               dragMomentum={false}
@@ -81,8 +84,8 @@ export function BmsFormModal({
               <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_right,rgba(56,189,248,0.12),transparent_30%),radial-gradient(circle_at_bottom_left,rgba(129,140,248,0.12),transparent_28%)]" />
 
               <div
-                className="relative cursor-move select-none border-b border-cyan-300/15 px-6 py-5"
-                onPointerDown={(event) => dragControls.start(event)}
+                className={`relative select-none border-b border-cyan-300/15 px-6 py-5 ${constrainToViewport ? "max-h-[35dvh] shrink-0 overflow-y-auto break-words" : "cursor-move"}`}
+                onPointerDown={constrainToViewport ? undefined : (event) => dragControls.start(event)}
               >
                 <div className="flex items-start justify-between gap-4">
                   <div className="flex items-start gap-4">
@@ -124,11 +127,13 @@ export function BmsFormModal({
                 </div>
               </div>
 
-              <div className="relative px-6 py-5">
+              <div className={constrainToViewport ? "relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-5" : "relative px-6 py-5"}>
                 {children}
-
-                {footer && <div className="mt-6">{footer}</div>}
+                {!constrainToViewport && footer && <div className="mt-6">{footer}</div>}
               </div>
+              {constrainToViewport && footer && (
+                <div className="relative shrink-0 border-t border-cyan-300/15 bg-slate-900 px-6 py-4">{footer}</div>
+              )}
             </motion.div>
           </div>
         </motion.div>
