@@ -162,15 +162,32 @@ it("excludes stale temperatures while preserving Last Update and clears on disco
  await connect(client); expect(cachedEvents()).toEqual({});
 });
 
-it("updates Avg Temp on flexible frames and clears it on disconnect without inferring ON", async () => {
- mocks.api.mockResolvedValue([{ hvacId: "h", hvacName: "Sensor", externalDeviceId: "hvac-1", onState: false }]);
+it("updates row temperature and Avg Temp from custom probes across versions and disconnects without inferring ON", async () => {
+ mocks.api.mockResolvedValue([{ hvacId: "h", hvacName: "Sensor", protocol: "MODBUS_RTU", externalDeviceId: "hvac-1", onState: false }]);
  render(<HvacWsTable tenantId="t" siteId="s" />); await screen.findByText("Sensor");
  const client = mocks.clients[0]; await connect(client);
- const send = (numericValue: number) => act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify({ ...pointFrame, timestamp: new Date().toISOString(), readings: [{ pointId: "p", pointKey: "probe", engineeringUnit: "°C", valueType: "float32", numericValue }] }) }));
- send(24.4); expect(screen.getByText("24.4°C")).toBeInTheDocument();
+ const row = () => within(screen.getByText("Sensor").closest("tr")!);
+ const send = (numericValue: number, patch = {}, engineeringUnit = "°C") => act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify({ ...pointFrame, timestamp: new Date().toISOString(), readings: [{ pointId: "p", pointKey: "probe", engineeringUnit, valueType: "float32", numericValue }], ...patch }) }));
+ const expectTemperature = (display: string, average: string) => {
+  expect(row().getByText(display)).toBeInTheDocument();
+  expect(screen.getByText(average)).toBeInTheDocument();
+ };
+ send(24.4); expectTemperature("24.4 °C", "24.4°C");
  expect(screen.getByText("Active Units").parentElement?.parentElement).toHaveTextContent("0");
- send(25.2); expect(screen.getByText("25.2°C")).toBeInTheDocument();
- act(() => client.onWebSocketClose({})); expect(screen.queryByText("25.2°C")).toBeNull();
- await connect(client); expect(screen.queryByText("25.2°C")).toBeNull();
+ send(25.2); expectTemperature("25.2 °C", "25.2°C");
+ send(99, { configVersion: 1 }); expectTemperature("25.2 °C", "25.2°C");
+ // A new configuration discards the previous probe, including when its replacement is stale.
+ send(99, { configVersion: 3, timestamp: new Date(Date.now() - 120000).toISOString() });
+ expect(row().getAllByRole("cell")[1]).toHaveTextContent("-");
+ expect(screen.queryByText("25.2°C")).toBeNull();
+ expect(screen.queryByText("99 °C")).toBeNull();
+ // Keep the engineering value/unit in the row; only the average converts to Celsius.
+ send(77, { configVersion: 3 }, "°F"); expectTemperature("77 °F", "25.0°C");
+ act(() => client.onWebSocketClose({}));
+ expect(row().getAllByRole("cell")[1]).toHaveTextContent("-");
+ expect(screen.queryByText("25.0°C")).toBeNull();
+ await connect(client);
+ expect(row().getAllByRole("cell")[1]).toHaveTextContent("-");
+ expect(screen.queryByText("25.0°C")).toBeNull();
  expect(mocks.clients).toHaveLength(1);
 });

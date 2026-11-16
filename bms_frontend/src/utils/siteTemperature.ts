@@ -18,7 +18,7 @@ function temperatureUnit(unit: string | null | undefined): "C" | "F" | "K" | nul
   }
 }
 
-export function equipmentTemperature(row: HvacSiteDetailsDto, event: HvacPointTelemetry | undefined, now: number): number | null {
+export function selectTemperatureReading(event: HvacPointTelemetry | null | undefined, now: number) {
   const candidates = (event?.readings ?? []).flatMap(reading => {
     const unit = temperatureUnit(reading.engineeringUnit);
     const canonical = reading.pointKey === "temperature";
@@ -27,11 +27,16 @@ export function equipmentTemperature(row: HvacSiteDetailsDto, event: HvacPointTe
     if (!NUMERIC_TYPES.includes(reading.valueType) || typeof reading.numericValue !== "number" ||
       !Number.isFinite(reading.numericValue) || !fresh(reading.observedAt ?? event?.timestamp, now)) return [];
     const value = unit === "F" ? (reading.numericValue - 32) * 5 / 9 : unit === "K" ? reading.numericValue - 273.15 : reading.numericValue;
-    return [{ value, canonical, time: Date.parse(reading.observedAt ?? event!.timestamp), id: reading.pointId }];
+    return [{ reading, value, canonical, time: Date.parse(reading.observedAt ?? event!.timestamp), id: reading.pointId }];
   });
   // One representative temperature per equipment: canonical mapping first, otherwise latest point.
   candidates.sort((a, b) => Number(b.canonical) - Number(a.canonical) || b.time - a.time || a.id.localeCompare(b.id));
-  if (candidates.length) return candidates[0].value;
+  return candidates[0] ?? null;
+}
+
+export function equipmentTemperature(row: HvacSiteDetailsDto, event: HvacPointTelemetry | undefined, now: number): number | null {
+  const selected = selectTemperatureReading(event, now);
+  if (selected) return selected.value;
   return typeof row.temperature === "number" && Number.isFinite(row.temperature) && fresh(row.telemetryTime, now)
     ? row.temperature : null;
 }

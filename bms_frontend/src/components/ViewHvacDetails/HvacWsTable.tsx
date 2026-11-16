@@ -27,7 +27,7 @@ import { keycloak, onSessionLoss } from "@/keycloak";
 import type { HvacDto } from "@/api/bms";
 import { POINT_STALE_MS, readingValue } from "@/utils/hvacPointTelemetry";
 import type { HvacPointTelemetry } from "@/types/hvac";
-import { siteAverageTemperature } from "@/utils/siteTemperature";
+import { selectTemperatureReading, siteAverageTemperature } from "@/utils/siteTemperature";
 import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
 
 function resolveExternalDeviceId(row: any): string | undefined {
@@ -691,7 +691,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                   const event = cached?.tenantId === tenantId && cached?.siteId === siteId && cached?.externalDeviceId === row.externalDeviceId ? cached : null;
                   const physical = ["MODBUS_TCP", "MODBUS_RTU", "BACNET"].includes(row.protocol ?? "");
                   const hasLegacyTelemetry = Boolean(row.telemetryTime) || (!event && !physical);
-                  const temperature = event?.readings.find(reading => reading.pointKey === "temperature" && ["int16", "uint16", "int32", "uint32", "float32", "float64"].includes(reading.valueType) && readingValue(reading) !== "Unavailable" && typeof reading.numericValue === "number" && now - Date.parse(reading.observedAt ?? event.timestamp) <= POINT_STALE_MS);
+                  const temperature = selectTemperatureReading(event, now)?.reading;
                   const lastUpdate = event && (!row.telemetryTime || Date.parse(event.timestamp) > Date.parse(row.telemetryTime)) ? event.timestamp : row.telemetryTime;
                   const isSelected =
                     selectedHvac?.hvacId === row.hvacId ||
