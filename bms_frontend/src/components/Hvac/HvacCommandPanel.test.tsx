@@ -557,3 +557,41 @@ describe("physical command history approval", () => {
     expect(beforeResolve).toBeGreaterThanOrEqual(calls);
   });
 });
+
+describe("physical fan-speed disabled control", () => {
+  it.each(["MODBUS_TCP", "MODBUS_RTU"])("keeps %s fan speed disabled without values, units, limits or requests", async protocol => {
+    await openPhysical(protocol);
+    const button = screen.getByRole("button", { name: "Set fan speed" });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAccessibleDescription(/backend preflight can verify this command/);
+    expect(screen.queryByRole("spinbutton", { name: /fan speed/i })).toBeNull();
+    fireEvent.click(button);
+    expect(preflightPhysicalHvacCommand).not.toHaveBeenCalled();
+    expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+    expect(BmsApi.approvePhysicalHvacCommand).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Turn On" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+  });
+  it.each(["BACNET", "BACNET_IP"])("does not offer fan-speed control for %s", async protocol => {
+    await openPhysical(protocol); expect(screen.queryByRole("button", { name: "Set fan speed" })).toBeNull();
+  });
+  it.each(["ROOT_ADMIN", "SITE_MANAGER", "TECHNICIAN"])("does not offer fan-speed actions for %s", async role => {
+    session.root = false; session.physicalRole = role;
+    vi.mocked(BmsApi.getCurrentUser).mockResolvedValue({ roles: [role] } as Awaited<ReturnType<typeof BmsApi.getCurrentUser>>);
+    await act(async () => { render(<Panel {...physicalProps} />); });
+    expect(screen.queryByRole("button", { name: "Set fan speed" })).toBeNull();
+  });
+  it("does not add fan-speed controls or alter Simulator submission", async () => {
+    await open(); expect(screen.queryByRole("button", { name: "Set fan speed" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Turn On" }));
+    await waitFor(() => expect(createR1DemoCommand).toHaveBeenCalledTimes(1));
+    expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+  });
+  it("remains disabled across tenant/site/HVAC changes", async () => {
+    const view = await openPhysical();
+    await act(async () => { view.rerender(<Panel {...physicalProps} tenantId="other" siteId="other" selectedHvac={{ ...physicalProps.selectedHvac, hvacId: activationId }} />); });
+    const button = screen.getByRole("button", { name: "Set fan speed" });
+    expect(button).toBeDisabled(); fireEvent.click(button);
+    expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled(); expect(preflightPhysicalHvacCommand).not.toHaveBeenCalled();
+  });
+});

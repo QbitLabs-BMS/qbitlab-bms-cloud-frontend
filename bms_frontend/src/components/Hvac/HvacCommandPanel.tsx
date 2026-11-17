@@ -936,6 +936,18 @@ export default function HvacCommandPanel({
           </p>
         </BmsCard>
 
+        {physicalAuthorized && ["MODBUS_TCP", "MODBUS_RTU"].includes(protocol) && (
+          <BmsCard variant="glass" className="flex min-w-0 flex-col p-4">
+            <h3 className="text-sm font-semibold text-white">Fan speed</h3>
+            <BmsButton type="button" disabled aria-describedby="fan-speed-qualification" className="mt-4">
+              Set fan speed
+            </BmsButton>
+            <p id="fan-speed-qualification" className="mt-2 text-xs text-slate-400">
+              Fan-speed submission is unavailable until backend preflight can verify this command’s qualified point, numeric write capability, units and configured limits. Writable mapping flags alone do not authorize control. Separate approval remains required.
+            </p>
+          </BmsCard>
+        )}
+
         <BmsCard variant="glass" className="flex min-w-0 flex-col p-4">
           <h3 className="text-sm font-semibold text-white">Restart</h3>
 

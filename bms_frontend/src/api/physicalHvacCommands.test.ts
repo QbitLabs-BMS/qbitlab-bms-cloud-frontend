@@ -59,3 +59,31 @@ it.each(["COMPLETED", "UNKNOWN", "UNCERTAIN", undefined])("does not accept %s as
   await expect(submit()).rejects.toThrow("could not be confirmed");
   expect(api).toHaveBeenCalledTimes(1);
 });
+
+describe("physical fan-speed API contract", () => {
+  const fan: PhysicalHvacCommandRequest = { commandType: "SET_FAN_SPEED", payload: { value: 123.5 }, physicalPointId: point, physicalIdempotencyKey: "fan-speed-test-key" };
+  it.each(["ADMIN", "BMS_ADMIN"])("sends exact scoped numeric request for %s without universal limits", async role => {
+    vi.mocked(keycloak.hasRealmRole).mockImplementation(name => name === role);
+    vi.mocked(api).mockResolvedValue({ ...response, commandType: "SET_FAN_SPEED" });
+    await submit(fan);
+    expect(api).toHaveBeenCalledExactlyOnceWith("/api/tenants/t%2Fa/sites/s%20b/hvacs/hvac/commands", {
+      method: "POST", body: JSON.stringify(fan), headers: { "Content-Type": "application/json" }, handle403Redirect: false,
+    });
+  });
+  it.each([
+    { ...fan, physicalPointId: undefined }, { ...fan, physicalPointId: "bad" }, { ...fan, physicalIdempotencyKey: "" },
+    { ...fan, payload: { value: NaN } }, { ...fan, payload: { value: Infinity } }, { ...fan, payload: { value: "high" } },
+  ])("rejects missing point/key or nonnumeric value", async req => {
+    await expect(submit(req as PhysicalHvacCommandRequest)).rejects.toThrow("Invalid"); expect(api).not.toHaveBeenCalled();
+  });
+  it.each(["ROOT_ADMIN", "SITE_MANAGER", "TECHNICIAN"])("denies fan-speed submission for %s", async role => {
+    vi.mocked(keycloak.hasRealmRole).mockImplementation(name => name === role);
+    await expect(submit(fan)).rejects.toEqual({ status: 403 }); expect(api).not.toHaveBeenCalled();
+  });
+  it("does not retry an ambiguous fan-speed failure or replace its key", async () => {
+    vi.mocked(api).mockRejectedValue({ status: 500, body: "private-error" });
+    await expect(submit(fan)).rejects.toMatchObject({ status: 500 });
+    expect(api).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(vi.mocked(api).mock.calls[0][1]!.body as string)).toEqual(fan);
+  });
+});
