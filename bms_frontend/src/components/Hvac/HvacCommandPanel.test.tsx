@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BmsApi } from "@/api/bms";
 import { createR1DemoCommand, requestR1State } from "@/api/r1Demo";
 import Panel from "./HvacCommandPanel";
+import { HvacManufacturerPointsApi } from "@/api/hvacManufacturerPoints";
+vi.mock("@/api/hvacManufacturerPoints", () => ({ HvacManufacturerPointsApi: { list: vi.fn() } }));
 import { preflightPhysicalHvacCommand, type PhysicalPreflightResponse } from "@/api/physicalHvacPreflight";
 vi.mock("@/api/physicalHvacPreflight", () => ({ preflightPhysicalHvacCommand: vi.fn() }));
 import HvacWsTable from "@/components/ViewHvacDetails/HvacWsTable";
@@ -19,7 +21,7 @@ vi.mock("@stomp/stompjs", () => ({ Client: class {
 const session = vi.hoisted(() => ({ root: true, physicalRole: "" as string, authenticated: true, listeners: new Set<() => void>() }));
 vi.mock("@/keycloak", () => ({ keycloak: { get authenticated() { return session.authenticated; }, hasRealmRole: (role: string) => session.physicalRole ? role === session.physicalRole : session.root }, onSessionLoss: (listener: () => void) => { session.listeners.add(listener); return () => session.listeners.delete(listener); } }));
 vi.mock("@/api/r1Demo", async (original) => ({ ...await original<typeof import("@/api/r1Demo")>(), requestR1State: vi.fn(), createR1DemoCommand: vi.fn() }));
-vi.mock("@/api/bms", () => ({ BmsApi: { getCurrentUser: vi.fn(), listHvacCommands: vi.fn(), createHvacCommand: vi.fn(), createReadableHvacCommand: vi.fn(), approvePhysicalHvacCommand: vi.fn() } }));
+vi.mock("@/api/bms", () => ({ BmsApi: { getCurrentUser: vi.fn(), listHvacCommands: vi.fn(), createHvacCommand: vi.fn(), createReadableHvacCommand: vi.fn(), approvePhysicalHvacCommand: vi.fn(), getHvacPointMapping: vi.fn() } }));
 const id = "5172fff5-4857-11f1-98be-9ae775ca2678";
 const activationId = "6172fff5-4857-11f1-98be-9ae775ca2678";
 const state = { edgeControllerId: id, edgeKey: "key", epoch: 2, mode: "DEMO", gateState: "OPEN", activationId };
@@ -558,13 +560,13 @@ describe("physical command history approval", () => {
   });
 });
 
-describe("physical fan-speed disabled control", () => {
-  it.each(["MODBUS_TCP", "MODBUS_RTU"])("keeps %s fan speed disabled without values, units, limits or requests", async protocol => {
+describe("physical fan-speed controls", () => {
+  it.each(["MODBUS_TCP", "MODBUS_RTU"])("keeps %s fan speed disabled until an explicit numeric value without assumed units or limits", async protocol => {
     await openPhysical(protocol);
     const button = screen.getByRole("button", { name: "Set fan speed" });
     expect(button).toBeDisabled();
-    expect(button).toHaveAccessibleDescription(/backend preflight can verify this command/);
-    expect(screen.queryByRole("spinbutton", { name: /fan speed/i })).toBeNull();
+    const input = screen.getByRole("spinbutton", { name: "Physical fan-speed value" });
+    expect(input).toHaveValue(null); expect(input).not.toHaveAttribute("min"); expect(input).not.toHaveAttribute("max");
     fireEvent.click(button);
     expect(preflightPhysicalHvacCommand).not.toHaveBeenCalled();
     expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
@@ -593,5 +595,103 @@ describe("physical fan-speed disabled control", () => {
     const button = screen.getByRole("button", { name: "Set fan speed" });
     expect(button).toBeDisabled(); fireEvent.click(button);
     expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled(); expect(preflightPhysicalHvacCommand).not.toHaveBeenCalled();
+  });
+});
+
+const mappedVendorPoint = { id: physicalPoint, pointKey: "vendor.output", displayName: "Vendor output", manufacturerRef: null, manufacturerMetadata: null, description: null, protocolRef: "holdingRegister:25", dataType: "float32", scaleFactor: 1, valueOffset: 0, byteOrder: null, wordOrder: null, readable: true, writable: true, minValue: null, maxValue: null, enabled: true };
+const secondVendorPoint = "55555555-5555-4555-8555-555555555555";
+async function openExtended() {
+  vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ tenantId: "t", siteId: "s", hvacId: id, protocol: "MODBUS_TCP", enabled: true } as Awaited<ReturnType<typeof BmsApi.getHvacPointMapping>>);
+  vi.mocked(HvacManufacturerPointsApi.list).mockResolvedValue([mappedVendorPoint, { ...mappedVendorPoint, id: secondVendorPoint, displayName: "Second output" }]);
+  return openPhysical();
+}
+function fillExtended(label: string, value: string) { fireEvent.change(screen.getByRole("spinbutton", { name: label }), { target: { value } }); }
+async function selectVendor() {
+  physicalClick("Load writable points"); await screen.findByRole("option", { name: /^Vendor output/ });
+  fireEvent.change(screen.getByRole("combobox", { name: "Vendor point" }), { target: { value: physicalPoint } });
+  fillExtended("Vendor-point value", "45");
+}
+describe("physical extended numeric controls", () => {
+  it("preflights fan speed explicitly and confirms returned point, units and limits", async () => {
+    await openExtended(); fillExtended("Physical fan-speed value", "123.5");
+    vi.mocked(preflightPhysicalHvacCommand).mockResolvedValue({ ...eligiblePhysical, physicalPointId: physicalPoint, minValue: 100, maxValue: 200, engineeringUnit: "rpm" });
+    physicalClick("Set fan speed"); await screen.findByText(/PENDING — awaiting separate approval/);
+    expect(preflightPhysicalHvacCommand).toHaveBeenCalledExactlyOnceWith({ tenantId: "t", siteId: "s", hvacId: id }, { commandType: "SET_FAN_SPEED", value: 123.5 });
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("123.5 rpm"));
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("100 to 200"));
+    expect(BmsApi.createReadableHvacCommand).toHaveBeenCalledWith("t", "s", id, { commandType: "SET_FAN_SPEED", payload: { value: 123.5 }, physicalPointId: physicalPoint, physicalIdempotencyKey: expect.stringMatching(/^[0-9a-f-]{36}$/) });
+  });
+  it("requires explicit vendor candidate selection and exact qualified point match", async () => {
+    await openExtended(); expect(BmsApi.getHvacPointMapping).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Set vendor point" })).toBeDisabled();
+    await selectVendor();
+    expect(HvacManufacturerPointsApi.list).toHaveBeenCalledWith({ tenantId: "t", siteId: "s", hvacId: id });
+    vi.mocked(preflightPhysicalHvacCommand).mockResolvedValue({ ...eligiblePhysical, physicalPointId: physicalPoint, engineeringUnit: "custom-unit", minValue: 40, maxValue: 50 });
+    physicalClick("Set vendor point"); await screen.findByText(/PENDING — awaiting separate approval/);
+    expect(preflightPhysicalHvacCommand).toHaveBeenCalledWith({ tenantId: "t", siteId: "s", hvacId: id }, { commandType: "SET_VENDOR_POINT", value: 45, physicalPointId: physicalPoint });
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining(`point ${physicalPoint} value 45 custom-unit`));
+    expect(BmsApi.createReadableHvacCommand).toHaveBeenCalledWith("t", "s", id, expect.objectContaining({ commandType: "SET_VENDOR_POINT", physicalPointId: physicalPoint, payload: { value: 45 } }));
+  });
+  it.each([null, secondVendorPoint])("rejects missing or substituted vendor point %s", async physicalPointId => {
+    await openExtended(); await selectVendor(); vi.mocked(preflightPhysicalHvacCommand).mockResolvedValue({ ...eligiblePhysical, physicalPointId });
+    physicalClick("Set vendor point"); await screen.findByText(physicalPointId ? /does not match the selected point/ : /required qualified point identity/);
+    expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled(); expect(window.confirm).not.toHaveBeenCalled();
+  });
+  it("does not infer eligibility from writable mapping candidates", async () => {
+    await openExtended(); await selectVendor();
+    vi.mocked(preflightPhysicalHvacCommand).mockResolvedValue({ ...eligiblePhysical, eligible: false, blockingReasons: ["POINT_NOT_QUALIFIED"] });
+    physicalClick("Set vendor point"); await screen.findByText("POINT_NOT_QUALIFIED"); expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+  });
+  it.each(["scope", "disabled", "protocol"])("blocks candidates when parent mapping has %s issue", async issue => {
+    await openExtended();
+    vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({ tenantId: "t", siteId: issue === "scope" ? "other" : "s", hvacId: id, enabled: issue !== "disabled", protocol: issue === "protocol" ? "BACNET" : "MODBUS_TCP" } as Awaited<ReturnType<typeof BmsApi.getHvacPointMapping>>);
+    physicalClick("Load writable points"); await screen.findByText(/Mapped points could not be verified/);
+    expect(screen.getByRole("button", { name: "Set vendor point" })).toBeDisabled(); expect(HvacManufacturerPointsApi.list).not.toHaveBeenCalled();
+  });
+  it.each(["id", "writable", "enabled", "datatype"])("excludes invalid candidate %s", async issue => {
+    await openExtended(); vi.mocked(HvacManufacturerPointsApi.list).mockResolvedValue([{ ...mappedVendorPoint, ...(issue === "id" ? { id: "bad" } : issue === "writable" ? { writable: false } : issue === "enabled" ? { enabled: false } : { dataType: "bool" }) }]);
+    physicalClick("Load writable points"); await waitFor(() => expect(screen.getByRole("button", { name: "Load writable points" })).toBeEnabled());
+    expect(screen.queryByRole("option", { name: /^Vendor output/ })).toBeNull(); expect(screen.getByRole("button", { name: "Set vendor point" })).toBeDisabled();
+  });
+  it.each(["fan-value", "vendor-value", "vendor-point", "tenant", "site", "hvac", "session", "unmount"])("discards preflight after %s change", async change => {
+    const view = await openExtended(); await selectVendor(); let resolve!: (row: PhysicalPreflightResponse) => void;
+    vi.mocked(preflightPhysicalHvacCommand).mockReturnValue(new Promise(done => { resolve = done; }));
+    if (change === "fan-value") { fillExtended("Physical fan-speed value", "45"); physicalClick("Set fan speed"); fillExtended("Physical fan-speed value", "46"); }
+    else {
+      physicalClick("Set vendor point");
+      if (change === "vendor-value") fillExtended("Vendor-point value", "46");
+      else if (change === "vendor-point") fireEvent.change(screen.getByRole("combobox", { name: "Vendor point" }), { target: { value: secondVendorPoint } });
+      else if (change === "session") act(() => session.listeners.forEach(fn => fn()));
+      else if (change === "unmount") view.unmount();
+      else view.rerender(<Panel {...physicalProps} {...(change === "tenant" ? { tenantId: "other" } : change === "site" ? { siteId: "other" } : { selectedHvac: { ...physicalProps.selectedHvac, hvacId: activationId } })} />);
+    }
+    await act(async () => resolve({ ...eligiblePhysical, physicalPointId: physicalPoint }));
+    expect(window.confirm).not.toHaveBeenCalled(); expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+  });
+  it("ignores manufacturer-point results after navigation", async () => {
+    const view = await openExtended(); let resolve!: (rows: typeof mappedVendorPoint[]) => void;
+    vi.mocked(HvacManufacturerPointsApi.list).mockReturnValue(new Promise(done => { resolve = done; }));
+    physicalClick("Load writable points"); await waitFor(() => expect(HvacManufacturerPointsApi.list).toHaveBeenCalledTimes(1));
+    view.rerender(<Panel {...physicalProps} siteId="other" />);
+    await act(async () => resolve([mappedVendorPoint])); expect(screen.queryByRole("option", { name: /^Vendor output/ })).toBeNull();
+  });
+  it("requires a new preflight and fresh key after cancellation or a deliberate new vendor submission", async () => {
+    await openExtended(); await selectVendor(); vi.mocked(preflightPhysicalHvacCommand).mockResolvedValue({ ...eligiblePhysical, physicalPointId: physicalPoint });
+    vi.mocked(window.confirm).mockReturnValue(false); physicalClick("Set vendor point"); await waitFor(() => expect(window.confirm).toHaveBeenCalledTimes(1));
+    expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+    vi.mocked(window.confirm).mockReturnValue(true); physicalClick("Set vendor point"); await screen.findByText(/PENDING — awaiting separate approval/);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Set vendor point" })).toBeEnabled());
+    physicalClick("Set vendor point"); await waitFor(() => expect(BmsApi.createReadableHvacCommand).toHaveBeenCalledTimes(2));
+    expect(preflightPhysicalHvacCommand).toHaveBeenCalledTimes(3);
+    const calls = vi.mocked(BmsApi.createReadableHvacCommand).mock.calls; expect(calls[0][3].physicalIdempotencyKey).not.toBe(calls[1][3].physicalIdempotencyKey);
+  });
+  it("prevents duplicate vendor submissions and never retries ambiguous failures", async () => {
+    await openExtended(); await selectVendor(); vi.mocked(preflightPhysicalHvacCommand).mockResolvedValue({ ...eligiblePhysical, physicalPointId: physicalPoint });
+    vi.mocked(BmsApi.createReadableHvacCommand).mockRejectedValue({ status: 500, message: "private-error" });
+    physicalClick("Set vendor point"); physicalClick("Set vendor point"); await screen.findByText(/do not retry blindly/);
+    expect(BmsApi.createReadableHvacCommand).toHaveBeenCalledTimes(1); expect(preflightPhysicalHvacCommand).toHaveBeenCalledTimes(1); expect(screen.queryByText(/private-error/)).toBeNull();
+  });
+  it.each(["BACNET", "BACNET_IP"])("offers neither extended numeric command for %s", async protocol => {
+    await openPhysical(protocol); expect(screen.queryByRole("button", { name: "Set fan speed" })).toBeNull(); expect(screen.queryByRole("button", { name: "Set vendor point" })).toBeNull();
   });
 });

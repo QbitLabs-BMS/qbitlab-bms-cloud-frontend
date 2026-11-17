@@ -10,11 +10,12 @@ import {
   type HvacProtocol,
   type PhysicalHvacCommandRequest,
 } from "@/api/bms";
-import { BmsButton, BmsCard, BmsInput } from "@/components/UI";
+import { BmsButton, BmsCard, BmsInput, BmsSelect } from "@/components/UI";
 
 import { keycloak, onSessionLoss } from "@/keycloak";
 import { createR1DemoCommand, isDemoOpen } from "@/api/r1Demo";
 import { preflightPhysicalHvacCommand, type PhysicalPreflightRequest } from "@/api/physicalHvacPreflight";
+import { HvacManufacturerPointsApi } from "@/api/hvacManufacturerPoints";
 import { useR1DemoState } from "@/hooks/useR1DemoState";
 
 import BmsDatePicker from "@/components/common/BmsDatePicker";
@@ -73,6 +74,13 @@ export default function HvacCommandPanel({
 }: Props) {
   const [blockingReasons, setBlockingReasons] = useState<string[]>([]);
   const physicalRevision = useRef(0);
+  const [fanValue, setFanValue] = useState("");
+  const [vendorValue, setVendorValue] = useState("");
+  const [vendorPointId, setVendorPointId] = useState("");
+  const [vendorPoints, setVendorPoints] = useState<{ context: string; points: { id: string; label: string }[] } | null>(null);
+  const [pointsLoading, setPointsLoading] = useState(false);
+  const [pointsMessage, setPointsMessage] = useState<string | null>(null);
+  const pointsBusy = useRef(false);
   const [approvingCommand, setApprovingCommand] = useState<string | null>(null);
   const [approvalMessage, setApprovalMessage] = useState<string | null>(null);
   const [onState, setOnState] = useState(true);
@@ -178,6 +186,7 @@ export default function HvacCommandPanel({
     : "";
   const physicalAuthorized = isAdmin && keycloak.authenticated &&
     (keycloak.hasRealmRole("ADMIN") || keycloak.hasRealmRole("BMS_ADMIN"));
+  const isModbus = ["MODBUS_TCP", "MODBUS_RTU"].includes(protocol);
   const physicalSupported = ["MODBUS_TCP", "MODBUS_RTU", "BACNET", "BACNET_IP"].includes(protocol);
   const physicalAvailable = physicalAuthorized && physicalSupported && Boolean(tenantId && siteId && selectedHvac?.hvacId);
   const physicalContext = JSON.stringify([tenantId, siteId, edgeControllerId, selectedHvac?.hvacId, protocol, selectedHvac?.externalDeviceId]);
@@ -193,6 +202,8 @@ export default function HvacCommandPanel({
     setBlockingReasons([]);
     setApprovingCommand(null);
     setApprovalMessage(null);
+    setFanValue(""); setVendorValue(""); setVendorPointId(""); setVendorPoints(null);
+    setPointsLoading(false); setPointsMessage(null); pointsBusy.current = false;
     sessionEnded.current = false;
     setHistoryError(null);
     commandBusy.current = false;
@@ -203,6 +214,7 @@ export default function HvacCommandPanel({
     const unsubscribe = onSessionLoss(() => {
       generation.current += 1;
       sessionEnded.current = true;
+      setVendorPoints(null); setVendorPointId(""); setFanValue(""); setVendorValue(""); setPointsMessage(null);
       physicalRevision.current += 1;
       setBlockingReasons([]);
       setApprovingCommand(null);
@@ -527,9 +539,52 @@ export default function HvacCommandPanel({
     }
   }
 
+  function invalidatePhysicalDraft() {
+    physicalRevision.current += 1;
+    setBlockingReasons([]);
+    setStatusMessage(null);
+  }
+
+  async function loadVendorPoints() {
+    if (!physicalAvailable || !isModbus || commandBusy.current || pointsBusy.current || sessionEnded.current || !selectedHvac?.hvacId) return;
+    const current = generation.current;
+    const context = physicalContext;
+    const stillCurrent = () => current === generation.current && context === latestPhysical.current.context &&
+      latestPhysical.current.authorized && !sessionEnded.current && keycloak.authenticated &&
+      (keycloak.hasRealmRole("ADMIN") || keycloak.hasRealmRole("BMS_ADMIN"));
+    pointsBusy.current = true; setPointsLoading(true); setPointsMessage(null);
+    invalidatePhysicalDraft(); setVendorPoints(null); setVendorPointId(""); setVendorValue("");
+    try {
+      const scope = { tenantId, siteId, hvacId: selectedHvac.hvacId };
+      const mapping = await BmsApi.getHvacPointMapping(tenantId, siteId, selectedHvac.hvacId);
+      if (!stillCurrent()) return;
+      if (!mapping || mapping.tenantId !== tenantId || mapping.siteId !== siteId || mapping.hvacId !== scope.hvacId ||
+        mapping.enabled !== true || mapping.protocol !== protocol) throw new Error("Mapping unavailable");
+      const points = await HvacManufacturerPointsApi.list(scope);
+      if (!stillCurrent()) return;
+      if (!Array.isArray(points)) throw new Error("Invalid points");
+      const candidates = points.filter(point => point && typeof point.id === "string" &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(point.id) &&
+        point.enabled === true && point.writable === true && typeof point.dataType === "string" &&
+        ["int16", "uint16", "int32", "uint32", "float32", "float64"].includes(point.dataType.toLowerCase()) &&
+        typeof point.displayName === "string" && typeof point.pointKey === "string")
+        .map(point => ({ id: point.id, label: `${point.displayName} (${point.pointKey})` }));
+      if (new Set(candidates.map(point => point.id)).size !== candidates.length) throw new Error("Ambiguous points");
+      setVendorPoints({ context, points: candidates });
+      if (!candidates.length) setPointsMessage("No explicit writable numeric point candidates are available for this HVAC.");
+    } catch {
+      if (stillCurrent()) setPointsMessage("Mapped points could not be verified. Reload and review before selecting a point.");
+    } finally {
+      if (current === generation.current) { pointsBusy.current = false; setPointsLoading(false); }
+    }
+  }
+
   async function sendPhysicalCommand(request: PhysicalPreflightRequest) {
     if (!physicalAvailable || commandBusy.current || sessionEnded.current || !selectedHvac?.hvacId) return;
-    if (request.commandType === "SET_SETPOINT" && !Number.isFinite(request.value)) return;
+    if (request.commandType !== "SET_ON_OFF" && !Number.isFinite(request.value)) return;
+    if ((request.commandType === "SET_FAN_SPEED" || request.commandType === "SET_VENDOR_POINT") && !isModbus) return;
+    if (request.commandType === "SET_VENDOR_POINT" && (vendorPoints?.context !== physicalContext ||
+      request.physicalPointId !== vendorPointId || !vendorPoints.points.some(point => point.id === request.physicalPointId))) return;
     const current = generation.current;
     const revision = ++physicalRevision.current;
     const context = physicalContext;
@@ -550,26 +605,30 @@ export default function HvacCommandPanel({
         setStatusMessage("Physical preflight blocked this command. No command was submitted.");
         return;
       }
-      const pointRequired = request.commandType === "SET_SETPOINT" || ["BACNET", "BACNET_IP"].includes(protocol);
+      const pointRequired = request.commandType !== "SET_ON_OFF" || ["BACNET", "BACNET_IP"].includes(protocol);
       if (pointRequired && !decision.physicalPointId) {
         setStatusMessage("Physical preflight did not return the required qualified point identity. No command was submitted.");
         return;
       }
-      if (request.commandType === "SET_SETPOINT" &&
+      if (request.commandType === "SET_VENDOR_POINT" && decision.physicalPointId !== request.physicalPointId) {
+        setStatusMessage("The backend-qualified point does not match the selected point. No command was submitted.");
+        return;
+      }
+      if (request.commandType !== "SET_ON_OFF" &&
         (decision.minValue !== null && request.value < decision.minValue || decision.maxValue !== null && request.value > decision.maxValue)) {
         setStatusMessage("The value is outside the backend point limits. No command was submitted.");
         return;
       }
-      const unit = request.commandType === "SET_SETPOINT" ? ` ${decision.engineeringUnit ?? ""}` : "";
-      const limits = request.commandType === "SET_SETPOINT"
+      const unit = request.commandType !== "SET_ON_OFF" ? ` ${decision.engineeringUnit ?? ""}` : "";
+      const limits = request.commandType !== "SET_ON_OFF"
         ? ` Backend limits: ${decision.minValue ?? "unspecified"} to ${decision.maxValue ?? "unspecified"}.` : "";
-      if (!window.confirm(`Submit ${request.commandType} value ${request.value}${unit} for tenant ${tenantId}, site ${siteId}, HVAC ${selectedHvac.hvacId} (${selectedHvac.unitName || selectedHvac.hvacName || selectedHvac.hvacId})?${limits} Preflight is advisory only, not equipment readiness. Backend submission and separate approval remain independently authoritative. This does not execute or verify physical equipment.`)) {
+      if (!window.confirm(`Submit ${request.commandType}${request.commandType === "SET_VENDOR_POINT" ? ` point ${request.physicalPointId}` : ""} value ${request.value}${unit} for tenant ${tenantId}, site ${siteId}, HVAC ${selectedHvac.hvacId} (${selectedHvac.unitName || selectedHvac.hvacName || selectedHvac.hvacId})?${limits} Preflight is advisory only, not equipment readiness. Backend submission and separate approval remain independently authoritative. This does not execute or verify physical equipment.`)) {
         if (stillCurrent()) setStatusMessage("Physical command cancelled. No command was submitted.");
         return;
       }
       if (!stillCurrent()) return;
       const physicalIdempotencyKey = crypto.randomUUID();
-      const body: PhysicalHvacCommandRequest = request.commandType === "SET_SETPOINT"
+      const body: PhysicalHvacCommandRequest = request.commandType !== "SET_ON_OFF"
         ? { commandType: request.commandType, payload: { value: request.value }, physicalPointId: decision.physicalPointId!, physicalIdempotencyKey }
         : { commandType: request.commandType, payload: { value: request.value },
           ...(decision.physicalPointId === null ? {} : { physicalPointId: decision.physicalPointId }), physicalIdempotencyKey };
@@ -936,17 +995,31 @@ export default function HvacCommandPanel({
           </p>
         </BmsCard>
 
-        {physicalAuthorized && ["MODBUS_TCP", "MODBUS_RTU"].includes(protocol) && (
+        {physicalAuthorized && isModbus && <>
           <BmsCard variant="glass" className="flex min-w-0 flex-col p-4">
             <h3 className="text-sm font-semibold text-white">Fan speed</h3>
-            <BmsButton type="button" disabled aria-describedby="fan-speed-qualification" className="mt-4">
-              Set fan speed
-            </BmsButton>
-            <p id="fan-speed-qualification" className="mt-2 text-xs text-slate-400">
-              Fan-speed submission is unavailable until backend preflight can verify this command’s qualified point, numeric write capability, units and configured limits. Writable mapping flags alone do not authorize control. Separate approval remains required.
-            </p>
+            <BmsInput type="number" step="any" label="Physical fan-speed value" value={fanValue}
+              disabled={!physicalAvailable || pointsLoading} onChange={event => { invalidatePhysicalDraft(); setFanValue(event.target.value); }} />
+            <BmsButton type="button" disabled={!physicalAvailable || loading || pointsLoading || !fanValue.trim() || !Number.isFinite(Number(fanValue))}
+              onClick={() => void sendPhysicalCommand({ commandType: "SET_FAN_SPEED", value: Number(fanValue) })}>Set fan speed</BmsButton>
+            <p className="mt-2 text-xs text-slate-400">Preflight must qualify the point and value. Units and limits are returned by the backend; separate approval is required.</p>
           </BmsCard>
-        )}
+          <BmsCard variant="glass" className="flex min-w-0 flex-col p-4">
+            <h3 className="text-sm font-semibold text-white">Writable vendor point</h3>
+            <BmsButton type="button" disabled={!physicalAvailable || loading || pointsLoading} onClick={() => void loadVendorPoints()}>Load writable points</BmsButton>
+            <BmsSelect label="Vendor point" value={vendorPointId} disabled={!physicalAvailable || pointsLoading || vendorPoints?.context !== physicalContext}
+              onChange={event => { invalidatePhysicalDraft(); setVendorPointId(event.target.value); setVendorValue(""); }}>
+              <option value="">Select a point explicitly</option>
+              {vendorPoints?.context === physicalContext && vendorPoints.points.map(point => <option key={point.id} value={point.id}>{point.label}</option>)}
+            </BmsSelect>
+            <BmsInput type="number" step="any" label="Vendor-point value" value={vendorValue} disabled={!physicalAvailable || !vendorPointId || pointsLoading}
+              onChange={event => { invalidatePhysicalDraft(); setVendorValue(event.target.value); }} />
+            <BmsButton type="button" disabled={!physicalAvailable || loading || pointsLoading || vendorPoints?.context !== physicalContext || !vendorPointId || !vendorValue.trim() || !Number.isFinite(Number(vendorValue))}
+              onClick={() => void sendPhysicalCommand({ commandType: "SET_VENDOR_POINT", value: Number(vendorValue), physicalPointId: vendorPointId })}>Set vendor point</BmsButton>
+            <p className="mt-2 text-xs text-slate-400">Mapped writable points are candidates only. Preflight must qualify the exact selected point and value; units and limits are shown before confirmation.</p>
+            {pointsMessage && <p role="status">{pointsMessage}</p>}
+          </BmsCard>
+        </>}
 
         <BmsCard variant="glass" className="flex min-w-0 flex-col p-4">
           <h3 className="text-sm font-semibold text-white">Restart</h3>

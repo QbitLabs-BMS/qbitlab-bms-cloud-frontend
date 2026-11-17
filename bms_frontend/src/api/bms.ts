@@ -538,6 +538,7 @@ export type HvacCommandType =
   | "SET_SETPOINT"
   | "SET_ON_OFF"
   | "SET_FAN_SPEED"
+  | "SET_VENDOR_POINT"
   | "RESTART_HVAC"
   | "ACKNOWLEDGE_ALERT"
   | "ADD_MAINTENANCE_NOTE"
@@ -569,7 +570,7 @@ export type CreateHvacCommandRequest = {
 // Physical requests deliberately exclude browser-derived transport/authority fields.
 export type PhysicalHvacCommandRequest = (
   | { commandType: "SET_ON_OFF"; payload: { value: boolean }; physicalPointId?: string }
-  | { commandType: "SET_SETPOINT" | "SET_FAN_SPEED"; payload: { value: number }; physicalPointId: string }
+  | { commandType: "SET_SETPOINT" | "SET_FAN_SPEED" | "SET_VENDOR_POINT"; payload: { value: number }; physicalPointId: string }
 ) & { physicalIdempotencyKey: string };
 
 export type EdgeCommandResponse = {
@@ -2023,7 +2024,7 @@ export const BmsApi = {
         if (!tenantId.trim() || !siteId.trim() || !hvacId.trim() ||
             typeof req.physicalIdempotencyKey !== "string" || !req.physicalIdempotencyKey.trim() ||
             !(req.commandType === "SET_ON_OFF" && typeof req.payload?.value === "boolean" ||
-              (req.commandType === "SET_SETPOINT" || req.commandType === "SET_FAN_SPEED") && typeof req.payload?.value === "number" && Number.isFinite(req.payload.value) && uuid.test(req.physicalPointId)) ||
+              (req.commandType === "SET_SETPOINT" || req.commandType === "SET_FAN_SPEED" || req.commandType === "SET_VENDOR_POINT") && typeof req.payload?.value === "number" && Number.isFinite(req.payload.value) && uuid.test(req.physicalPointId)) ||
             (req.physicalPointId !== undefined && !uuid.test(req.physicalPointId))) {
             throw new Error("Invalid physical command request.");
         }

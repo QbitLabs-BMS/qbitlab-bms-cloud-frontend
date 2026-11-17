@@ -64,3 +64,29 @@ describe("physical preflight verified envelope", () => {
     expect(api).not.toHaveBeenCalled();
   });
 });
+
+describe("physical extended numeric preflight", () => {
+  it.each(["SET_FAN_SPEED", "SET_VENDOR_POINT"] as const)("posts exact %s request and uses returned units/limits", async commandType => {
+    const request = commandType === "SET_VENDOR_POINT" ? { commandType, value: 123.5, physicalPointId: point } : { commandType, value: 123.5 };
+    vi.mocked(api).mockResolvedValue({ ...eligible, physicalPointId: point, minValue: 100, maxValue: 200, engineeringUnit: "rpm" });
+    const result = await preflightPhysicalHvacCommand(scope, request);
+    expect(JSON.parse(vi.mocked(api).mock.calls[0][1]!.body as string)).toEqual(request);
+    expect(result).toMatchObject({ physicalPointId: point, minValue: 100, maxValue: 200, engineeringUnit: "rpm" });
+  });
+  it.each(["SET_FAN_SPEED", "SET_VENDOR_POINT"] as const)("rejects eligible %s without returned qualified ID", async commandType => {
+    const request = commandType === "SET_VENDOR_POINT" ? { commandType, value: 22, physicalPointId: point } : { commandType, value: 22 };
+    await expect(preflightPhysicalHvacCommand(scope, request)).rejects.toThrow("Invalid");
+  });
+  it("rejects a vendor-point response substituting another qualified point", async () => {
+    vi.mocked(api).mockResolvedValue({ ...eligible, physicalPointId: "55555555-5555-4555-8555-555555555555" });
+    await expect(preflightPhysicalHvacCommand(scope, { commandType: "SET_VENDOR_POINT", value: 22, physicalPointId: point })).rejects.toThrow("Invalid");
+  });
+  it.each(["", "not-a-point"])("rejects missing or malformed vendor-point identity %s before POST", async physicalPointId => {
+    await expect(preflightPhysicalHvacCommand(scope, { commandType: "SET_VENDOR_POINT", value: 22, physicalPointId })).rejects.toThrow("Invalid"); expect(api).not.toHaveBeenCalled();
+  });
+  it.each(["SET_FAN_SPEED", "SET_VENDOR_POINT"] as const)("rejects %s value outside returned limits", async commandType => {
+    vi.mocked(api).mockResolvedValue({ ...eligible, physicalPointId: point, minValue: 50, maxValue: 100 });
+    const request = commandType === "SET_VENDOR_POINT" ? { commandType, value: 22, physicalPointId: point } : { commandType, value: 22 };
+    await expect(preflightPhysicalHvacCommand(scope, request)).rejects.toThrow("Invalid");
+  });
+});

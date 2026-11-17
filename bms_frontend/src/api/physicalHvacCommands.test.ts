@@ -87,3 +87,18 @@ describe("physical fan-speed API contract", () => {
     expect(JSON.parse(vi.mocked(api).mock.calls[0][1]!.body as string)).toEqual(fan);
   });
 });
+
+describe("physical vendor-point API contract", () => {
+  const vendor: PhysicalHvacCommandRequest = { commandType: "SET_VENDOR_POINT", payload: { value: 456.25 }, physicalPointId: point, physicalIdempotencyKey: "vendor-point-test-key" };
+  it.each(["ADMIN", "BMS_ADMIN"])("sends exact %s vendor request through existing endpoint", async role => {
+    vi.mocked(keycloak.hasRealmRole).mockImplementation(name => name === role);
+    vi.mocked(api).mockResolvedValue({ ...response, commandType: "SET_VENDOR_POINT" });
+    await submit(vendor);
+    expect(api).toHaveBeenCalledExactlyOnceWith("/api/tenants/t%2Fa/sites/s%20b/hvacs/hvac/commands", {
+      method: "POST", body: JSON.stringify(vendor), headers: { "Content-Type": "application/json" }, handle403Redirect: false,
+    });
+  });
+  it.each([{ ...vendor, physicalPointId: undefined }, { ...vendor, physicalPointId: "bad" }, { ...vendor, payload: { value: NaN } }, { ...vendor, physicalIdempotencyKey: "" }])("rejects invalid vendor requests", async req => {
+    await expect(submit(req as PhysicalHvacCommandRequest)).rejects.toThrow("Invalid"); expect(api).not.toHaveBeenCalled();
+  });
+});
