@@ -1986,6 +1986,29 @@ export const BmsApi = {
             }
         ),
 
+    approvePhysicalHvacCommand: async (
+        scope: { tenantId: string; siteId: string; hvacId: string; commandId: string }
+    ): Promise<EdgeCommandResponse> => {
+        if (!keycloak.authenticated || !(keycloak.hasRealmRole("ADMIN") || keycloak.hasRealmRole("BMS_ADMIN"))) {
+            throw { status: 403 };
+        }
+        if (Object.values(scope).some(value => !value.trim())) throw new Error("Invalid approval scope.");
+        const response = await api<EdgeCommandResponse>(
+            `/api/admin/tenants/${encodeURIComponent(scope.tenantId)}/sites/${encodeURIComponent(scope.siteId)}/physical/commands/${encodeURIComponent(scope.commandId)}/approval`,
+            { method: "POST", handle403Redirect: false },
+        ).catch((error: unknown) => {
+            const status = (error as { status?: number } | null)?.status;
+            throw { status, message: "Physical approval could not be confirmed. Check history; do not retry blindly." };
+        });
+        if (!response || response.tenantId !== scope.tenantId || response.siteId !== scope.siteId ||
+            response.hvacId !== scope.hvacId || response.commandId !== scope.commandId ||
+            !["MODBUS_TCP", "MODBUS_RTU", "BACNET", "BACNET_IP"].includes(response.protocol) ||
+            typeof response.status !== "string" || !response.status) {
+            throw new Error("Physical approval response could not be confirmed. Check history; do not retry blindly.");
+        }
+        return response;
+    },
+
     createReadableHvacCommand: async (
         tenantId: string,
         siteId: string,

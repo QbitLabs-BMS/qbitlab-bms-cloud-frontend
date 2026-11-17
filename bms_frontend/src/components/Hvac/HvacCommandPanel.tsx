@@ -73,6 +73,8 @@ export default function HvacCommandPanel({
 }: Props) {
   const [blockingReasons, setBlockingReasons] = useState<string[]>([]);
   const physicalRevision = useRef(0);
+  const [approvingCommand, setApprovingCommand] = useState<string | null>(null);
+  const [approvalMessage, setApprovalMessage] = useState<string | null>(null);
   const [onState, setOnState] = useState(true);
   const [setpoint, setSetpoint] = useState(22);
 
@@ -189,6 +191,8 @@ export default function HvacCommandPanel({
     generation.current += 1;
     physicalRevision.current += 1;
     setBlockingReasons([]);
+    setApprovingCommand(null);
+    setApprovalMessage(null);
     sessionEnded.current = false;
     setHistoryError(null);
     commandBusy.current = false;
@@ -201,6 +205,8 @@ export default function HvacCommandPanel({
       sessionEnded.current = true;
       physicalRevision.current += 1;
       setBlockingReasons([]);
+      setApprovingCommand(null);
+      setApprovalMessage(null);
       setHistoryError(null);
       setCurrentUser(null);
       setLastCommand(null);
@@ -477,6 +483,47 @@ export default function HvacCommandPanel({
 
       default:
         return {};
+    }
+  }
+
+  function canApprovePhysical(command: EdgeCommandResponse) {
+    return physicalAvailable && !sessionEnded.current && command.status === "PENDING" &&
+      command.tenantId === tenantId && command.siteId === siteId && command.hvacId === selectedHvac?.hvacId &&
+      Boolean(command.commandId) && ["MODBUS_TCP", "MODBUS_RTU", "BACNET", "BACNET_IP"].includes(command.protocol);
+  }
+
+  async function approvePhysical(command: EdgeCommandResponse) {
+    if (!canApprovePhysical(command) || commandBusy.current || !keycloak.authenticated ||
+      !(keycloak.hasRealmRole("ADMIN") || keycloak.hasRealmRole("BMS_ADMIN"))) return;
+    const current = generation.current;
+    const context = physicalContext;
+    const stillCurrent = () => current === generation.current && context === latestPhysical.current.context &&
+      latestPhysical.current.authorized && !sessionEnded.current && keycloak.authenticated &&
+      (keycloak.hasRealmRole("ADMIN") || keycloak.hasRealmRole("BMS_ADMIN"));
+    if (!window.confirm(`Approve physical command ${command.commandId}: ${command.commandType} ${formatPayload(command.payload)} for HVAC ${command.hvacId}, site ${siteId}, tenant ${tenantId}? A different authenticated subject from the submitting operator must approve. The backend independently rechecks authorization and safety gates. Approval authorizes the command; it does not confirm physical execution or readback.`)) return;
+    if (!stillCurrent() || commandBusy.current) return;
+    commandBusy.current = true;
+    setLoading(true);
+    setApprovingCommand(command.commandId);
+    setApprovalMessage(null);
+    try {
+      await BmsApi.approvePhysicalHvacCommand({ tenantId, siteId, hvacId: command.hvacId, commandId: command.commandId });
+      if (!stillCurrent()) return;
+      setRecentCommands([]);
+      setApprovalMessage("Approval accepted as authorization only. Physical execution and readback are not verified. Refreshing history…");
+      await refreshRecentCommands();
+      if (stillCurrent()) setApprovalMessage("Approval accepted as authorization only. Check refreshed history for command progress; physical execution and readback are not verified.");
+    } catch (error: unknown) {
+      if (!stillCurrent()) return;
+      const status = (error as { status?: number } | null)?.status;
+      const message = status === 401 ? "Session unauthorized or expired. Sign in before another approval action."
+        : status === 403 ? "Approval is not authorized. A different authenticated subject from the submitting operator is required; the backend enforces this rule."
+        : status === 409 ? "Approval conflicts with current command state. Refreshing history; review before another action."
+        : "Approval outcome could not be confirmed. Check history; do not retry blindly.";
+      setApprovalMessage(message);
+      if (status === 409) { setRecentCommands([]); await refreshRecentCommands(); }
+    } finally {
+      if (current === generation.current) { commandBusy.current = false; setLoading(false); setApprovingCommand(null); }
     }
   }
 
@@ -1017,6 +1064,8 @@ export default function HvacCommandPanel({
         </div>
 
         {historyError && <p role="alert">{historyError}</p>}
+        {physicalAvailable && <p className="mb-3 text-xs text-slate-400">Physical approval requires a different authenticated subject from the submitting operator. History does not provide a verified submitting subject; the backend enforces this rule.</p>}
+        {approvalMessage && <p role="status">{approvalMessage}</p>}
         <div role="group" aria-label="Command history filters" className="mb-3 flex min-w-0 flex-wrap items-center gap-2">
           {(["ALL", "ACTIVE", "COMPLETED", "REJECTED", "EXPIRED"] as const).map(
             (filter) => (
@@ -1137,6 +1186,7 @@ export default function HvacCommandPanel({
                     Requested By
                   </th>
                 )}
+                {physicalAvailable && <th className="px-3 py-2">Approval</th>}
               </tr>
             </thead>
 
@@ -1144,7 +1194,7 @@ export default function HvacCommandPanel({
               {filteredCommands.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={canAuditCommands ? 9 : 8}
+                    colSpan={(canAuditCommands ? 9 : 8) + (physicalAvailable ? 1 : 0)}
                     className="px-3 py-4 text-center text-slate-500"
                   >
                     {historyError ? "Command history unavailable." : isTechnicianOnly
@@ -1206,6 +1256,12 @@ export default function HvacCommandPanel({
                           "-"}
                       </td>
                     )}
+                    {physicalAvailable && <td className="px-3 py-2">
+                      {canApprovePhysical(command) && <BmsButton type="button" size="sm" disabled={loading || approvingCommand !== null}
+                        aria-label={`Approve physical command ${command.commandId}`} onClick={() => void approvePhysical(command)}>
+                        {approvingCommand === command.commandId ? "Approving…" : "Approve"}
+                      </BmsButton>}
+                    </td>}
                   </tr>
                 ))
               )}

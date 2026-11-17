@@ -19,7 +19,7 @@ vi.mock("@stomp/stompjs", () => ({ Client: class {
 const session = vi.hoisted(() => ({ root: true, physicalRole: "" as string, authenticated: true, listeners: new Set<() => void>() }));
 vi.mock("@/keycloak", () => ({ keycloak: { get authenticated() { return session.authenticated; }, hasRealmRole: (role: string) => session.physicalRole ? role === session.physicalRole : session.root }, onSessionLoss: (listener: () => void) => { session.listeners.add(listener); return () => session.listeners.delete(listener); } }));
 vi.mock("@/api/r1Demo", async (original) => ({ ...await original<typeof import("@/api/r1Demo")>(), requestR1State: vi.fn(), createR1DemoCommand: vi.fn() }));
-vi.mock("@/api/bms", () => ({ BmsApi: { getCurrentUser: vi.fn(), listHvacCommands: vi.fn(), createHvacCommand: vi.fn(), createReadableHvacCommand: vi.fn() } }));
+vi.mock("@/api/bms", () => ({ BmsApi: { getCurrentUser: vi.fn(), listHvacCommands: vi.fn(), createHvacCommand: vi.fn(), createReadableHvacCommand: vi.fn(), approvePhysicalHvacCommand: vi.fn() } }));
 const id = "5172fff5-4857-11f1-98be-9ae775ca2678";
 const activationId = "6172fff5-4857-11f1-98be-9ae775ca2678";
 const state = { edgeControllerId: id, edgeKey: "key", epoch: 2, mode: "DEMO", gateState: "OPEN", activationId };
@@ -472,5 +472,88 @@ describe("physical preflight and submission", () => {
     else view.rerender(<Panel {...physicalProps} siteId="other" />);
     await act(async () => resolve({ commandId: activationId, tenantId: "t", siteId: "s", hvacId: id, commandType: "SET_ON_OFF", status: "PENDING" }));
     expect(screen.queryByText(/PENDING — awaiting separate approval/)).toBeNull();
+  });
+});
+
+const pendingApproval = { commandId: activationId, tenantId: "t", siteId: "s", hvacId: id, externalDeviceId: "device", protocol: "MODBUS_TCP", commandType: "SET_ON_OFF", payload: { value: true }, status: "PENDING", requestedByEmail: "operator@example.test", requestedByRole: "ADMIN" };
+async function openApproval(patch = {}, role = "ADMIN") {
+  vi.mocked(BmsApi.listHvacCommands).mockResolvedValue([{ ...pendingApproval, ...patch }]);
+  vi.mocked(BmsApi.approvePhysicalHvacCommand).mockReset().mockResolvedValue(pendingApproval);
+  return openPhysical("MODBUS_TCP", role);
+}
+function approveClick() { fireEvent.click(screen.getByRole("button", { name: /^Approve physical command / })); }
+describe("physical command history approval", () => {
+  it.each(["ADMIN", "BMS_ADMIN"])("confirms and refreshes explicit approval for %s without claiming execution", async role => {
+    await openApproval({}, role);
+    expect(BmsApi.approvePhysicalHvacCommand).not.toHaveBeenCalled();
+    const calls = vi.mocked(BmsApi.listHvacCommands).mock.calls.length;
+    approveClick(); await screen.findByText(/Approval accepted as authorization only. Check refreshed history/);
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining(`command ${activationId}: SET_ON_OFF`));
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining(`HVAC ${id}, site s, tenant t`));
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("different authenticated subject"));
+    expect(BmsApi.approvePhysicalHvacCommand).toHaveBeenCalledExactlyOnceWith({ tenantId: "t", siteId: "s", hvacId: id, commandId: activationId });
+    expect(BmsApi.listHvacCommands).toHaveBeenCalledTimes(calls + 1);
+    expect(preflightPhysicalHvacCommand).not.toHaveBeenCalled(); expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+    expect(createR1DemoCommand).not.toHaveBeenCalled();
+  });
+  it("cancels without approving", async () => {
+    await openApproval(); vi.mocked(window.confirm).mockReturnValue(false); approveClick();
+    expect(BmsApi.approvePhysicalHvacCommand).not.toHaveBeenCalled();
+  });
+  it.each([
+    { protocol: "SIMULATOR" }, { protocol: "UNKNOWN" }, { status: "COMPLETED" },
+    { status: "UNCERTAIN" }, { status: "UNKNOWN" }, { status: "FAILED" }, { status: "REJECTED" },
+    { siteId: "other" }, { tenantId: "other" }, { hvacId: "other" },
+  ])("does not offer approval for ineligible row %j", async patch => {
+    await openApproval(patch); expect(screen.queryByRole("button", { name: /^Approve physical command / })).toBeNull();
+    expect(BmsApi.approvePhysicalHvacCommand).not.toHaveBeenCalled();
+  });
+  it.each(["ROOT_ADMIN", "SITE_MANAGER", "TECHNICIAN"])("does not offer approval for %s", async role => {
+    session.physicalRole = role;
+    vi.mocked(BmsApi.getCurrentUser).mockResolvedValue({ roles: [role] } as Awaited<ReturnType<typeof BmsApi.getCurrentUser>>);
+    vi.mocked(BmsApi.listHvacCommands).mockResolvedValue([pendingApproval]);
+    await act(async () => { render(<Panel {...physicalProps} />); });
+    expect(screen.queryByRole("button", { name: /^Approve physical command / })).toBeNull();
+  });
+  it("blocks duplicate approval clicks while pending", async () => {
+    await openApproval(); vi.mocked(BmsApi.approvePhysicalHvacCommand).mockReturnValue(new Promise(() => {}));
+    approveClick(); approveClick(); expect(BmsApi.approvePhysicalHvacCommand).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: /^Approve physical command / })).toBeDisabled();
+  });
+  it.each([401, 403, 409, 500])("handles HTTP %s safely; refreshes conflicts without retry", async status => {
+    await openApproval(); vi.mocked(BmsApi.approvePhysicalHvacCommand).mockRejectedValue({ status, message: "private-error" });
+    const calls = vi.mocked(BmsApi.listHvacCommands).mock.calls.length;
+    approveClick(); await screen.findByRole("status");
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Approve physical command / })).toBeEnabled());
+    expect(BmsApi.approvePhysicalHvacCommand).toHaveBeenCalledTimes(1);
+    expect(BmsApi.listHvacCommands).toHaveBeenCalledTimes(calls + (status === 409 ? 1 : 0));
+    expect(screen.queryByText(/private-error/)).toBeNull();
+  });
+  it("does not guess submitting subject from requester email or role", async () => {
+    await openApproval();
+    expect(screen.getByText(/History does not provide a verified submitting subject/)).toBeVisible();
+    vi.mocked(BmsApi.approvePhysicalHvacCommand).mockRejectedValue({ status: 403 });
+    approveClick(); await screen.findByText(/Approval is not authorized. A different authenticated subject/);
+    expect(BmsApi.approvePhysicalHvacCommand).toHaveBeenCalledTimes(1);
+  });
+  it("reports history refresh failure separately from accepted authorization", async () => {
+    await openApproval(); vi.mocked(BmsApi.listHvacCommands).mockRejectedValue(new Error("offline"));
+    approveClick(); await screen.findByText(/Approval accepted as authorization only. Check refreshed history/);
+    expect(screen.getByRole("alert")).toHaveTextContent("Command history could not be loaded");
+    expect(screen.queryByRole("button", { name: /^Approve physical command / })).toBeNull();
+  });
+  it.each(["tenant", "site", "hvac", "controller", "session", "role", "unmount"])("discards late approval after %s change", async change => {
+    const view = await openApproval(); let resolve!: (row: typeof pendingApproval) => void;
+    vi.mocked(BmsApi.approvePhysicalHvacCommand).mockReturnValue(new Promise(done => { resolve = done; }));
+    approveClick(); const calls = vi.mocked(BmsApi.listHvacCommands).mock.calls.length;
+    if (change === "session") act(() => session.listeners.forEach(fn => fn()));
+    else if (change === "role") session.physicalRole = "TECHNICIAN";
+    else if (change === "unmount") view.unmount();
+    else view.rerender(<Panel {...physicalProps} {...(change === "tenant" ? { tenantId: "other" } : change === "site" ? { siteId: "other" } : change === "controller" ? { edgeControllerId: activationId } : { selectedHvac: { ...physicalProps.selectedHvac, hvacId: activationId } })} />);
+    const beforeResolve = vi.mocked(BmsApi.listHvacCommands).mock.calls.length;
+    await act(async () => resolve(pendingApproval));
+    expect(screen.queryByText(/Approval accepted/)).toBeNull();
+    expect(BmsApi.listHvacCommands).toHaveBeenCalledTimes(beforeResolve);
+    expect(beforeResolve).toBeGreaterThanOrEqual(calls);
   });
 });
