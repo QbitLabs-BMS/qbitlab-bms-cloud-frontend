@@ -7,6 +7,7 @@ import { setProductionSite } from "@/api/productionSite";
 import Page from "./EdgeControllerSetupPage";
 
 vi.mock("@/api/productionSite", async importOriginal => ({ ...await importOriginal<typeof import("@/api/productionSite")>(), setProductionSite: vi.fn() }));
+vi.mock("./PhysicalExecutionPanel", () => ({ default: (props: { tenantId: string; siteId: string; edgeControllerId: string }) => <div data-testid="physical-scope">{props.tenantId}/{props.siteId}/{props.edgeControllerId}</div> }));
 vi.mock("./R1DemoControls", () => ({ default: () => null }));
 
 const session = vi.hoisted(() => ({ root: true, authenticated: true, listeners: new Set<() => void>() }));
@@ -335,5 +336,21 @@ describe("PRODUCTION site selection", () => {
     await act(async () => resolve());
     expect(screen.queryByText(/selection accepted/)).toBeNull();
     expect(BmsApi.getSiteEdgeController).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("physical execution assignment integration", () => {
+  it("passes the current assignment and resets it on site navigation", async () => {
+    await openPage();
+    expect(screen.getByTestId("physical-scope")).toHaveTextContent("t/s/edge");
+    const edge = await BmsApi.getSiteEdgeController("t", "s");
+    vi.mocked(BmsApi.getSiteEdgeController).mockResolvedValue({ ...edge, siteId: "other", edgeControllerId: "other-edge" });
+    fireEvent.click(screen.getByRole("button", { name: "Change site" }));
+    await waitFor(() => expect(screen.getByTestId("physical-scope")).toHaveTextContent("t/other/other-edge"));
+  });
+  it("does not mount controls for a mismatched assignment", async () => {
+    const edge = await BmsApi.getSiteEdgeController("t", "s");
+    vi.mocked(BmsApi.getSiteEdgeController).mockResolvedValue({ ...edge, siteId: "wrong" });
+    await openPage(); expect(screen.queryByTestId("physical-scope")).toBeNull();
   });
 });

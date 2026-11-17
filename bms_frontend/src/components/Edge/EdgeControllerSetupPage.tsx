@@ -24,6 +24,7 @@ import { BmsButton, BmsCard, BmsInput } from "@/components/UI";
 import { issueEdgeR1Credential, rotateEdgeR1Credential, type EdgeR1CredentialResponse } from "@/api/edgeCredentials";
 import { canManageProductionSite, productionSiteError, setProductionSite } from "@/api/productionSite";
 import R1DemoControls from "./R1DemoControls";
+import PhysicalExecutionPanel from "./PhysicalExecutionPanel";
 import { keycloak, onSessionLoss } from "@/keycloak";
 
 type RegisterForm = {
@@ -333,6 +334,9 @@ export default function EdgeControllerSetupPage() {
                     onRevoke={handleRevoke}
                   />
                   <ProductionSitePanel key={`production/${tenantId}/${siteId}/${edge.edgeControllerId}`} tenantId={tenantId} siteId={siteId} edge={edge} onRefresh={setEdge} />
+                  {edge.active && edge.status !== "REVOKED" && edge.tenantId === tenantId && edge.siteId === siteId && (
+                    <PhysicalExecutionPanel key={`physical/${tenantId}/${siteId}/${edge.edgeControllerId}`} tenantId={tenantId} siteId={siteId} edgeControllerId={edge.edgeControllerId} />
+                  )}
                   <R1CredentialPanel key={`${tenantId}/${siteId}/${edge.edgeControllerId}`} tenantId={tenantId} siteId={siteId} edge={edge} />
                 </>
               ) : (
