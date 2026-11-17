@@ -17,7 +17,7 @@ vi.mock("@stomp/stompjs", () => ({ Client: class {
 const session = vi.hoisted(() => ({ root: true, authenticated: true, listeners: new Set<() => void>() }));
 vi.mock("@/keycloak", () => ({ keycloak: { get authenticated() { return session.authenticated; }, hasRealmRole: () => session.root }, onSessionLoss: (listener: () => void) => { session.listeners.add(listener); return () => session.listeners.delete(listener); } }));
 vi.mock("@/api/r1Demo", async (original) => ({ ...await original<typeof import("@/api/r1Demo")>(), requestR1State: vi.fn(), createR1DemoCommand: vi.fn() }));
-vi.mock("@/api/bms", () => ({ BmsApi: { getCurrentUser: vi.fn(), listHvacCommands: vi.fn(), createHvacCommand: vi.fn() } }));
+vi.mock("@/api/bms", () => ({ BmsApi: { getCurrentUser: vi.fn(), listHvacCommands: vi.fn(), createHvacCommand: vi.fn(), createReadableHvacCommand: vi.fn() } }));
 const id = "5172fff5-4857-11f1-98be-9ae775ca2678";
 const activationId = "6172fff5-4857-11f1-98be-9ae775ca2678";
 const state = { edgeControllerId: id, edgeKey: "key", epoch: 2, mode: "DEMO", gateState: "OPEN", activationId };
@@ -83,6 +83,11 @@ describe("R1 Simulator routing", () => {
       fireEvent.click(screen.getByRole("button", { name }));
     }
     expect(screen.getByText(/Physical commands are unavailable/)).toBeInTheDocument();
+    expect(screen.getByText(/qualified command capabilities and point identities/)).toBeVisible();
+    expect(screen.getByRole("spinbutton", { name: "Command setpoint" })).toBeDisabled();
+    expect(screen.getByRole("spinbutton", { name: "Command setpoint" })).not.toHaveAttribute("min");
+    expect(screen.getByRole("spinbutton", { name: "Command setpoint" })).not.toHaveAttribute("max");
+    expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
     expect(BmsApi.createHvacCommand).not.toHaveBeenCalled();
     expect(createR1DemoCommand).not.toHaveBeenCalled();
   });

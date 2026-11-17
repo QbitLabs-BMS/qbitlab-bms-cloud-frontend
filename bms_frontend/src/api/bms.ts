@@ -565,6 +565,12 @@ export type CreateHvacCommandRequest = {
   note?: string;
 };
 
+// Physical requests deliberately exclude browser-derived transport/authority fields.
+export type PhysicalHvacCommandRequest = (
+  | { commandType: "SET_ON_OFF"; payload: { value: boolean }; physicalPointId?: string }
+  | { commandType: "SET_SETPOINT"; payload: { value: number }; physicalPointId: string }
+) & { physicalIdempotencyKey: string };
+
 export type EdgeCommandResponse = {
   commandId: string;
 
@@ -1984,19 +1990,43 @@ export const BmsApi = {
         tenantId: string,
         siteId: string,
         hvacId: string,
-        req: CreateHvacCommandRequest
-    ): Promise<EdgeCommandResponse> =>
-        await api<EdgeCommandResponse>(
-            `/api/tenants/${tenantId}/sites/${siteId}/hvacs/${hvacId}/commands`,
+        req: PhysicalHvacCommandRequest
+    ): Promise<EdgeCommandResponse> => {
+        if (!keycloak.authenticated || !(keycloak.hasRealmRole("ADMIN") || keycloak.hasRealmRole("BMS_ADMIN"))) {
+            throw { status: 403 };
+        }
+        const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        if (!tenantId.trim() || !siteId.trim() || !hvacId.trim() ||
+            typeof req.physicalIdempotencyKey !== "string" || !req.physicalIdempotencyKey.trim() ||
+            !(req.commandType === "SET_ON_OFF" && typeof req.payload?.value === "boolean" ||
+              req.commandType === "SET_SETPOINT" && Number.isFinite(req.payload?.value) && uuid.test(req.physicalPointId)) ||
+            (req.physicalPointId !== undefined && !uuid.test(req.physicalPointId))) {
+            throw new Error("Invalid physical command request.");
+        }
+        // Keep the caller's key: no retry, key replacement or credential/transport forwarding.
+        const response = await api<EdgeCommandResponse>(
+            `/api/tenants/${encodeURIComponent(tenantId)}/sites/${encodeURIComponent(siteId)}/hvacs/${encodeURIComponent(hvacId)}/commands`,
             {
                 method: "POST",
-                body: JSON.stringify(req),
-                headers: {
-                    "Content-Type": "application/json",
-                },
+                body: JSON.stringify({ commandType: req.commandType, payload: { value: req.payload.value },
+                    ...(req.physicalPointId === undefined ? {} : { physicalPointId: req.physicalPointId }),
+                    physicalIdempotencyKey: req.physicalIdempotencyKey }),
+                headers: { "Content-Type": "application/json" },
                 handle403Redirect: false,
             }
-        ),
+        ).catch((error: unknown) => {
+            const status = (error as { status?: number } | null)?.status;
+            throw { status, message: status === 401 ? "Session unauthorized or expired."
+                : status === 403 ? "Physical command not authorized."
+                : status === 409 ? "Physical command conflicts with current state. Check history before another action."
+                : "Physical command outcome is unconfirmed. Check history; do not retry blindly." };
+        });
+        if (!response || response.tenantId !== tenantId || response.siteId !== siteId || response.hvacId !== hvacId ||
+            typeof response.commandId !== "string" || !response.commandId || response.commandType !== req.commandType) {
+            throw new Error("Physical command response could not be confirmed. Check history; do not retry blindly.");
+        }
+        return response;
+    },
 
 
     // ============= HVAC AI Insight APIs =============

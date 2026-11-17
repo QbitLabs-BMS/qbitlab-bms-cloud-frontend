@@ -468,7 +468,7 @@ export default function HvacCommandPanel({
   ) {
     if (commandBusy.current || sessionEnded.current || !keycloak.authenticated) return;
     if (!isSimulator) {
-      setStatusMessage("Physical commands are unavailable: backend authorization has not been verified.");
+      setStatusMessage("Physical commands are unavailable: qualified command capabilities and point identities have not been verified from the mapping contract.");
       return;
     }
     if (!canSendCommand || !selectedHvac) {
@@ -695,7 +695,7 @@ export default function HvacCommandPanel({
 
           {!isSimulator && (
             <p className="mt-3 rounded-2xl border border-cyan-300/20 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-100">
-              Physical commands are unavailable: backend authorization has not been verified. Monitoring and mapping do not authorize equipment control.
+              Physical commands are unavailable: qualified command capabilities and point identities have not been verified from the mapping contract. Monitoring and mapping do not authorize equipment control.
             </p>
           )}
         </BmsCard>
@@ -766,9 +766,10 @@ export default function HvacCommandPanel({
             <BmsInput
               type="number"
               value={setpoint}
-              min={MIN_SETPOINT}
-              max={MAX_SETPOINT}
-              step={0.5}
+              min={isSimulator ? MIN_SETPOINT : undefined}
+              max={isSimulator ? MAX_SETPOINT : undefined}
+              step={isSimulator ? 0.5 : "any"}
+              disabled={!isSimulator}
               onChange={(event) => setSetpoint(Number(event.target.value))}
               wrapperClassName="min-w-0 flex-1"
               className="h-12 min-w-0"
@@ -788,8 +789,8 @@ export default function HvacCommandPanel({
           </div>
 
           <p className="mt-2 text-xs text-slate-500">
-            Backend safety allows setpoint range {MIN_SETPOINT}°C to{" "}
-            {MAX_SETPOINT}°C.
+            Simulator setpoint range: {MIN_SETPOINT}°C to{" "}
+            {MAX_SETPOINT}°C. Physical setpoints require verified point limits.
           </p>
         </BmsCard>
 
