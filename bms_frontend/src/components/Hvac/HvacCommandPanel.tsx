@@ -8,11 +8,13 @@ import {
   type EdgeCommandResponse,
   type HvacCommandType,
   type HvacProtocol,
+  type PhysicalHvacCommandRequest,
 } from "@/api/bms";
 import { BmsButton, BmsCard, BmsInput } from "@/components/UI";
 
 import { keycloak, onSessionLoss } from "@/keycloak";
 import { createR1DemoCommand, isDemoOpen } from "@/api/r1Demo";
+import { preflightPhysicalHvacCommand, type PhysicalPreflightRequest } from "@/api/physicalHvacPreflight";
 import { useR1DemoState } from "@/hooks/useR1DemoState";
 
 import BmsDatePicker from "@/components/common/BmsDatePicker";
@@ -69,6 +71,8 @@ export default function HvacCommandPanel({
   edgeControllerId,
   selectedHvac,
 }: Props) {
+  const [blockingReasons, setBlockingReasons] = useState<string[]>([]);
+  const physicalRevision = useRef(0);
   const [onState, setOnState] = useState(true);
   const [setpoint, setSetpoint] = useState(22);
 
@@ -170,12 +174,21 @@ export default function HvacCommandPanel({
   const demoButtonClass = isSimulator
     ? `transition-none ${demoStatus === "ready" && !loading ? "opacity-75 disabled:opacity-75" : ""}`
     : "";
-  const canSetSetpoint = isSimulator ? demoReady : isAdmin || isSiteManager || isTechnician;
-  const canSetOnOff = isSimulator ? demoReady : isAdmin || isSiteManager || isTechnician;
+  const physicalAuthorized = isAdmin && keycloak.authenticated &&
+    (keycloak.hasRealmRole("ADMIN") || keycloak.hasRealmRole("BMS_ADMIN"));
+  const physicalSupported = ["MODBUS_TCP", "MODBUS_RTU", "BACNET", "BACNET_IP"].includes(protocol);
+  const physicalAvailable = physicalAuthorized && physicalSupported && Boolean(tenantId && siteId && selectedHvac?.hvacId);
+  const physicalContext = JSON.stringify([tenantId, siteId, edgeControllerId, selectedHvac?.hvacId, protocol, selectedHvac?.externalDeviceId]);
+  const latestPhysical = useRef({ context: physicalContext, authorized: physicalAvailable });
+  latestPhysical.current = { context: physicalContext, authorized: physicalAvailable };
+  const canSetSetpoint = isSimulator ? demoReady : physicalAvailable;
+  const canSetOnOff = isSimulator ? demoReady : physicalAvailable;
   const generation = useRef(0);
   const commandBusy = useRef(false);
   useEffect(() => {
     generation.current += 1;
+    physicalRevision.current += 1;
+    setBlockingReasons([]);
     sessionEnded.current = false;
     setHistoryError(null);
     commandBusy.current = false;
@@ -186,6 +199,8 @@ export default function HvacCommandPanel({
     const unsubscribe = onSessionLoss(() => {
       generation.current += 1;
       sessionEnded.current = true;
+      physicalRevision.current += 1;
+      setBlockingReasons([]);
       setHistoryError(null);
       setCurrentUser(null);
       setLastCommand(null);
@@ -384,6 +399,9 @@ export default function HvacCommandPanel({
       return `Command picked up by edge controller: ${command.commandType}`;
     }
 
+    if (command.status === "PENDING" && command.protocol !== "SIMULATOR") {
+      return "PENDING — awaiting separate approval. No physical execution or readback has been verified.";
+    }
     return (
       command.safetyCheckResult ||
       `Command queued successfully: ${command.commandType}`
@@ -462,13 +480,84 @@ export default function HvacCommandPanel({
     }
   }
 
+  async function sendPhysicalCommand(request: PhysicalPreflightRequest) {
+    if (!physicalAvailable || commandBusy.current || sessionEnded.current || !selectedHvac?.hvacId) return;
+    if (request.commandType === "SET_SETPOINT" && !Number.isFinite(request.value)) return;
+    const current = generation.current;
+    const revision = ++physicalRevision.current;
+    const context = physicalContext;
+    const stillCurrent = () => current === generation.current && revision === physicalRevision.current &&
+      context === latestPhysical.current.context && latestPhysical.current.authorized && !sessionEnded.current &&
+      keycloak.authenticated && (keycloak.hasRealmRole("ADMIN") || keycloak.hasRealmRole("BMS_ADMIN"));
+    commandBusy.current = true;
+    setLoading(true);
+    setBlockingReasons([]);
+    setStatusMessage(null);
+    setLastCommand(null);
+    let submitted = false;
+    try {
+      const decision = await preflightPhysicalHvacCommand({ tenantId, siteId, hvacId: selectedHvac.hvacId }, request);
+      if (!stillCurrent()) return;
+      if (!decision.eligible) {
+        setBlockingReasons(decision.blockingReasons);
+        setStatusMessage("Physical preflight blocked this command. No command was submitted.");
+        return;
+      }
+      const pointRequired = request.commandType === "SET_SETPOINT" || ["BACNET", "BACNET_IP"].includes(protocol);
+      if (pointRequired && !decision.physicalPointId) {
+        setStatusMessage("Physical preflight did not return the required qualified point identity. No command was submitted.");
+        return;
+      }
+      if (request.commandType === "SET_SETPOINT" &&
+        (decision.minValue !== null && request.value < decision.minValue || decision.maxValue !== null && request.value > decision.maxValue)) {
+        setStatusMessage("The value is outside the backend point limits. No command was submitted.");
+        return;
+      }
+      const unit = request.commandType === "SET_SETPOINT" ? ` ${decision.engineeringUnit ?? ""}` : "";
+      const limits = request.commandType === "SET_SETPOINT"
+        ? ` Backend limits: ${decision.minValue ?? "unspecified"} to ${decision.maxValue ?? "unspecified"}.` : "";
+      if (!window.confirm(`Submit ${request.commandType} value ${request.value}${unit} for tenant ${tenantId}, site ${siteId}, HVAC ${selectedHvac.hvacId} (${selectedHvac.unitName || selectedHvac.hvacName || selectedHvac.hvacId})?${limits} Preflight is advisory only, not equipment readiness. Backend submission and separate approval remain independently authoritative. This does not execute or verify physical equipment.`)) {
+        if (stillCurrent()) setStatusMessage("Physical command cancelled. No command was submitted.");
+        return;
+      }
+      if (!stillCurrent()) return;
+      const physicalIdempotencyKey = crypto.randomUUID();
+      const body: PhysicalHvacCommandRequest = request.commandType === "SET_SETPOINT"
+        ? { commandType: request.commandType, payload: { value: request.value }, physicalPointId: decision.physicalPointId!, physicalIdempotencyKey }
+        : { commandType: request.commandType, payload: { value: request.value },
+          ...(decision.physicalPointId === null ? {} : { physicalPointId: decision.physicalPointId }), physicalIdempotencyKey };
+      submitted = true;
+      const command = await BmsApi.createReadableHvacCommand(tenantId, siteId, selectedHvac.hvacId, body);
+      if (!stillCurrent()) return;
+      if (command.tenantId !== tenantId || command.siteId !== siteId || command.hvacId !== selectedHvac.hvacId ||
+        command.commandType !== request.commandType || command.status !== "PENDING") throw new Error("Unconfirmed response");
+      setLastCommand(command);
+      setRecentCommands(previous => [command, ...previous]);
+      setStatusMessage("PENDING — awaiting separate approval. No physical execution or readback has been verified.");
+      void refreshRecentCommands();
+    } catch (error: unknown) {
+      if (!stillCurrent()) return;
+      const status = (error as { status?: number } | null)?.status;
+      const reason = status === 401 ? "Session unauthorized or expired."
+        : status === 403 ? "Physical command not authorized."
+        : status === 409 ? "Physical command conflicts with current backend state." : "The request could not be confirmed.";
+      setStatusMessage(`${reason} ${submitted ? "Submission outcome may be uncertain. Check history and equipment state; do not retry blindly." : "No command was submitted. Run a new preflight before another action."}`);
+      if (submitted) void refreshRecentCommands();
+    } finally {
+      // Decisions are single-use and never survive success, cancellation or failure.
+      if (revision === physicalRevision.current) physicalRevision.current += 1;
+      if (current === generation.current) { commandBusy.current = false; setLoading(false); }
+    }
+  }
+
   async function sendCommand(
     commandType: HvacCommandType,
     value?: boolean | number | string | null
   ) {
     if (commandBusy.current || sessionEnded.current || !keycloak.authenticated) return;
     if (!isSimulator) {
-      setStatusMessage("Physical commands are unavailable: qualified command capabilities and point identities have not been verified from the mapping contract.");
+      if (commandType === "SET_ON_OFF" && typeof value === "boolean") await sendPhysicalCommand({ commandType, value });
+      else if (commandType === "SET_SETPOINT" && typeof value === "number") await sendPhysicalCommand({ commandType, value });
       return;
     }
     if (!canSendCommand || !selectedHvac) {
@@ -695,7 +784,7 @@ export default function HvacCommandPanel({
 
           {!isSimulator && (
             <p className="mt-3 rounded-2xl border border-cyan-300/20 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-100">
-              Physical commands are unavailable: qualified command capabilities and point identities have not been verified from the mapping contract. Monitoring and mapping do not authorize equipment control.
+              Physical ON/OFF and setpoint actions first request backend preflight. Preflight is advisory only and does not establish equipment readiness. Backend submission remains authoritative; separate approval is required. Monitoring and mapping do not authorize equipment control.
             </p>
           )}
         </BmsCard>
@@ -720,6 +809,9 @@ export default function HvacCommandPanel({
         </BmsCard>
       )}
 
+      {!isSimulator && blockingReasons.length > 0 && <ul aria-label="Physical preflight blocking reasons">
+        {blockingReasons.map((reason, index) => <li key={index}>{reason}</li>)}
+      </ul>}
       <div className="grid min-w-0 gap-4 lg:grid-cols-2">
         <BmsCard variant="glass" className="flex min-w-0 flex-col p-4">
           <h3 className="text-sm font-semibold text-white">Power Control</h3>
@@ -730,7 +822,7 @@ export default function HvacCommandPanel({
               style={{ minHeight: "3rem" }}
               variant="success"
               className={demoButtonClass}
-              disabled={!isSimulator || loading || !canSendCommand || !canSetOnOff}
+              disabled={loading || (isSimulator ? !canSendCommand : !physicalAvailable) || !canSetOnOff}
               onClick={() => {
                 setOnState(true);
                 sendCommand("SET_ON_OFF", true);
@@ -744,7 +836,7 @@ export default function HvacCommandPanel({
               style={{ minHeight: "3rem" }}
               variant="danger"
               className={demoButtonClass}
-              disabled={!isSimulator || loading || !canSendCommand || !canSetOnOff}
+              disabled={loading || (isSimulator ? !canSendCommand : !physicalAvailable) || !canSetOnOff}
               onClick={() => {
                 setOnState(false);
                 sendCommand("SET_ON_OFF", false);
@@ -769,8 +861,11 @@ export default function HvacCommandPanel({
               min={isSimulator ? MIN_SETPOINT : undefined}
               max={isSimulator ? MAX_SETPOINT : undefined}
               step={isSimulator ? 0.5 : "any"}
-              disabled={!isSimulator}
-              onChange={(event) => setSetpoint(Number(event.target.value))}
+              disabled={!isSimulator && !physicalAvailable}
+              onChange={(event) => {
+                if (!isSimulator) { physicalRevision.current += 1; setBlockingReasons([]); setStatusMessage(null); }
+                setSetpoint(Number(event.target.value));
+              }}
               wrapperClassName="min-w-0 flex-1"
               className="h-12 min-w-0"
               aria-label="Command setpoint"
@@ -780,7 +875,7 @@ export default function HvacCommandPanel({
               type="button"
               style={{ minHeight: "3rem" }}
               variant="primary"
-              disabled={!isSimulator || loading || !canSendCommand || !canSetSetpoint}
+              disabled={loading || (isSimulator ? !canSendCommand : !physicalAvailable) || !canSetSetpoint}
               onClick={() => sendCommand("SET_SETPOINT", Number(setpoint))}
               className={`shrink-0 ${demoButtonClass}`}
             >

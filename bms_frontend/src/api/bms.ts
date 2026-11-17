@@ -2022,7 +2022,7 @@ export const BmsApi = {
                 : "Physical command outcome is unconfirmed. Check history; do not retry blindly." };
         });
         if (!response || response.tenantId !== tenantId || response.siteId !== siteId || response.hvacId !== hvacId ||
-            typeof response.commandId !== "string" || !response.commandId || response.commandType !== req.commandType) {
+            typeof response.commandId !== "string" || !response.commandId || response.commandType !== req.commandType || response.status !== "PENDING") {
             throw new Error("Physical command response could not be confirmed. Check history; do not retry blindly.");
         }
         return response;

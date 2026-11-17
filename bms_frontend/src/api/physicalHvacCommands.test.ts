@@ -41,7 +41,7 @@ describe("physical command submission contract", () => {
   ])("rejects malformed requests without posting", async req => {
     await expect(submit(req as PhysicalHvacCommandRequest)).rejects.toThrow("Invalid"); expect(api).not.toHaveBeenCalled();
   });
-  it.each(["tenantId", "siteId", "hvacId", "commandType"])("rejects mismatched response %s", async field => {
+  it.each(["tenantId", "siteId", "hvacId", "commandType", "status"])("rejects mismatched response %s", async field => {
     vi.mocked(api).mockResolvedValue({ ...response, [field]: "other" });
     await expect(submit()).rejects.toThrow("could not be confirmed"); expect(api).toHaveBeenCalledTimes(1);
   });
@@ -52,4 +52,10 @@ describe("physical command submission contract", () => {
     expect(JSON.parse(vi.mocked(api).mock.calls[0][1]!.body as string).physicalIdempotencyKey).toBe(on.physicalIdempotencyKey);
     try { await submit(); } catch (error) { expect(JSON.stringify(error)).not.toContain("sensitive-error"); }
   });
+});
+
+it.each(["COMPLETED", "UNKNOWN", "UNCERTAIN", undefined])("does not accept %s as a successful physical submission", async status => {
+  vi.mocked(api).mockResolvedValue({ ...response, status });
+  await expect(submit()).rejects.toThrow("could not be confirmed");
+  expect(api).toHaveBeenCalledTimes(1);
 });

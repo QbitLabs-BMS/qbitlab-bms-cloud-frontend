@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BmsApi } from "@/api/bms";
 import { createR1DemoCommand, requestR1State } from "@/api/r1Demo";
 import Panel from "./HvacCommandPanel";
+import { preflightPhysicalHvacCommand, type PhysicalPreflightResponse } from "@/api/physicalHvacPreflight";
+vi.mock("@/api/physicalHvacPreflight", () => ({ preflightPhysicalHvacCommand: vi.fn() }));
 import HvacWsTable from "@/components/ViewHvacDetails/HvacWsTable";
 const telemetry = vi.hoisted(() => ({ clients: [] as any[], api: vi.fn() }));
 vi.mock("@/api/http", () => ({ api: telemetry.api }));
@@ -14,8 +16,8 @@ vi.mock("@stomp/stompjs", () => ({ Client: class {
   deactivate = vi.fn();
   subscribe(_topic: string, callback: any) { this.callback = callback; return { unsubscribe: vi.fn() }; }
 } }));
-const session = vi.hoisted(() => ({ root: true, authenticated: true, listeners: new Set<() => void>() }));
-vi.mock("@/keycloak", () => ({ keycloak: { get authenticated() { return session.authenticated; }, hasRealmRole: () => session.root }, onSessionLoss: (listener: () => void) => { session.listeners.add(listener); return () => session.listeners.delete(listener); } }));
+const session = vi.hoisted(() => ({ root: true, physicalRole: "" as string, authenticated: true, listeners: new Set<() => void>() }));
+vi.mock("@/keycloak", () => ({ keycloak: { get authenticated() { return session.authenticated; }, hasRealmRole: (role: string) => session.physicalRole ? role === session.physicalRole : session.root }, onSessionLoss: (listener: () => void) => { session.listeners.add(listener); return () => session.listeners.delete(listener); } }));
 vi.mock("@/api/r1Demo", async (original) => ({ ...await original<typeof import("@/api/r1Demo")>(), requestR1State: vi.fn(), createR1DemoCommand: vi.fn() }));
 vi.mock("@/api/bms", () => ({ BmsApi: { getCurrentUser: vi.fn(), listHvacCommands: vi.fn(), createHvacCommand: vi.fn(), createReadableHvacCommand: vi.fn() } }));
 const id = "5172fff5-4857-11f1-98be-9ae775ca2678";
@@ -23,7 +25,7 @@ const activationId = "6172fff5-4857-11f1-98be-9ae775ca2678";
 const state = { edgeControllerId: id, edgeKey: "key", epoch: 2, mode: "DEMO", gateState: "OPEN", activationId };
 const props = { tenantId: "t", siteId: "s", edgeControllerId: id, selectedHvac: { hvacId: id, externalDeviceId: "device", protocol: "SIMULATOR" } };
 beforeEach(() => {
-  vi.clearAllMocks(); session.root = true; session.authenticated = true;
+  vi.clearAllMocks(); session.root = true; session.physicalRole = ""; session.authenticated = true;
   vi.mocked(BmsApi.getCurrentUser).mockResolvedValue({ roles: ["ROOT_ADMIN"] } as Awaited<ReturnType<typeof BmsApi.getCurrentUser>>);
   vi.mocked(BmsApi.listHvacCommands).mockResolvedValue([]);
   vi.mocked(requestR1State).mockResolvedValue(state);
@@ -74,7 +76,7 @@ describe("R1 Simulator routing", () => {
     session.root = false; await act(async () => { render(<Panel {...props} />); });
     expect(screen.getByRole("button", { name: "Turn On" })).toBeDisabled(); expect(requestR1State).not.toHaveBeenCalled();
   });
-  it.each(["BACNET", "MODBUS_TCP", "MODBUS_RTU", "UNKNOWN"])("keeps %s physical submission unavailable even for admins", async (protocol) => {
+  it.each(["BACNET", "MODBUS_TCP", "MODBUS_RTU", "UNKNOWN"])("keeps %s physical submission unavailable without matching Keycloak authorization", async (protocol) => {
     session.root = false;
     vi.mocked(BmsApi.getCurrentUser).mockResolvedValue({ roles: ["ADMIN"] } as Awaited<ReturnType<typeof BmsApi.getCurrentUser>>);
     await act(async () => { render(<Panel {...props} selectedHvac={{ ...props.selectedHvac, protocol }} />); });
@@ -82,12 +84,13 @@ describe("R1 Simulator routing", () => {
       expect(screen.getByRole("button", { name })).toBeDisabled();
       fireEvent.click(screen.getByRole("button", { name }));
     }
-    expect(screen.getByText(/Physical commands are unavailable/)).toBeInTheDocument();
-    expect(screen.getByText(/qualified command capabilities and point identities/)).toBeVisible();
+    expect(screen.getByText(/Physical ON\/OFF and setpoint actions first request backend preflight/)).toBeVisible();
+    expect(screen.getByText(/Preflight is advisory only and does not establish equipment readiness/)).toBeVisible();
     expect(screen.getByRole("spinbutton", { name: "Command setpoint" })).toBeDisabled();
     expect(screen.getByRole("spinbutton", { name: "Command setpoint" })).not.toHaveAttribute("min");
     expect(screen.getByRole("spinbutton", { name: "Command setpoint" })).not.toHaveAttribute("max");
     expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+    expect(preflightPhysicalHvacCommand).not.toHaveBeenCalled();
     expect(BmsApi.createHvacCommand).not.toHaveBeenCalled();
     expect(createR1DemoCommand).not.toHaveBeenCalled();
   });
@@ -354,4 +357,120 @@ it.each(["scope", "controller", "session", "unmount"])("does not submit when %s 
   await act(async () => { finish(state); });
   expect(createR1DemoCommand).not.toHaveBeenCalled();
   expect(BmsApi.createHvacCommand).not.toHaveBeenCalled();
+});
+
+const physicalProps = { ...props, selectedHvac: { ...props.selectedHvac, protocol: "MODBUS_TCP" } };
+const physicalPoint = "44444444-4444-4444-8444-444444444444";
+const eligiblePhysical: PhysicalPreflightResponse = { eligible: true, physicalPointId: null, minValue: null, maxValue: null, engineeringUnit: null, blockingReasons: [] as string[], advisory: true as const, equipmentReadinessEstablished: false as const };
+async function openPhysical(protocol = "MODBUS_TCP", role = "ADMIN") {
+  session.root = false; session.physicalRole = role;
+  vi.mocked(BmsApi.getCurrentUser).mockResolvedValue({ roles: [role] } as Awaited<ReturnType<typeof BmsApi.getCurrentUser>>);
+  vi.mocked(preflightPhysicalHvacCommand).mockResolvedValue(eligiblePhysical);
+  vi.mocked(BmsApi.createReadableHvacCommand).mockImplementation(async (tenantId, siteId, hvacId, req) => ({
+    commandId: activationId, tenantId, siteId, hvacId, externalDeviceId: "device", protocol,
+    commandType: req.commandType, payload: req.payload, status: "PENDING",
+  }));
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  const view = render(<Panel {...physicalProps} selectedHvac={{ ...physicalProps.selectedHvac, protocol }} />);
+  await waitFor(() => expect(screen.getByRole("button", { name: "Turn On" })).toBeEnabled());
+  return view;
+}
+function physicalClick(name = "Turn On") { fireEvent.click(screen.getByRole("button", { name })); }
+describe("physical preflight and submission", () => {
+  it.each(["MODBUS_TCP", "MODBUS_RTU"])("preflights %s ON/OFF only on action, then confirms and submits one exact body", async protocol => {
+    await openPhysical(protocol);
+    expect(preflightPhysicalHvacCommand).not.toHaveBeenCalled();
+    expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+    physicalClick();
+    await screen.findByText(/PENDING — awaiting separate approval/);
+    expect(preflightPhysicalHvacCommand).toHaveBeenCalledExactlyOnceWith({ tenantId: "t", siteId: "s", hvacId: id }, { commandType: "SET_ON_OFF", value: true });
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining(`SET_ON_OFF value true`));
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining(`site s, HVAC ${id}`));
+    expect(BmsApi.createReadableHvacCommand).toHaveBeenCalledExactlyOnceWith("t", "s", id, {
+      commandType: "SET_ON_OFF", payload: { value: true }, physicalIdempotencyKey: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
+    expect(createR1DemoCommand).not.toHaveBeenCalled(); expect(BmsApi.createHvacCommand).not.toHaveBeenCalled();
+  });
+  it.each(["BACNET", "BACNET_IP"])("requires backend point for %s ON/OFF", async protocol => {
+    await openPhysical(protocol); physicalClick();
+    await screen.findByText(/required qualified point identity/);
+    expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+    vi.mocked(preflightPhysicalHvacCommand).mockResolvedValue({ ...eligiblePhysical, physicalPointId: physicalPoint });
+    physicalClick("Turn Off"); await screen.findByText(/PENDING — awaiting separate approval/);
+    expect(BmsApi.createReadableHvacCommand).toHaveBeenCalledWith("t", "s", id, expect.objectContaining({ physicalPointId: physicalPoint, payload: { value: false } }));
+  });
+  it("uses backend setpoint point/units/limits without Simulator limits", async () => {
+    await openPhysical("MODBUS_RTU", "BMS_ADMIN");
+    fireEvent.change(screen.getByRole("spinbutton", { name: "Command setpoint" }), { target: { value: "45" } });
+    vi.mocked(preflightPhysicalHvacCommand).mockResolvedValue({ ...eligiblePhysical, physicalPointId: physicalPoint, minValue: 35, maxValue: 60, engineeringUnit: "°C" });
+    physicalClick("Send"); await screen.findByText(/PENDING — awaiting separate approval/);
+    expect(preflightPhysicalHvacCommand).toHaveBeenCalledWith(expect.anything(), { commandType: "SET_SETPOINT", value: 45 });
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining("45 °C"));
+    expect(BmsApi.createReadableHvacCommand).toHaveBeenCalledWith("t", "s", id, expect.objectContaining({ commandType: "SET_SETPOINT", physicalPointId: physicalPoint, payload: { value: 45 } }));
+  });
+  it.each(["missing-point", "out-of-bounds"])("blocks setpoint with %s", async kind => {
+    await openPhysical();
+    vi.mocked(preflightPhysicalHvacCommand).mockResolvedValue({ ...eligiblePhysical, physicalPointId: kind === "missing-point" ? null : physicalPoint, minValue: kind === "out-of-bounds" ? 40 : null });
+    physicalClick("Send"); await screen.findByText(kind === "missing-point" ? /required qualified point identity/ : /outside the backend point limits/);
+    expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+  });
+  it("renders unknown blocking reasons as plain text and never confirms", async () => {
+    await openPhysical();
+    vi.mocked(preflightPhysicalHvacCommand).mockResolvedValue({ ...eligiblePhysical, eligible: false, blockingReasons: ["MAPPING_UNAVAILABLE", "<img src=x onerror=alert(1)>"] });
+    physicalClick(); await screen.findByText("MAPPING_UNAVAILABLE");
+    expect(screen.getByText("<img src=x onerror=alert(1)>")).toBeVisible(); expect(screen.queryByRole("img")).toBeNull();
+    expect(window.confirm).not.toHaveBeenCalled(); expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+  });
+  it("discards cancelled decisions and creates a fresh key only per confirmed submission", async () => {
+    await openPhysical(); vi.mocked(window.confirm).mockReturnValue(false); physicalClick();
+    await waitFor(() => expect(window.confirm).toHaveBeenCalledTimes(1));
+    expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+    vi.mocked(window.confirm).mockReturnValue(true); physicalClick(); await screen.findByText(/PENDING — awaiting separate approval/);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Turn On" })).toBeEnabled());
+    physicalClick(); await waitFor(() => expect(BmsApi.createReadableHvacCommand).toHaveBeenCalledTimes(2));
+    const calls = vi.mocked(BmsApi.createReadableHvacCommand).mock.calls;
+    expect(calls[0][3].physicalIdempotencyKey).not.toBe(calls[1][3].physicalIdempotencyKey);
+    expect(preflightPhysicalHvacCommand).toHaveBeenCalledTimes(3);
+  });
+  it.each(["preflight", "submit"])("blocks duplicate actions during %s", async phase => {
+    await openPhysical();
+    if (phase === "preflight") vi.mocked(preflightPhysicalHvacCommand).mockReturnValue(new Promise(() => {}));
+    else vi.mocked(BmsApi.createReadableHvacCommand).mockReturnValue(new Promise(() => {}));
+    physicalClick(); physicalClick();
+    await waitFor(() => expect(preflightPhysicalHvacCommand).toHaveBeenCalledTimes(1));
+    expect(BmsApi.createReadableHvacCommand).toHaveBeenCalledTimes(phase === "submit" ? 1 : 0);
+  });
+  it.each(["value", "tenant", "site", "hvac", "controller", "session", "unmount", "role"])("discards preflight after %s changes", async change => {
+    const view = await openPhysical(); let resolve!: (value: typeof eligiblePhysical) => void;
+    vi.mocked(preflightPhysicalHvacCommand).mockReturnValue(new Promise(done => { resolve = done; }));
+    physicalClick("Send");
+    if (change === "value") { const input = screen.getByRole("spinbutton", { name: "Command setpoint" }); fireEvent.change(input, { target: { value: "23" } }); fireEvent.change(input, { target: { value: "22" } }); }
+    else if (change === "session") act(() => session.listeners.forEach(fn => fn()));
+    else if (change === "unmount") view.unmount();
+    else if (change === "role") session.physicalRole = "TECHNICIAN";
+    else view.rerender(<Panel {...physicalProps} {...(change === "tenant" ? { tenantId: "other" } : change === "site" ? { siteId: "other" } : change === "controller" ? { edgeControllerId: activationId } : { selectedHvac: { ...physicalProps.selectedHvac, hvacId: activationId } })} />);
+    await act(async () => resolve({ ...eligiblePhysical, physicalPointId: physicalPoint }));
+    expect(window.confirm).not.toHaveBeenCalled(); expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+  });
+  it.each([401, 403, 409, 500])("does not retry ambiguous HTTP %s submission failures", async status => {
+    await openPhysical(); vi.mocked(BmsApi.createReadableHvacCommand).mockRejectedValue({ status, message: "private-error" });
+    physicalClick(); await screen.findByText(/do not retry blindly/);
+    expect(screen.queryByText(/private-error/)).toBeNull(); expect(BmsApi.createReadableHvacCommand).toHaveBeenCalledTimes(1);
+    expect(preflightPhysicalHvacCommand).toHaveBeenCalledTimes(1);
+  });
+  it("does not submit after failed preflight", async () => {
+    await openPhysical(); vi.mocked(preflightPhysicalHvacCommand).mockRejectedValue(new Error("private-error"));
+    physicalClick(); await screen.findByText(/No command was submitted. Run a new preflight/);
+    expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled(); expect(window.confirm).not.toHaveBeenCalled();
+  });
+  it.each(["navigation", "session", "unmount"])("ignores a late submission response after %s", async change => {
+    const view = await openPhysical(); let resolve!: (value: any) => void;
+    vi.mocked(BmsApi.createReadableHvacCommand).mockReturnValue(new Promise(done => { resolve = done; }));
+    physicalClick(); await waitFor(() => expect(BmsApi.createReadableHvacCommand).toHaveBeenCalledTimes(1));
+    if (change === "session") act(() => session.listeners.forEach(fn => fn()));
+    else if (change === "unmount") view.unmount();
+    else view.rerender(<Panel {...physicalProps} siteId="other" />);
+    await act(async () => resolve({ commandId: activationId, tenantId: "t", siteId: "s", hvacId: id, commandType: "SET_ON_OFF", status: "PENDING" }));
+    expect(screen.queryByText(/PENDING — awaiting separate approval/)).toBeNull();
+  });
 });
