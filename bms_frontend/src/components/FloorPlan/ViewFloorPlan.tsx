@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   ArrowLeft,
@@ -10,7 +10,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { BmsApi, type FloorPlanDto, type HvacDto } from "@/api/bms";
+import { BmsApi, type FloorPlanDto, type HvacDto, type HvacFloorPlanDetailsDto } from "@/api/bms";
 import type { FloorPlanPlacement } from "./types/floorplan.types";
 import FloorPlanCanvas from "./Pages/FloorPlanCanvas";
 import FloorPlanItemsPanel from "./Pages/FloorPlanItemsPanel";
@@ -34,6 +34,8 @@ export default function ViewFloorPlan() {
   const [floorPlanImageUrl, setFloorPlanImageUrl] = useState("");
 
   const [hvacs, setHvacs] = useState<HvacDto[]>([]);
+  const [hvacDetails, setHvacDetails] = useState<HvacFloorPlanDetailsDto[]>([]);
+  const loadGeneration = useRef(0);
   const [placements, setPlacements] = useState<FloorPlanPlacement[]>([]);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
 
@@ -52,7 +54,16 @@ export default function ViewFloorPlan() {
     );
   }, [floorPlans, selectedFloorPlanId]);
 
+  const displayHvacs = useMemo(() => {
+    const detailsById = new Map(hvacDetails.map((detail) => [detail.hvacId, detail]));
+    return hvacs.map((hvac) => {
+      const detail = detailsById.get(hvac.hvacId);
+      return detail ? { ...hvac, ...detail, hvacId: hvac.hvacId } : hvac;
+    });
+  }, [hvacs, hvacDetails]);
+
   async function loadData(preferredFloorPlanId?: string | null) {
+    const generation = ++loadGeneration.current;
     if (!tenantId || !siteId) {
       setErrorMessage("Tenant ID or Site ID is missing in the route.");
       setLoading(false);
@@ -63,16 +74,20 @@ export default function ViewFloorPlan() {
     setErrorMessage(null);
 
     try {
-      const [plans, siteHvacs] = await Promise.all([
+      const [plans, siteHvacs, details] = await Promise.all([
         BmsApi.getFloorPlansByTenantSite(tenantId, siteId),
         BmsApi.getHvacsByTenantSite(tenantId, siteId),
+        BmsApi.getHvacFloorPlanDetails(tenantId, siteId).catch(() => []),
       ]);
+
+      if (generation !== loadGeneration.current) return;
 
       const safePlans = Array.isArray(plans) ? plans : [];
       const safeHvacs = Array.isArray(siteHvacs) ? siteHvacs : [];
 
       setFloorPlans(safePlans);
       setHvacs(safeHvacs);
+      setHvacDetails(Array.isArray(details) ? details : []);
 
       if (safePlans.length === 0) {
         setSelectedFloorPlanId(null);
@@ -107,18 +122,26 @@ export default function ViewFloorPlan() {
         targetPlanId
       );
 
+      if (generation !== loadGeneration.current) return;
       setPlacements(Array.isArray(placementData) ? placementData : []);
       setSelectedItemId(null);
     } catch (error) {
+      if (generation !== loadGeneration.current) return;
       console.error(error);
       setErrorMessage("Failed to load floor plans or HVACs.");
     } finally {
-      setLoading(false);
+      if (generation === loadGeneration.current) setLoading(false);
     }
   }
 
   useEffect(() => {
+    setHvacs([]);
+    setHvacDetails([]);
+    setPlacements([]);
+    setSelectedItemId(null);
+    setLoading(true);
     loadData();
+    return () => { loadGeneration.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tenantId, siteId]);
 
@@ -224,6 +247,7 @@ export default function ViewFloorPlan() {
 
   async function handleFloorPlanChange(floorPlanId: string) {
     if (!tenantId || !siteId) return;
+    const generation = loadGeneration.current;
 
     setSelectedFloorPlanId(floorPlanId);
     setFloorPlanImageUrl(BmsApi.getFloorPlanFileUrl(tenantId, siteId, floorPlanId));
@@ -236,8 +260,10 @@ export default function ViewFloorPlan() {
         floorPlanId
       );
 
+      if (generation !== loadGeneration.current) return;
       setPlacements(Array.isArray(placementData) ? placementData : []);
     } catch (error) {
+      if (generation !== loadGeneration.current) return;
       console.error(error);
       setPlacements([]);
       setErrorMessage("Failed to load floor plan placements.");
@@ -474,7 +500,7 @@ export default function ViewFloorPlan() {
 
           <FloorPlanCanvas
             imageUrl={floorPlanImageUrl}
-            hvacs={hvacs}
+            hvacs={displayHvacs}
             placements={placements}
             selectedItemId={selectedItemId}
             onPlaceItem={handlePlaceItem}
