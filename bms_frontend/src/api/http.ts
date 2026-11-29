@@ -12,6 +12,7 @@ type ApiOptions = {
   auth?: boolean;
   handle403Redirect?: boolean;
   requireHttps?: boolean;
+  signal?: AbortSignal;
 };
 
 type ApiError = {
@@ -35,9 +36,11 @@ export async function api<T>(
     body,
     handle403Redirect = true,
     requireHttps = false,
+    signal,
     ...rest
   } = options;
 
+  signal?.throwIfAborted();
   const url = buildApiUrl(path);
   if (requireHttps) {
     const resolvedUrl = new URL(url, window.location.origin);
@@ -54,10 +57,12 @@ export async function api<T>(
     try {
       await keycloak.updateToken(30);
     } catch (e) {
+      signal?.throwIfAborted();
       await keycloak.login();
       throw e;
     }
 
+    signal?.throwIfAborted();
     if (!keycloak.token) {
       throw new Error("No access token");
     }
@@ -81,8 +86,11 @@ export async function api<T>(
     method: rest.method ?? "GET",
     body,
     headers: finalHeaders,
+    signal,
     ...(requireHttps ? { cache: "no-store", redirect: "error" } as const : {}),
   });
+
+  signal?.throwIfAborted();
 
   // if (res.status === 401) {
   //   await keycloak.login();

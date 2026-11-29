@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   ArrowLeft,
   AlertCircle,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { BmsApi, type FloorPlanDto, type HvacDto, type HvacFloorPlanDetailsDto } from "@/api/bms";
 import type { FloorPlanPlacement } from "./types/floorplan.types";
+import FloorPlanModelPanel from "./Model/FloorPlanModelPanel";
 import FloorPlanCanvas from "./Pages/FloorPlanCanvas";
 import FloorPlanItemsPanel from "./Pages/FloorPlanItemsPanel";
 import FloorPlanToolbar from "./Pages/FloorPlanToolbar";
@@ -23,8 +24,14 @@ const inputClass =
   "w-full rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-white placeholder:text-slate-400 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-500/30";
 
 export default function ViewFloorPlan() {
-  const navigate = useNavigate();
   const { tenantId, siteId } = useParams<{ tenantId: string; siteId: string }>();
+  return <AdminFloorPlan key={JSON.stringify([tenantId, siteId])} tenantId={tenantId} siteId={siteId} />;
+}
+
+function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: string }) {
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const preferredFloorPlanId = searchParams.get("floorPlanId");
 
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -140,10 +147,10 @@ export default function ViewFloorPlan() {
     setPlacements([]);
     setSelectedItemId(null);
     setLoading(true);
-    loadData();
+    loadData(preferredFloorPlanId);
     return () => { loadGeneration.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tenantId, siteId]);
+  }, [tenantId, siteId, preferredFloorPlanId]);
 
   function handlePlaceItem(hvac: HvacDto, x: number, y: number) {
     const hvacId = hvac.hvacId ?? "";
@@ -247,11 +254,12 @@ export default function ViewFloorPlan() {
 
   async function handleFloorPlanChange(floorPlanId: string) {
     if (!tenantId || !siteId) return;
-    const generation = loadGeneration.current;
+    const generation = ++loadGeneration.current;
 
     setSelectedFloorPlanId(floorPlanId);
     setFloorPlanImageUrl(BmsApi.getFloorPlanFileUrl(tenantId, siteId, floorPlanId));
     setSelectedItemId(null);
+    setPlacements([]);
 
     try {
       const placementData = await BmsApi.getFloorPlanPlacements(
@@ -432,7 +440,7 @@ export default function ViewFloorPlan() {
             </div>
 
             <div className="flex flex-wrap gap-3">
-              <div className="min-w-[240px]">
+              <div className="min-w-0 max-w-full sm:w-60">
                 <label className="mb-2 block text-sm font-medium text-slate-300">
                   Floor Plan
                 </label>
@@ -480,35 +488,37 @@ export default function ViewFloorPlan() {
           </div>
         </div>
 
-        <FloorPlanToolbar
-          floorPlanName={selectedFloorPlan.name}
-          selectedItemName={selectedItemName}
-          totalHvacs={hvacs.length}
-          placedHvacs={placements.length}
-          onClearSelection={() => setSelectedItemId(null)}
-        />
-
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[340px_1fr]">
-          <FloorPlanItemsPanel
-            hvacs={hvacs}
-            placements={placements}
-            selectedItemId={selectedItemId}
-            onSelectItem={setSelectedItemId}
-            onToggleLock={handleToggleLock}
-            onRemoveItem={handleRemoveItem}
+        <FloorPlanModelPanel audience="admin" scope={{ tenantId, siteId, floorPlanId: selectedFloorPlanId }}>
+          <FloorPlanToolbar
+            floorPlanName={selectedFloorPlan.name}
+            selectedItemName={selectedItemName}
+            totalHvacs={hvacs.length}
+            placedHvacs={placements.length}
+            onClearSelection={() => setSelectedItemId(null)}
           />
 
-          <FloorPlanCanvas
-            imageUrl={floorPlanImageUrl}
-            hvacs={displayHvacs}
-            placements={placements}
-            selectedItemId={selectedItemId}
-            onPlaceItem={handlePlaceItem}
-            onMoveItem={handleMoveItem}
-            onToggleLock={handleToggleLock}
-            onRemoveItem={handleRemoveItem}
-          />
-        </div>
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-[340px_1fr]">
+            <FloorPlanItemsPanel
+              hvacs={hvacs}
+              placements={placements}
+              selectedItemId={selectedItemId}
+              onSelectItem={setSelectedItemId}
+              onToggleLock={handleToggleLock}
+              onRemoveItem={handleRemoveItem}
+            />
+
+            <FloorPlanCanvas
+              imageUrl={floorPlanImageUrl}
+              hvacs={displayHvacs}
+              placements={placements}
+              selectedItemId={selectedItemId}
+              onPlaceItem={handlePlaceItem}
+              onMoveItem={handleMoveItem}
+              onToggleLock={handleToggleLock}
+              onRemoveItem={handleRemoveItem}
+            />
+          </div>
+        </FloorPlanModelPanel>
       </div>
 
       {openUpdateModal && (

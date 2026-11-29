@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -19,6 +19,7 @@ export default function UploadFloorPlanPage() {
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [uploadedPlan, setUploadedPlan] = useState<{ tenantId: string; siteId: string; id: string } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const fileInfo = useMemo(() => {
@@ -57,10 +58,12 @@ export default function UploadFloorPlanPage() {
 
     setBusy(true);
     setSuccessMessage(null);
+    setUploadedPlan(null);
     setErrorMessage(null);
 
     try {
-      await BmsApi.UploadFloorPlan(tenantId, siteId, file, name);
+      const uploaded = await BmsApi.UploadFloorPlan(tenantId, siteId, file, name);
+      if (uploaded?.floorPlanId) setUploadedPlan({ tenantId, siteId, id: uploaded.floorPlanId });
       setSuccessMessage("Floor plan uploaded successfully.");
       setName("");
       setFile(null);
@@ -223,7 +226,17 @@ export default function UploadFloorPlanPage() {
               {successMessage && (
                 <div className="flex items-start gap-3 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-300">
                   <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span>{successMessage}</span>
+                  <div>
+                    <p>{successMessage}</p>
+                    {uploadedPlan && uploadedPlan.tenantId === tenantId && uploadedPlan.siteId === siteId && (
+                      <Link
+                        className="mt-1 inline-block underline underline-offset-4"
+                        to={`/admin/tenants/${tenantId}/sites/${siteId}/floor-plans/view?floorPlanId=${encodeURIComponent(uploadedPlan.id)}`}
+                      >
+                        View uploaded floor plan
+                      </Link>
+                    )}
+                  </div>
                 </div>
               )}
 

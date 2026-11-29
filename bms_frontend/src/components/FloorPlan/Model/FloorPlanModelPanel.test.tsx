@@ -1,0 +1,244 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+
+import UserViewFloorPlan from "@/components/Buildings/FloorPlans/UserViewFloorPlan";
+import ViewFloorPlan from "../ViewFloorPlan";
+import FloorPlanModelPanel from "./FloorPlanModelPanel";
+import type { BuildingScene } from "./geometry";
+import type { FloorPlanModelReader, ModelAudience } from "./useFloorPlanModel";
+
+vi.mock("./BuildingModelViewer", () => ({
+  default: ({ onReturnToPlan }: { onReturnToPlan: () => void }) => (
+    <button type="button" onClick={onReturnToPlan}>Return to plan from viewer</button>
+  ),
+}));
+
+const transport = vi.hoisted(() => vi.fn());
+vi.mock("@/api/http", () => ({ api: transport }));
+vi.mock("@/api/bms", () => ({
+  BmsApi: {
+    getFloorPlansByTenantSite: vi.fn(async () => [{ floorPlanId: "c71a72f8-cb20-4c4e-80c6-6977abb387b7", name: "Office" }]),
+    getHvacsByTenantSite: vi.fn(async () => []),
+    getHvacFloorPlanDetails: vi.fn(async () => []),
+    getFloorPlanPlacements: vi.fn(async () => []),
+    getFloorPlanFileUrl: vi.fn(() => "/office.png"),
+  },
+}));
+vi.mock("@/hooks/useProtectedImageUrl", () => ({
+  useProtectedImageUrl: () => ({ resolvedImageUrl: "/office.png", imageLoadError: null, imageLoading: false }),
+}));
+
+const scope = { tenantId: "tenant", siteId: "site", floorPlanId: "plan-a" };
+const scene: BuildingScene = {
+  bounds: { center: [0, 0, 0], radius: 1 },
+  floor: null,
+  rooms: [],
+  walls: [],
+  frames: [],
+  glazing: [],
+  estimatedScale: true,
+  reviewRequired: true,
+};
+
+function createReader() {
+  return {
+    requestGeneration: vi.fn<FloorPlanModelReader["requestGeneration"]>(),
+    getStatus: vi.fn<FloorPlanModelReader["getStatus"]>(),
+    getDraft: vi.fn<FloorPlanModelReader["getDraft"]>().mockResolvedValue(scene),
+    getPublished: vi.fn<FloorPlanModelReader["getPublished"]>().mockResolvedValue(scene),
+  };
+}
+
+function view(reader: FloorPlanModelReader, audience: ModelAudience, floorPlanId = scope.floorPlanId) {
+  return (
+    <FloorPlanModelPanel scope={{ ...scope, floorPlanId }} audience={audience} reader={reader}>
+      <p>Existing floor plan</p>
+    </FloorPlanModelPanel>
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  transport.mockReset();
+  vi.useRealTimers();
+});
+
+describe("floor plan model workflow", () => {
+  it("requests generation from the admin view and automatically presents the completed draft", async () => {
+    const reader = createReader();
+    reader.getStatus.mockResolvedValueOnce({ state: "NOT_REQUESTED", sourceRevision: 1, recognitionEnabled: true, canGenerate: true });
+    reader.requestGeneration.mockResolvedValueOnce({ state: "DRAFT", sourceRevision: 1, recognitionEnabled: true, canGenerate: false });
+    render(view(reader, "admin"));
+
+    expect(screen.getByText("Existing floor plan")).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "Generate 3D Model" }));
+    expect(await screen.findByText("Manual review required.")).toBeVisible();
+    expect(screen.getByText(/Uncalibrated scale/)).toBeVisible();
+    expect(reader.requestGeneration).toHaveBeenCalledExactlyOnceWith(scope, expect.anything());
+    expect(reader.getDraft).toHaveBeenCalledExactlyOnceWith(scope, expect.anything(), 1);
+    expect(reader.getPublished).not.toHaveBeenCalled();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Return to plan from viewer" }));
+    expect(screen.getByText("Existing floor plan")).toBeVisible();
+  });
+
+  it("uses only published models on the user page and preserves 2D if none exists", async () => {
+    const reader = createReader();
+    reader.getPublished.mockRejectedValue({ status: 404 });
+    render(view(reader, "published"));
+
+    expect(await screen.findByText(/No published 3D model is available/)).toBeVisible();
+    expect(screen.getByText("Existing floor plan")).toBeVisible();
+    expect(screen.getByRole("button", { name: "3D Model" })).toBeDisabled();
+    expect(reader.getPublished).toHaveBeenCalledExactlyOnceWith(scope, expect.anything());
+    expect(reader.getDraft).not.toHaveBeenCalled();
+    expect(reader.getStatus).not.toHaveBeenCalled();
+    expect(reader.requestGeneration).not.toHaveBeenCalled();
+  });
+
+  it("aborts an earlier draft when the scope changes and ignores its late response", async () => {
+    const reader = createReader();
+    let completeOld!: (result: BuildingScene) => void;
+    reader.getStatus
+      .mockResolvedValueOnce({ state: "DRAFT", sourceRevision: 1, recognitionEnabled: true, canGenerate: false })
+      .mockResolvedValueOnce({ state: "FAILED", sourceRevision: 1, recognitionEnabled: true, canGenerate: true });
+    reader.getDraft.mockReturnValueOnce(new Promise((resolve) => { completeOld = resolve; }));
+    const { rerender } = render(view(reader, "admin"));
+    await waitFor(() => expect(reader.getDraft).toHaveBeenCalled());
+    const signal = reader.getDraft.mock.calls[0][1];
+
+    rerender(view(reader, "admin", "plan-b"));
+    expect(await screen.findByRole("button", { name: "Retry 3D Generation" })).toBeEnabled();
+    expect(signal.aborted).toBe(true);
+    await act(async () => { completeOld(scene); });
+    expect(screen.getByRole("button", { name: "3D Draft" })).toBeDisabled();
+  });
+
+  it("stops polling after a terminal result and cancels a queued timer on unmount", async () => {
+    vi.useFakeTimers();
+    const reader = createReader();
+    reader.getStatus
+      .mockResolvedValueOnce({ state: "QUEUED", sourceRevision: 1, recognitionEnabled: true, canGenerate: false })
+      .mockResolvedValueOnce({ state: "UNSUITABLE", sourceRevision: 1, recognitionEnabled: true, canGenerate: false })
+      .mockResolvedValueOnce({ state: "PROCESSING", sourceRevision: 1, recognitionEnabled: true, canGenerate: false });
+    const { rerender, unmount } = render(view(reader, "admin"));
+    await act(async () => {});
+    expect(screen.getByText("3D generation queued.")).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(screen.getByText(/unsuitable for automatic/)).toBeVisible();
+    expect(reader.getStatus).toHaveBeenCalledTimes(2);
+
+    rerender(view(reader, "admin", "plan-b"));
+    await act(async () => {});
+    expect(screen.getByText("Generating 3D model.")).toBeVisible();
+    unmount();
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(reader.getStatus).toHaveBeenCalledTimes(3);
+  });
+
+  it("pauses a long-running job and lets the user check again without requesting generation", async () => {
+    vi.useFakeTimers();
+    const reader = createReader();
+    reader.getStatus.mockResolvedValue({ state: "PROCESSING", sourceRevision: 1, recognitionEnabled: true, canGenerate: false });
+    render(view(reader, "admin"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    const checkAgain = screen.getByRole("button", { name: "Check again" });
+    const callsAtDeadline = reader.getStatus.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(reader.getStatus).toHaveBeenCalledTimes(callsAtDeadline);
+
+    reader.getStatus.mockResolvedValue({ state: "FAILED", sourceRevision: 1, recognitionEnabled: true, canGenerate: true });
+    await act(async () => { fireEvent.click(checkAgain); });
+    expect(screen.getByRole("button", { name: "Retry 3D Generation" })).toBeEnabled();
+    expect(reader.requestGeneration).not.toHaveBeenCalled();
+  });
+});
+
+const tenantId = "00000000-0000-4000-8000-000000000001";
+const siteId = "00000000-0000-4000-8000-000000000002";
+const floorPlanId = "c71a72f8-cb20-4c4e-80c6-6977abb387b7";
+const modelPath = `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/model`;
+const square = [[0, 0], [100, 0], [100, 100], [0, 100]];
+const sha256 = "a".repeat(64);
+const modelPayload = {
+  revisionId: "00000000-0000-4000-8000-000000000003",
+  revisionNo: 1,
+  sourceRevision: 1,
+  sourceSha256: sha256,
+  geometry: {
+    schemaVersion: "1.0",
+    source: {
+      revision: 1, sha256, width: 100, height: 100,
+      coordinateFrame: { origin: "top-left", positiveX: "right", positiveY: "down", unit: "source-pixel" },
+    },
+    scale: { calibrated: false, metersPerPixel: null },
+    wallHeightMeters: 3,
+    buildingBoundary: { polygon: square },
+    walls: [{ id: "w1", start: [0, 0], end: [100, 0], thicknessPx: 2 }],
+    rooms: [{ id: "office", polygon: square }],
+    doors: [],
+    windows: [],
+  },
+};
+
+function openFloorPlan(audience: ModelAudience) {
+  render(
+    <MemoryRouter initialEntries={[`/floor/${tenantId}/${siteId}`]}>
+      <Routes>
+        <Route path="/floor/:tenantId/:siteId" element={audience === "admin" ? <ViewFloorPlan /> : <UserViewFloorPlan />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
+describe("floor-plan page model requests", () => {
+  it("sends a bodyless generation request and decodes the resulting admin draft", async () => {
+    const status = { floorPlanId, sourceRevision: 1, recognitionEnabled: true };
+    transport
+      .mockResolvedValueOnce({ ...status, state: "NOT_REQUESTED" })
+      .mockResolvedValueOnce({ ...status, state: "DRAFT", jobSourceRevision: 1, attempts: 1, error: null })
+      .mockResolvedValueOnce(modelPayload);
+    openFloorPlan("admin");
+
+    await screen.findByText("3D generation has not been requested.", undefined, { timeout: 3000 });
+    fireEvent.click(screen.getByRole("button", { name: "Generate 3D Model" }));
+    expect(await screen.findByText("Manual review required.")).toBeVisible();
+    expect(transport.mock.calls.map(([path]) => path)).toEqual(
+      ["/status", "/generations", "/draft"].map((suffix) => modelPath + suffix),
+    );
+    expect(transport.mock.calls[1][1]).toMatchObject({ method: "POST", handle403Redirect: false });
+    expect(transport.mock.calls[1][1]).not.toHaveProperty("body");
+  });
+
+  it("only loads published geometry from the user floor-plan page", async () => {
+    transport.mockResolvedValueOnce(modelPayload);
+    openFloorPlan("published");
+
+    expect(await screen.findByRole("img", { name: "Floor plan" })).toBeVisible();
+    const openModel = screen.getByRole("button", { name: "3D Model" });
+    await waitFor(() => expect(openModel).toBeEnabled());
+    fireEvent.click(openModel);
+    expect(await screen.findByText(/Uncalibrated scale/)).toBeVisible();
+    expect(transport.mock.calls.map(([path]) => path)).toEqual([modelPath + "/published"]);
+    expect(screen.queryByRole("button", { name: /draft|generation/i })).toBeNull();
+  });
+
+  it("preserves the user 2D view if the published model is missing", async () => {
+    transport.mockRejectedValueOnce({ status: 404 });
+    openFloorPlan("published");
+
+    expect(await screen.findByText(/No published 3D model is available/)).toBeVisible();
+    expect(screen.getByRole("img", { name: "Floor plan" })).toBeVisible();
+    expect(transport.mock.calls.map(([path]) => path)).toEqual([modelPath + "/published"]);
+  });
+
+  it("shows disabled recognition without offering generation", async () => {
+    transport.mockResolvedValueOnce({ floorPlanId, sourceRevision: 1, recognitionEnabled: false, state: "NOT_REQUESTED" });
+    openFloorPlan("admin");
+
+    expect(await screen.findByText(/recognition is disabled/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Generate 3D Model" })).toBeNull();
+    expect(transport.mock.calls.map(([path]) => path)).toEqual([modelPath + "/status"]);
+  });
+});
