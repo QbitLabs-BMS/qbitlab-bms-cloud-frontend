@@ -76,7 +76,7 @@ html {
 }
 
 body {
-  min-height: 100vh;
+  min-height: 100dvh;
   margin: 0;
   color: var(--bms-text-main);
   background:
@@ -350,9 +350,59 @@ button:disabled {
   padding: 1rem;
 }
 
+.bms-topbar {
+  --bms-topbar-padding: 0.75rem;
+  padding-inline: var(--bms-topbar-padding);
+}
+
+.bms-topbar-button {
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  height: 2.5rem;
+  min-width: 2.5rem;
+  padding: 0 0.5rem;
+}
+
+.bms-topbar-button:focus-visible {
+  outline: 2px solid #67e8f9;
+  outline-offset: 2px;
+}
+
+.bms-topbar-popover {
+  position: absolute;
+  inset-inline-end: var(--bms-topbar-padding);
+  top: calc(100% + 0.5rem);
+  max-width: calc(100vw - 2 * var(--bms-topbar-padding));
+  max-height: max(0px, calc(100dvh - 5rem));
+  overscroll-behavior: contain;
+}
+
+.bms-viewport-dialog {
+  width: 100%;
+  min-width: 0;
+  max-height: calc(100dvh - 2rem);
+}
+
+@media (min-width: 640px) {
+  .bms-topbar-popover {
+    inset-inline-end: 0;
+  }
+}
+
+@media (max-width: 479px) {
+  .bms-dashboard-shell {
+    padding: 0.75rem;
+  }
+}
+
 @media (min-width: 768px) {
   .bms-dashboard-shell {
     padding: 1.5rem;
+  }
+
+  .bms-topbar {
+    --bms-topbar-padding: 1.5rem;
   }
 }
 

@@ -271,16 +271,16 @@ function ScopedSiteHvacDetails({ tenantId, siteId }: { tenantId?: string; siteId
         {/* ================= Hero ================= */}
 
         <ViewportReveal delay={0.05}>
-          <div className="w-full min-w-0 overflow-hidden rounded-3xl border border-white/10 bg-[linear-gradient(135deg,rgba(2,6,23,0.96),rgba(15,23,42,0.94),rgba(30,41,59,0.94))] p-6 text-white shadow-[0_12px_40px_rgba(0,0,0,0.28)] backdrop-blur-xl">
-            <div className="flex min-w-0 flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
+          <div className="w-full min-w-0 overflow-hidden rounded-3xl border border-white/10 bg-[linear-gradient(135deg,rgba(2,6,23,0.96),rgba(15,23,42,0.94),rgba(30,41,59,0.94))] p-4 text-white shadow-[0_12px_40px_rgba(0,0,0,0.28)] backdrop-blur-xl sm:p-6">
+            <div className="flex min-w-0 flex-wrap items-end justify-between gap-5">
 
-              <div className="min-w-0">
+              <div className="min-w-0 flex-[1_1_24rem] [overflow-wrap:anywhere]">
                 <div className="flex items-center gap-2 text-sm font-semibold uppercase tracking-[0.2em] text-blue-300">
                   <Sparkles className="h-4 w-4 shrink-0" />
                   {historyView ? "HVAC History" : "Live HVAC Monitoring"}
                 </div>
 
-                <h1 className="mt-3 flex items-center gap-3 text-3xl font-bold">
+                <h1 className="mt-3 flex items-center gap-3 text-2xl font-bold sm:text-3xl">
                   <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-white/5 text-cyan-300">
                     <Fan className="h-6 w-6" />
                   </span>
@@ -292,24 +292,21 @@ function ScopedSiteHvacDetails({ tenantId, siteId }: { tenantId?: string; siteId
                   {siteName} · Site HVAC details
                 </p>
 
-                <p className="mt-3 break-all text-xs text-slate-500">
-                  Tenant:{" "}
-                  <span className="text-slate-300">
-                    {tenantId}
-                  </span>
-
-                  <span className="mx-2">•</span>
-
-                  Site:{" "}
-                  <span className="text-slate-300">
-                    {siteId}
-                  </span>
-                </p>
+                <dl className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs">
+                  <div className="flex min-w-0 flex-wrap gap-x-1">
+                    <dt className="text-slate-400">Tenant:</dt>
+                    <dd className="min-w-0 text-slate-300">{tenantId}</dd>
+                  </div>
+                  <div className="flex min-w-0 flex-wrap gap-x-1">
+                    <dt className="text-slate-400">Site:</dt>
+                    <dd className="min-w-0 text-slate-300">{siteId}</dd>
+                  </div>
+                </dl>
               </div>
 
               {/* ================= Site Actions ================= */}
 
-              <div className="flex shrink-0 flex-wrap items-center gap-3">
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
 
                 {canManageEdgeController && (
                   <button
@@ -319,7 +316,7 @@ function ScopedSiteHvacDetails({ tenantId, siteId }: { tenantId?: string; siteId
                         `/admin/tenants/${tenantId}/sites/${siteId}/edge-controller`
                       )
                     }
-                    className="rounded-2xl border border-cyan-300/20 bg-cyan-300/10 px-4 py-2.5 text-sm font-medium text-cyan-100 transition hover:bg-cyan-300/20"
+                    className="min-h-11 rounded-2xl border border-cyan-300/20 bg-cyan-300/10 px-4 py-2.5 text-sm font-medium text-cyan-100 transition hover:bg-cyan-300/20"
                   >
                     Edge Controller
                   </button>
@@ -333,7 +330,7 @@ function ScopedSiteHvacDetails({ tenantId, siteId }: { tenantId?: string; siteId
                       `/admin/tenants/${tenantId}/sites/${siteId}/reports/command-audit`
                     )
                   }
-                  className="rounded-2xl border border-amber-300/20 bg-amber-400/10 px-4 py-2.5 text-sm font-medium text-amber-100 transition hover:bg-amber-400/20"
+                  className="min-h-11 rounded-2xl border border-amber-300/20 bg-amber-400/10 px-4 py-2.5 text-sm font-medium text-amber-100 transition hover:bg-amber-400/20"
                 >
                   Command Audit
                 </button>
@@ -347,14 +344,14 @@ function ScopedSiteHvacDetails({ tenantId, siteId }: { tenantId?: string; siteId
                         `/tenants/${tenantId}/sites/${siteId}/continuous-commissioning`
                       )
                     }
-                    className="inline-flex items-center gap-2 rounded-2xl border border-violet-300/20 bg-violet-400/10 px-4 py-2.5 text-sm font-medium text-violet-100 transition hover:bg-violet-400/20"
+                    className="inline-flex min-h-11 items-center gap-2 rounded-2xl border border-violet-300/20 bg-violet-400/10 px-4 py-2.5 text-sm font-medium text-violet-100 transition hover:bg-violet-400/20"
                   >
-                    <Activity className="h-4 w-4" />
+                    <Activity className="h-4 w-4 shrink-0" />
                     Continuous Commissioning
                   </button>
                 )}
 
-                <div className="rounded-2xl border border-cyan-400/20 bg-cyan-500/10 px-4 py-2.5 text-sm font-medium text-cyan-300">
+                <div className="flex min-h-11 items-center rounded-2xl border border-cyan-400/20 bg-cyan-500/10 px-4 py-2.5 text-sm font-medium text-cyan-300">
                   {historyView ? "Historical equipment" : "Real-time telemetry view"}
                 </div>
               </div>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   AlertTriangle,
@@ -147,6 +147,8 @@ function removeNotificationFromSummary(
 
 export default function DashboardNotificationIcons() {
   const navigate = useNavigate();
+  const menuId = useId();
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   const wrapperRef =
     useRef<HTMLDivElement | null>(
@@ -304,6 +306,11 @@ export default function DashboardNotificationIcons() {
       ? data?.alarms ?? []
       : data?.messages ?? [];
 
+  function closeMenu() {
+    setActiveMenu(null);
+    triggerRef.current?.focus();
+  }
+
 
   // ============= Open Notification =============
 
@@ -357,13 +364,10 @@ export default function DashboardNotificationIcons() {
   return (
     <div
       ref={wrapperRef}
-      className="
-        relative
-        z-9999
-        flex
-        items-center
-        gap-2
-      "
+      className="flex items-center gap-2 sm:relative"
+      onKeyDown={event => {
+        if (event.key === "Escape" && activeMenu) closeMenu();
+      }}
     >
 
       {/* ================= Failure Alarms Button ================= */}
@@ -371,13 +375,17 @@ export default function DashboardNotificationIcons() {
       <BmsButton
         type="button"
         title="Failure alarms"
+        aria-label="Failure alarms"
+        aria-expanded={activeMenu === "ALARMS"}
+        aria-controls={activeMenu === "ALARMS" ? menuId : undefined}
         variant={
           alarmCount > 0
             ? "danger"
             : "ghost"
         }
         size="sm"
-        onClick={() => {
+        onClick={event => {
+          triggerRef.current = event.currentTarget;
           setActiveMenu(
             activeMenu === "ALARMS"
               ? null
@@ -387,7 +395,7 @@ export default function DashboardNotificationIcons() {
           void loadNotifications();
         }}
         className={[
-          "relative min-h-0 px-3 py-2",
+          "bms-topbar-button relative",
 
           alarmCount > 0
             ? [
@@ -424,13 +432,17 @@ export default function DashboardNotificationIcons() {
       <BmsButton
         type="button"
         title="Messages"
+        aria-label="Messages"
+        aria-expanded={activeMenu === "MESSAGES"}
+        aria-controls={activeMenu === "MESSAGES" ? menuId : undefined}
         variant={
           messageCount > 0
             ? "primary"
             : "ghost"
         }
         size="sm"
-        onClick={() => {
+        onClick={event => {
+          triggerRef.current = event.currentTarget;
           setActiveMenu(
             activeMenu === "MESSAGES"
               ? null
@@ -440,7 +452,7 @@ export default function DashboardNotificationIcons() {
           void loadNotifications();
         }}
         className={[
-          "relative min-h-0 px-3 py-2",
+          "bms-topbar-button relative",
 
           messageCount > 0
             ? [
@@ -476,12 +488,13 @@ export default function DashboardNotificationIcons() {
 
       {activeMenu && (
         <div
+          id={menuId}
           className="
-            absolute
-            right-0
-            top-12
+            bms-topbar-popover
             z-9999
+            flex
             w-90
+            flex-col
             overflow-hidden
             rounded-3xl
             border
@@ -499,6 +512,7 @@ export default function DashboardNotificationIcons() {
           <div
             className="
               flex
+              shrink-0
               items-center
               justify-between
               border-b
@@ -538,9 +552,7 @@ export default function DashboardNotificationIcons() {
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() =>
-                setActiveMenu(null)
-              }
+              onClick={closeMenu}
               className="
                 min-h-0
                 rounded-xl
@@ -563,7 +575,10 @@ export default function DashboardNotificationIcons() {
           <div
             className="
               max-h-105
+              min-h-0
               overflow-y-auto
+              overscroll-contain
+              [overflow-wrap:anywhere]
               bg-slate-950
               p-3
             "

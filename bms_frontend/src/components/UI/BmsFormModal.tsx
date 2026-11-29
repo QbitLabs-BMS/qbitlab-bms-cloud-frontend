@@ -1,7 +1,42 @@
 import { AnimatePresence, motion, useDragControls } from "framer-motion";
-import type { ReactNode } from "react";
+import { useRef, type PointerEvent, type ReactNode } from "react";
 import { Sparkles, X } from "lucide-react";
 import { BmsButton } from "./BmsButton";
+
+export function useViewportDialogDrag() {
+  const controls = useDragControls();
+  const bounds = useRef<HTMLDivElement>(null);
+
+  function measureConstraints() {
+    const container = bounds.current;
+    const panel = container?.firstElementChild;
+    if (!container || !(panel instanceof HTMLElement)) return;
+
+    // The panel is centered in the padded viewport before its drag transform.
+    const horizontal = Math.max(0, (container.clientWidth - panel.offsetWidth) / 2);
+    const vertical = Math.max(0, (container.clientHeight - panel.offsetHeight) / 2);
+    return { left: -horizontal, right: horizontal, top: -vertical, bottom: vertical };
+  }
+
+  function startDrag(event: PointerEvent<HTMLDivElement>) {
+    const space = measureConstraints();
+    // Viewport-filling dialogs need their full bounds for scrolling and focus.
+    if (space && space.right > 0 && space.bottom > 0) controls.start(event);
+  }
+
+  return {
+    bounds,
+    startDrag,
+    dragProps: {
+      dragControls: controls,
+      dragConstraints: bounds,
+      dragElastic: 0,
+      dragListener: false,
+      dragMomentum: false,
+      onMeasureDragConstraints: measureConstraints,
+    },
+  };
+}
 
 type BmsFormModalProps = {
   open: boolean;
@@ -33,7 +68,7 @@ export function BmsFormModal({
   constrainToViewport = false,
   onClose,
 }: BmsFormModalProps) {
-  const dragControls = useDragControls();
+  const { bounds, startDrag, dragProps } = useViewportDialogDrag();
 
   const handleClose = () => {
     if (saving) return;
@@ -45,6 +80,7 @@ export function BmsFormModal({
       {open && (
         <motion.div
           className="fixed inset-0 z-50"
+          layoutRoot
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -57,11 +93,11 @@ export function BmsFormModal({
             exit={{ opacity: 0 }}
           />
 
-          <div className="absolute inset-0 flex items-center justify-center p-4">
+          <div ref={bounds} className="pointer-events-none absolute inset-4 flex items-center justify-center">
             <motion.div
               className={[
-                "relative w-[94vw] overflow-hidden rounded-3xl",
-                constrainToViewport ? "flex max-h-[calc(100dvh-2rem)] min-w-0 flex-col" : "",
+                "bms-viewport-dialog pointer-events-auto relative rounded-3xl",
+                constrainToViewport ? "flex flex-col overflow-hidden" : "overflow-x-hidden overflow-y-auto overscroll-contain",
                 "border border-cyan-300/15",
                 "bg-[linear-gradient(145deg,rgba(20,31,54,0.96),rgba(15,23,42,0.94)_48%,rgba(49,46,129,0.42))]",
                 "shadow-[0_28px_90px_rgba(0,0,0,0.52),inset_0_1px_0_rgba(255,255,255,0.05)]",
@@ -74,9 +110,7 @@ export function BmsFormModal({
               transition={{ duration: 0.2, ease: "easeOut" }}
               onClick={(event) => event.stopPropagation()}
               drag={!constrainToViewport}
-              dragControls={dragControls}
-              dragListener={false}
-              dragMomentum={false}
+              {...dragProps}
             >
               <div className="pointer-events-none absolute inset-x-5 top-0 h-px bg-linear-to-r from-transparent via-cyan-300/45 to-transparent" />
               <div className="pointer-events-none absolute -right-12 -top-12 h-40 w-40 rounded-full bg-cyan-400/12 blur-3xl" />
@@ -84,18 +118,18 @@ export function BmsFormModal({
               <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_right,rgba(56,189,248,0.12),transparent_30%),radial-gradient(circle_at_bottom_left,rgba(129,140,248,0.12),transparent_28%)]" />
 
               <div
-                className={`relative select-none border-b border-cyan-300/15 px-6 py-5 ${constrainToViewport ? "max-h-[35dvh] shrink-0 overflow-y-auto break-words" : "cursor-move"}`}
-                onPointerDown={constrainToViewport ? undefined : (event) => dragControls.start(event)}
+                className={`relative select-none border-b border-cyan-300/15 px-4 py-4 sm:px-6 sm:py-5 ${constrainToViewport ? "max-h-[35dvh] shrink-0 overflow-y-auto" : "sm:cursor-move"}`}
+                onPointerDown={constrainToViewport ? undefined : startDrag}
               >
                 <div className="flex items-start justify-between gap-4">
-                  <div className="flex items-start gap-4">
+                  <div className="flex min-w-0 items-start gap-2 sm:gap-4">
                     {icon && (
-                      <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-300/15 bg-slate-900/55 text-cyan-200 shadow-lg shadow-cyan-950/20">
+                      <div className="flex size-9 shrink-0 items-center justify-center rounded-2xl border border-cyan-300/15 bg-slate-900/55 text-cyan-200 shadow-lg shadow-cyan-950/20 sm:size-12">
                         {icon}
                       </div>
                     )}
 
-                    <div>
+                    <div className="min-w-0 [overflow-wrap:anywhere]">
                       <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.22em] text-cyan-300">
                         <Sparkles className="h-4 w-4" />
                         {eyebrow}
@@ -127,12 +161,12 @@ export function BmsFormModal({
                 </div>
               </div>
 
-              <div className={constrainToViewport ? "relative min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-5" : "relative px-6 py-5"}>
+              <div className={`relative px-4 py-4 sm:px-6 sm:py-5 ${constrainToViewport ? "min-h-0 flex-1 overflow-y-auto overscroll-contain" : ""}`}>
                 {children}
                 {!constrainToViewport && footer && <div className="mt-6">{footer}</div>}
               </div>
               {constrainToViewport && footer && (
-                <div className="relative shrink-0 border-t border-cyan-300/15 bg-slate-900 px-6 py-4">{footer}</div>
+                <div className="relative shrink-0 border-t border-cyan-300/15 bg-slate-900 px-4 py-4 sm:px-6">{footer}</div>
               )}
             </motion.div>
           </div>

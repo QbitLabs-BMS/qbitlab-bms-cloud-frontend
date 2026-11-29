@@ -1,6 +1,6 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { navItems, type NavItem } from "./nav.config";
 import { useLocation, NavLink } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
@@ -31,6 +31,7 @@ type SidebarNodeProps = {
   openGroups: Record<string, boolean>;
   toggleGroup: (key: string) => void;
   parentKey?: string;
+  onNavigate?: () => void;
 };
 
 function SidebarNode({
@@ -40,7 +41,9 @@ function SidebarNode({
   openGroups,
   toggleGroup,
   parentKey = "",
+  onNavigate,
 }: SidebarNodeProps) {
+  const groupId = useId();
   const key = parentKey ? `${parentKey}-${item.label}` : item.label;
   const active = isItemActive(pathname, item);
 
@@ -50,6 +53,10 @@ function SidebarNode({
     return (
       <NavLink
         to={item.path}
+        onClick={event => {
+          if (!event.defaultPrevented && event.button === 0 && !event.metaKey &&
+              !event.ctrlKey && !event.shiftKey && !event.altKey) onNavigate?.();
+        }}
         className={({ isActive }: any) =>
             cn(
             "flex items-center gap-3 rounded-md py-2 text-sm transition-colors",
@@ -76,7 +83,7 @@ function SidebarNode({
 
   if (isGroup(item)) {
     const GroupIcon = item.icon;
-    const open = openGroups[key];
+    const open = Boolean(openGroups[key]);
 
     return (
       <div className="select-none">
@@ -91,7 +98,7 @@ function SidebarNode({
                 active ? "bg-slate-900 text-white" : "text-slate-200"
             )}
           aria-expanded={open}
-          aria-controls={`group-${key}`}
+          aria-controls={groupId}
         >
           <span className="flex items-center gap-3">
             <GroupIcon className={cn(
@@ -115,7 +122,7 @@ function SidebarNode({
         <AnimatePresence initial={false}>
           {open && (
             <motion.div
-              id={`group-${key}`}
+              id={groupId}
               initial={{ height: 0, opacity: 0 }}
               animate={{ height: "auto", opacity: 1 }}
               exit={{ height: 0, opacity: 0 }}
@@ -139,7 +146,7 @@ function SidebarNode({
                     openGroups={openGroups}
                     toggleGroup={toggleGroup}
                     parentKey={key}
-                    
+                    onNavigate={onNavigate}
                   />
                 ))}
               </div>
@@ -153,7 +160,12 @@ function SidebarNode({
   return null;
 }
 
-export default function Sidebar() {
+type SidebarProps = {
+  headerAction?: ReactNode;
+  onNavigate?: () => void;
+};
+
+export default function Sidebar({ headerAction, onNavigate }: SidebarProps) {
   const { pathname } = useLocation();
 
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
@@ -187,12 +199,13 @@ export default function Sidebar() {
   };
 
   return (
-    <aside className="relative h-screen w-64 min-w-64 max-w-64 shrink-0 flex-none overflow-hidden bg-slate-950 text-slate-100 border-r border-slate-800">
-      <div className="whitespace-nowrap px-5 py-4 text-xl font-semibold">
-        QbitLab BMS
+    <aside className="flex h-full min-w-0 flex-col overflow-hidden border-r border-slate-800 bg-slate-950 text-slate-100">
+      <div className="flex shrink-0 items-center justify-between gap-2 px-5 py-4 text-xl font-semibold">
+        <span>QbitLab BMS</span>
+        {headerAction}
       </div>
 
-      <nav className="px-3 py-2 space-y-1">
+      <nav aria-label="Main navigation" className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain px-3 py-2">
         {navItems.map((item) => (
           <SidebarNode
             key={item.label}
@@ -200,11 +213,12 @@ export default function Sidebar() {
             pathname={pathname}
             openGroups={openGroups}
             toggleGroup={toggleGroup}
+            onNavigate={onNavigate}
           />
         ))}
       </nav>
 
-      <div className="absolute bottom-0 left-0 right-0 px-5 py-3 text-xs text-slate-500">
+      <div className="shrink-0 px-5 py-3 text-xs text-slate-500">
         @ 2026 QbitLab. All rights reserved.
       </div>
     </aside>

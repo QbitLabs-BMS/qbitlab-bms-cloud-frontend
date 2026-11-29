@@ -561,15 +561,15 @@ const handleSubmit = async (e: React.FormEvent) => {
   const fullName = `${form.firstName ?? ""} ${form.lastName ?? ""}`.trim();
 
   return (
-    <div className="grid gap-6 xl:grid-cols-[0.85fr_1.4fr]">
+    <div className="grid min-w-0 grid-cols-1 gap-6 xl:grid-cols-[minmax(0,0.85fr)_minmax(0,1.4fr)]">
       <motion.div
         initial={{ opacity: 0, y: 18 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.35 }}
-        className="rounded-3xl border border-white/15 bg-white/10 p-5 shadow-2xl backdrop-blur-xl"
+        className="min-w-0 rounded-3xl border border-white/15 bg-white/10 p-4 shadow-2xl backdrop-blur-xl sm:p-5"
       >
         <div className="mb-5 flex items-start justify-between gap-4">
-          <div>
+          <div className="min-w-0 [overflow-wrap:anywhere]">
             <p className="text-sm uppercase tracking-[0.28em] text-cyan-200/80">
               User Management
             </p>
@@ -584,7 +584,7 @@ const handleSubmit = async (e: React.FormEvent) => {
           <button
             type="button"
             onClick={loadUsers}
-            className="rounded-2xl border border-white/10 bg-white/5 p-3 text-slate-200 transition hover:bg-white/10"
+            className="shrink-0 rounded-2xl border border-white/10 bg-white/5 p-3 text-slate-200 transition hover:bg-white/10"
           >
             <RefreshCw size={16} />
           </button>
@@ -602,7 +602,7 @@ const handleSubmit = async (e: React.FormEvent) => {
             value={userSearch}
             onChange={(e) => setUserSearch(e.target.value)}
             placeholder="Search user..."
-            className="w-full bg-transparent text-sm text-white placeholder:text-slate-500 outline-none"
+            className="min-w-0 w-full bg-transparent text-sm text-white placeholder:text-slate-500 outline-none"
           />
         </div>
 
@@ -670,7 +670,7 @@ const handleSubmit = async (e: React.FormEvent) => {
         initial={{ opacity: 0, y: 18 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.35, delay: 0.05 }}
-        className="relative overflow-hidden rounded-3xl border border-white/15 bg-white/10 p-6 shadow-2xl backdrop-blur-xl"
+        className="relative min-w-0 overflow-hidden rounded-3xl border border-white/15 bg-white/10 p-4 shadow-2xl backdrop-blur-xl sm:p-6"
       >
         <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_right,rgba(59,130,246,0.18),transparent_28%),radial-gradient(circle_at_bottom_left,rgba(16,185,129,0.12),transparent_22%)]" />
 
@@ -726,7 +726,7 @@ const handleSubmit = async (e: React.FormEvent) => {
 
               <div className="mb-6 rounded-3xl border border-white/10 bg-slate-950/20 p-5">
                 <div className="flex items-start justify-between gap-4">
-                  <div>
+                  <div className="min-w-0 [overflow-wrap:anywhere]">
                     <p className="text-xs uppercase tracking-[0.25em] text-slate-400">
                       Editing
                     </p>
@@ -736,13 +736,13 @@ const handleSubmit = async (e: React.FormEvent) => {
                     <p className="mt-1 text-sm text-slate-300">{form.email}</p>
                   </div>
 
-                  <div className="rounded-2xl border border-white/10 bg-white/10 p-3 text-cyan-100">
+                  <div className="shrink-0 rounded-2xl border border-white/10 bg-white/10 p-3 text-cyan-100">
                     <User2 size={22} />
                   </div>
                 </div>
               </div>
 
-              <div className="grid gap-5 md:grid-cols-2">
+              <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
                 <Field
                   label="Username"
                   icon={<User2 size={16} />}

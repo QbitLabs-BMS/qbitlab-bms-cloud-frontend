@@ -457,7 +457,7 @@ export default function EnergyMeterPointMappingPage() {
 
   return (
     <PageShell>
-      <main className="relative z-10 pb-12">
+      <main className="relative z-10 min-w-0 pb-12">
         <div className="mb-5">
         <BackButton label="Back to Energy Mapping" onClick={() => navigate(`/admin/tenants/${resolvedTenantId}/sites/${resolvedSiteId}/energy/mapping`)} />
       </div>
@@ -565,7 +565,7 @@ export default function EnergyMeterPointMappingPage() {
         </section>
 
         <section className="mt-6 rounded-3xl border border-white/10 bg-white/6 p-5 shadow-2xl shadow-cyan-500/10 backdrop-blur-2xl">
-          <div className="grid gap-4 md:grid-cols-4">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
             <Field label="Meter Name">
               <input
                 value={form.meterName}
@@ -606,7 +606,7 @@ export default function EnergyMeterPointMappingPage() {
             </label>
           </div>
 
-          <div className="mt-5 grid gap-4 md:grid-cols-2">
+          <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2">
             <Field label="Baseline Power kW">
               <input
                 type="number"
@@ -741,7 +741,7 @@ export default function EnergyMeterPointMappingPage() {
 function PageShell({ children }: { children: ReactNode }) {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      <div className="pointer-events-none fixed inset-0">
+      <div className="pointer-events-none fixed inset-0 overflow-hidden">
         <div className="absolute left-[-10%] top-[-10%] h-80 w-80 rounded-full bg-cyan-500/20 blur-3xl" />
         <div className="absolute right-[-10%] top-[20%] h-96 w-96 rounded-full bg-violet-500/20 blur-3xl" />
         <div className="absolute bottom-[-15%] left-[25%] h-96 w-96 rounded-full bg-emerald-500/10 blur-3xl" />

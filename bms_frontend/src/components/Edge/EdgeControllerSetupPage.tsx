@@ -243,14 +243,14 @@ export default function EdgeControllerSetupPage() {
   }
 
   return (
-    <div className="bms-dashboard-bg min-h-screen px-5 py-6 text-slate-100 md:px-8">
+    <div className="bms-dashboard-bg min-h-screen py-4 text-slate-100 sm:px-5 md:px-8 md:py-6">
       <div className="pointer-events-none fixed inset-0 overflow-hidden">
         <div className="absolute left-[-10%] top-[-10%] h-80 w-80 rounded-full bg-cyan-500/20 blur-3xl" />
         <div className="absolute right-[-10%] top-[20%] h-96 w-96 rounded-full bg-violet-500/20 blur-3xl" />
         <div className="absolute bottom-[-15%] left-[25%] h-96 w-96 rounded-full bg-emerald-500/10 blur-3xl" />
       </div>
 
-      <main className="bms-dashboard-shell relative z-10 mx-auto max-w-6xl">
+      <main className="relative z-10 mx-auto min-w-0 max-w-6xl sm:px-4 md:px-6">
         <BmsButton
           type="button"
           variant="ghost"
@@ -262,10 +262,10 @@ export default function EdgeControllerSetupPage() {
         </BmsButton>
 
         <BmsCard variant="section" className="p-6">
-          <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
-            <div>
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="min-w-0 flex-[1_1_20rem]">
               <div className="flex items-center gap-3">
-                <div className="rounded-2xl border border-cyan-300/20 bg-cyan-300/10 p-3 text-cyan-100">
+                <div className="shrink-0 rounded-2xl border border-cyan-300/20 bg-cyan-300/10 p-3 text-cyan-100">
                   <Cpu className="h-6 w-6" />
                 </div>
 
@@ -286,13 +286,13 @@ export default function EdgeControllerSetupPage() {
               </p>
             </div>
 
-            <div className="rounded-2xl border border-white/10 bg-slate-950/50 px-4 py-3 text-xs text-slate-400">
+            <div className="min-w-0 max-w-full rounded-2xl border border-white/10 bg-slate-950/50 px-4 py-3 text-xs text-slate-400 [overflow-wrap:anywhere]">
               <p>Tenant ID</p>
-              <p className="mt-1 break-all font-mono text-cyan-100">
+              <p className="mt-1 font-mono text-cyan-100">
                 {tenantId}
               </p>
               <p className="mt-3">Site ID</p>
-              <p className="mt-1 break-all font-mono text-cyan-100">{siteId}</p>
+              <p className="mt-1 font-mono text-cyan-100">{siteId}</p>
             </div>
           </div>
         </BmsCard>
@@ -650,9 +650,9 @@ function ExistingEdgePanel({
 }) {
   return (
     <div>
-      <div className="mb-5 flex items-start justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <div className="rounded-2xl border border-emerald-300/20 bg-emerald-500/10 p-3 text-emerald-100">
+      <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 items-start gap-3">
+          <div className="shrink-0 rounded-2xl border border-emerald-300/20 bg-emerald-500/10 p-3 text-emerald-100">
             <ShieldCheck className="h-5 w-5" />
           </div>
 

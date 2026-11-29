@@ -1,7 +1,7 @@
 import BackButton from "@/components/common/BackButton";
 import { sitesParent } from "@/utils/siteNavigation";
 /* eslint-disable @typescript-eslint/no-unused-vars */
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   Fan,
@@ -260,13 +260,13 @@ export default function UserViewFloorPlan() {
             </div>
           </div>
 
-          <label className="flex flex-wrap items-center gap-3 text-sm font-medium text-slate-300">
+          <label className="flex min-w-0 max-w-full flex-wrap items-center gap-3 text-sm font-medium text-slate-300">
             Floor Plan
 
             <BmsSelect
               value={selectedFloorPlanId}
               onChange={(event) => void handleFloorPlanChange(event.target.value)}
-              className="min-w-56"
+              wrapperClassName="min-w-0 max-w-full sm:w-56"
             >
               {floorPlans.map((plan) => {
                 const planId = plan.floorPlanId ?? plan.id ?? "";
@@ -288,7 +288,7 @@ export default function UserViewFloorPlan() {
 
       <BmsCard variant="section" className="p-4">
         <div
-          className="relative overflow-hidden rounded-3xl border border-white/10 bg-slate-950/40"
+          className="relative overflow-clip rounded-3xl border border-white/10 bg-slate-950/40"
           style={{ minHeight: 600 }}
         >
           {imageLoadError ? (
@@ -320,24 +320,21 @@ export default function UserViewFloorPlan() {
                 hvac?.name ??
                 placement.itemName ??
                 "Unnamed HVAC";
+              const detailsAboveMarker = placement.y > 50;
+              const detailsOffset = `calc(${detailsAboveMarker ? 100 - placement.y : placement.y}% + 2.5rem)`;
 
               return (
-                <div
-                  key={placement.itemId}
-                  className="absolute"
-                  style={{
-                    left: `${placement.x}%`,
-                    top: `${placement.y}%`,
-                    transform: "translate(-50%, -50%)",
-                  }}
-                  onMouseEnter={() => setHoveredItemId(placement.itemId)}
-                  onMouseLeave={() =>
-                    setHoveredItemId((previous) =>
-                      previous === placement.itemId ? null : previous
-                    )
-                  }
-                >
-                  <div className="relative">
+                <Fragment key={placement.itemId}>
+                  <div
+                    className="absolute -translate-x-1/2 -translate-y-1/2"
+                    style={{ left: `${placement.x}%`, top: `${placement.y}%` }}
+                    onMouseEnter={() => setHoveredItemId(placement.itemId)}
+                    onMouseLeave={() =>
+                      setHoveredItemId((previous) =>
+                        previous === placement.itemId ? null : previous
+                      )
+                    }
+                  >
                     <div
                       className={`flex min-w-35 items-center gap-2 rounded-2xl border px-3 py-2.5 shadow-2xl backdrop-blur-xl transition hover:scale-[1.02] ${
                         failed
@@ -382,92 +379,97 @@ export default function UserViewFloorPlan() {
                         </p>
                       </div>
                     </div>
+                  </div>
 
-                    {hoveredItemId === placement.itemId && hvac && (
-                      <BmsCard
-                        variant="section"
-                        className="absolute left-1/2 top-[calc(100%+10px)] z-20 w-72 -translate-x-1/2 bg-slate-950/95 p-4 text-white shadow-[0_24px_80px_rgba(0,0,0,0.45)]"
-                      >
-                        <div className="mb-3 flex items-center gap-3">
-                          <div
-                            className={`flex h-10 w-10 items-center justify-center rounded-2xl ${
-                              failed
-                                ? "bg-rose-500/10 text-rose-300"
-                                : "bg-cyan-500/10 text-cyan-300"
+                  {hoveredItemId === placement.itemId && hvac && (
+                    <BmsCard
+                      variant="section"
+                      className="pointer-events-none absolute z-20 w-(--floor-details-width) overflow-hidden bg-slate-950/95 p-3 text-white shadow-[0_24px_80px_rgba(0,0,0,0.45)] [--floor-details-width:min(18rem,calc(100%_-_1rem))] [overflow-wrap:anywhere]"
+                      style={{
+                        left: `clamp(0.5rem, calc(${placement.x}% - var(--floor-details-width) / 2), calc(100% - var(--floor-details-width) - 0.5rem))`,
+                        top: detailsAboveMarker ? undefined : detailsOffset,
+                        bottom: detailsAboveMarker ? detailsOffset : undefined,
+                      }}
+                    >
+                      <div className="mb-3 flex items-center gap-3">
+                        <div
+                          className={`flex h-10 w-10 items-center justify-center rounded-2xl ${
+                            failed
+                              ? "bg-rose-500/10 text-rose-300"
+                              : "bg-cyan-500/10 text-cyan-300"
+                          }`}
+                        >
+                          <Fan
+                            className="h-5 w-5 animate-spin"
+                            style={{ animationDuration: "2s" }}
+                          />
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-semibold">
+                            {hvac.hvacName ?? hvac.name ?? "Unnamed HVAC"}
+                          </p>
+
+                          <p className="truncate text-xs text-slate-400">
+                            {hvac.deviceId || "No device ID"}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3 text-sm">
+                        <div>
+                          <p className="text-xs uppercase tracking-wide text-slate-500">
+                            Protocol
+                          </p>
+                          <p className="font-medium text-slate-200">
+                            {hvac.protocol || "-"}
+                          </p>
+                        </div>
+
+                        <div>
+                          <p className="text-xs uppercase tracking-wide text-slate-500">
+                            Unit Type
+                          </p>
+                          <p className="font-medium text-slate-200">
+                            {hvac.unitType || "-"}
+                          </p>
+                        </div>
+
+                        <div>
+                          <p className="text-xs uppercase tracking-wide text-slate-500">
+                            Status
+                          </p>
+                          <p
+                            className={`font-medium ${
+                              failed ? "text-rose-300" : "text-slate-200"
                             }`}
                           >
-                            <Fan
-                              className="h-5 w-5 animate-spin"
-                              style={{ animationDuration: "2s" }}
-                            />
-                          </div>
-
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-sm font-semibold">
-                              {hvac.hvacName ?? hvac.name ?? "Unnamed HVAC"}
-                            </p>
-
-                            <p className="truncate text-xs text-slate-400">
-                              {hvac.deviceId || "No device ID"}
-                            </p>
-                          </div>
+                            {hvac.status || "-"}
+                          </p>
                         </div>
 
-                        <div className="grid grid-cols-2 gap-3 text-sm">
-                          <div>
-                            <p className="text-xs uppercase tracking-wide text-slate-500">
-                              Protocol
-                            </p>
-                            <p className="font-medium text-slate-200">
-                              {hvac.protocol || "-"}
-                            </p>
-                          </div>
-
-                          <div>
-                            <p className="text-xs uppercase tracking-wide text-slate-500">
-                              Unit Type
-                            </p>
-                            <p className="font-medium text-slate-200">
-                              {hvac.unitType || "-"}
-                            </p>
-                          </div>
-
-                          <div>
-                            <p className="text-xs uppercase tracking-wide text-slate-500">
-                              Status
-                            </p>
-                            <p
-                              className={`font-medium ${
-                                failed ? "text-rose-300" : "text-slate-200"
-                              }`}
-                            >
-                              {hvac.status || "-"}
-                            </p>
-                          </div>
-
-                          <div>
-                            <p className="inline-flex items-center gap-1 text-xs uppercase tracking-wide text-slate-500">
-                              <Thermometer className="h-3.5 w-3.5" />
-                              Temperature
-                            </p>
-                            <p className="font-medium text-slate-200">
-                              {formatTemp(hvac.temperature)}
-                            </p>
-                          </div>
-
-                          <div className="col-span-2">
-                            <p className="text-xs uppercase tracking-wide text-slate-500">
-                              Last Seen
-                            </p>
-                            <p className="font-medium text-slate-200">
-                              {formatLastSeen(hvac.lastSeenAt)}
-                            </p>
-                          </div>
+                        <div>
+                          <p className="inline-flex items-center gap-1 text-xs uppercase tracking-wide text-slate-500">
+                            <Thermometer className="h-3.5 w-3.5" />
+                            Temperature
+                          </p>
+                          <p className="font-medium text-slate-200">
+                            {formatTemp(hvac.temperature)}
+                          </p>
                         </div>
-                      </BmsCard>
-                    )}
-                  </div>
-                </div>
+
+                        <div className="col-span-2">
+                          <p className="text-xs uppercase tracking-wide text-slate-500">
+                            Last Seen
+                          </p>
+                          <p className="font-medium text-slate-200">
+                            {formatLastSeen(hvac.lastSeenAt)}
+                          </p>
+                        </div>
+                      </div>
+                    </BmsCard>
+                  )}
+                </Fragment>
               );
             })}
         </div>

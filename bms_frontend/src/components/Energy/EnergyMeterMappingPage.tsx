@@ -237,7 +237,7 @@ export default function EnergyMeterMappingPage() {
 
   return (
     <PageShell>
-      <main className="relative z-10 pb-12">
+      <main className="relative z-10 min-w-0 pb-12">
         <div className="mb-5">
           <BackButton label="Back to Energy Dashboard" onClick={() => navigate(`/admin/tenants/${resolvedTenantId}/sites/${resolvedSiteId}/energy`)} />
     </div>
@@ -339,7 +339,7 @@ export default function EnergyMeterMappingPage() {
           />
         </section>
 
-        <section className="mt-6 grid gap-5 xl:grid-cols-[1.45fr_0.75fr]">
+        <section className="mt-6 grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.45fr)_minmax(0,0.75fr)]">
           <DiscoveredMetersPanel
             meters={discoveredMeters}
             onMap={openMapModal}
@@ -388,7 +388,7 @@ export default function EnergyMeterMappingPage() {
 function PageShell({ children }: { children: ReactNode }) {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      <div className="pointer-events-none fixed inset-0">
+      <div className="pointer-events-none fixed inset-0 overflow-hidden">
         <div className="absolute left-[-10%] top-[-10%] h-80 w-80 rounded-full bg-cyan-500/20 blur-3xl" />
         <div className="absolute right-[-10%] top-[20%] h-96 w-96 rounded-full bg-violet-500/20 blur-3xl" />
         <div className="absolute bottom-[-15%] left-[25%] h-96 w-96 rounded-full bg-emerald-500/10 blur-3xl" />
@@ -816,12 +816,12 @@ function MapMeterModal({
   onSubmit: () => void;
 }) {
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 px-4 backdrop-blur-xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-xl">
       <motion.div
         initial={{ opacity: 0, y: 20, scale: 0.98 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.25 }}
-        className="w-full max-w-3xl rounded-3xl border border-white/10 bg-slate-950/95 p-6 text-slate-100 shadow-2xl shadow-cyan-500/20"
+        className="bms-viewport-dialog max-w-3xl overflow-y-auto overscroll-contain rounded-3xl border border-white/10 bg-slate-950/95 p-4 text-slate-100 shadow-2xl shadow-cyan-500/20 sm:p-6"
       >
         <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
           <div>

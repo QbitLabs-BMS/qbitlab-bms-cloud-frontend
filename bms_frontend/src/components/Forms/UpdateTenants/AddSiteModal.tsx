@@ -1,6 +1,7 @@
+import { useViewportDialogDrag } from "@/components/UI/BmsFormModal";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { BmsApi, type CreateSiteRequest } from "@/api/bms";
-import { AnimatePresence, motion, useDragControls } from "framer-motion";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   Building2,
   MapPin,
@@ -28,7 +29,7 @@ const AddSiteModal: FC<AddSiteModalProps> = ({
   onClose,
   onCreated,
 }) => {
-  const dragControls = useDragControls();
+  const { bounds, startDrag, dragProps } = useViewportDialogDrag();
 
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -129,6 +130,7 @@ const AddSiteModal: FC<AddSiteModalProps> = ({
       {open && (
         <motion.div
           className="fixed inset-0 z-50"
+          layoutRoot
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -141,18 +143,16 @@ const AddSiteModal: FC<AddSiteModalProps> = ({
             exit={{ opacity: 0 }}
           />
 
-          <div className="absolute inset-0 flex items-center justify-center p-4">
+          <div ref={bounds} className="pointer-events-none absolute inset-4 flex items-center justify-center">
             <motion.div
-              className="relative w-[94vw] max-w-2xl overflow-hidden rounded-3xl border border-cyan-300/15 bg-[linear-gradient(145deg,rgba(20,31,54,0.96),rgba(15,23,42,0.94)_48%,rgba(49,46,129,0.42))] shadow-[0_28px_90px_rgba(0,0,0,0.52),inset_0_1px_0_rgba(255,255,255,0.05)] ring-1 ring-white/5 backdrop-blur-2xl"
+              className="bms-viewport-dialog pointer-events-auto relative max-w-2xl overflow-x-hidden overflow-y-auto overscroll-contain rounded-3xl border border-cyan-300/15 bg-[linear-gradient(145deg,rgba(20,31,54,0.96),rgba(15,23,42,0.94)_48%,rgba(49,46,129,0.42))] shadow-[0_28px_90px_rgba(0,0,0,0.52),inset_0_1px_0_rgba(255,255,255,0.05)] ring-1 ring-white/5 backdrop-blur-2xl"
               initial={{ opacity: 0, scale: 0.96, y: 18 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.96, y: 12 }}
               transition={{ duration: 0.2, ease: "easeOut" }}
               onClick={(event) => event.stopPropagation()}
               drag
-              dragControls={dragControls}
-              dragListener={false}
-              dragMomentum={false}
+              {...dragProps}
             >
               <div className="pointer-events-none absolute inset-x-5 top-0 h-px bg-linear-to-r from-transparent via-cyan-300/45 to-transparent" />
               <div className="pointer-events-none absolute -right-12 -top-12 h-40 w-40 rounded-full bg-cyan-400/12 blur-3xl" />
@@ -160,16 +160,16 @@ const AddSiteModal: FC<AddSiteModalProps> = ({
               <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_right,rgba(56,189,248,0.12),transparent_30%),radial-gradient(circle_at_bottom_left,rgba(129,140,248,0.12),transparent_28%)]" />
 
               <div
-                className="relative cursor-move select-none border-b border-cyan-300/15 px-6 py-5"
-                onPointerDown={(event) => dragControls.start(event)}
+                className="relative select-none border-b border-cyan-300/15 px-4 py-4 sm:cursor-move sm:px-6 sm:py-5"
+                onPointerDown={startDrag}
               >
                 <div className="flex items-start justify-between gap-4">
-                  <div className="flex items-start gap-4">
-                    <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-300/15 bg-slate-900/55 text-cyan-200 shadow-lg shadow-cyan-950/20">
+                  <div className="flex min-w-0 items-start gap-2 sm:gap-4">
+                    <div className="flex size-9 shrink-0 items-center justify-center rounded-2xl border border-cyan-300/15 sm:size-12 bg-slate-900/55 text-cyan-200 shadow-lg shadow-cyan-950/20">
                       <Building2 className="h-5 w-5" />
                     </div>
 
-                    <div>
+                    <div className="min-w-0 [overflow-wrap:anywhere]">
                       <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.22em] text-cyan-300">
                         <Sparkles className="h-4 w-4" />
                         Add Site
@@ -202,7 +202,7 @@ const AddSiteModal: FC<AddSiteModalProps> = ({
                 </div>
               </div>
 
-              <form onSubmit={handleSubmit} className="relative px-6 py-5">
+              <form onSubmit={handleSubmit} className="relative px-4 py-4 sm:px-6 sm:py-5">
                 {err && (
                   <motion.div
                     initial={{ opacity: 0, y: -5 }}
