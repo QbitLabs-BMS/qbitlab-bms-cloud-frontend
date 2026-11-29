@@ -170,7 +170,7 @@ const AppRoutes: FC = () => {
       <Route
         path="/admin/tenants/query/:tenantId/sites/:siteId/hvacs"
         element={
-          <ProtectedRoute allowedRoles={["ADMIN", "BMS_ADMIN"]}>
+          <ProtectedRoute allowedRoles={["ADMIN", "BMS_ADMIN", "ROOT_ADMIN"]}>
             <HvacsPages />
           </ProtectedRoute>
         }

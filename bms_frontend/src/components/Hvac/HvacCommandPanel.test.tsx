@@ -21,7 +21,7 @@ vi.mock("@stomp/stompjs", () => ({ Client: class {
 const session = vi.hoisted(() => ({ root: true, physicalRole: "" as string, authenticated: true, listeners: new Set<() => void>() }));
 vi.mock("@/keycloak", () => ({ keycloak: { get authenticated() { return session.authenticated; }, hasRealmRole: (role: string) => session.physicalRole ? role === session.physicalRole : session.root }, onSessionLoss: (listener: () => void) => { session.listeners.add(listener); return () => session.listeners.delete(listener); } }));
 vi.mock("@/api/r1Demo", async (original) => ({ ...await original<typeof import("@/api/r1Demo")>(), requestR1State: vi.fn(), createR1DemoCommand: vi.fn() }));
-vi.mock("@/api/bms", () => ({ BmsApi: { getCurrentUser: vi.fn(), listHvacCommands: vi.fn(), createHvacCommand: vi.fn(), createReadableHvacCommand: vi.fn(), approvePhysicalHvacCommand: vi.fn(), getHvacPointMapping: vi.fn() } }));
+vi.mock("@/api/bms", () => ({ BmsApi: { getCurrentUser: vi.fn(), getHvacLifecycle: vi.fn(), getHvacsByTenantSite: vi.fn(), listHvacCommands: vi.fn(), createHvacCommand: vi.fn(), createReadableHvacCommand: vi.fn(), approvePhysicalHvacCommand: vi.fn(), getHvacPointMapping: vi.fn() } }));
 const id = "5172fff5-4857-11f1-98be-9ae775ca2678";
 const activationId = "6172fff5-4857-11f1-98be-9ae775ca2678";
 const state = { edgeControllerId: id, edgeKey: "key", epoch: 2, mode: "DEMO", gateState: "OPEN", activationId };
@@ -29,6 +29,8 @@ const props = { tenantId: "t", siteId: "s", edgeControllerId: id, selectedHvac: 
 beforeEach(() => {
   vi.clearAllMocks(); session.root = true; session.physicalRole = ""; session.authenticated = true;
   vi.mocked(BmsApi.getCurrentUser).mockResolvedValue({ roles: ["ROOT_ADMIN"] } as Awaited<ReturnType<typeof BmsApi.getCurrentUser>>);
+  vi.mocked(BmsApi.getHvacLifecycle).mockResolvedValue({ hvacId: id, tenantId: "t", siteId: "s", lifecycleStatus: "ACTIVE" });
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: id, tenantId: "t", siteId: "s", lifecycleStatus: "ACTIVE" }]);
   vi.mocked(BmsApi.listHvacCommands).mockResolvedValue([]);
   vi.mocked(requestR1State).mockResolvedValue(state);
   vi.mocked(createR1DemoCommand).mockResolvedValue({ commandId: id, activationId, executionDeadlineUtc: "2026-11-07T00:00:00Z", status: "PENDING" });
@@ -693,5 +695,58 @@ describe("physical extended numeric controls", () => {
   });
   it.each(["BACNET", "BACNET_IP"])("offers neither extended numeric command for %s", async protocol => {
     await openPhysical(protocol); expect(screen.queryByRole("button", { name: "Set fan speed" })).toBeNull(); expect(screen.queryByRole("button", { name: "Set vendor point" })).toBeNull();
+  });
+});
+
+describe("asset lifecycle command guard", () => {
+  it.each(["INACTIVE", "DECOMMISSIONED"] as const)("blocks simulator commands for %s equipment", async lifecycleStatus => {
+    vi.mocked(BmsApi.getHvacLifecycle).mockResolvedValue({ hvacId: id, tenantId: "t", siteId: "s", lifecycleStatus });
+    render(<Panel {...props} />);
+    await screen.findByText(new RegExp(`HVAC lifecycle is ${lifecycleStatus}`));
+    for (const name of ["Turn On", "Turn Off", "Send", "Restart HVAC", "Clear Fault"]) {
+      const button = screen.getByRole("button", { name });
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
+    expect(createR1DemoCommand).not.toHaveBeenCalled();
+    expect(BmsApi.createHvacCommand).not.toHaveBeenCalled();
+  });
+
+  it("blocks Simulator submission when a fresh lifecycle check detects deactivation", async () => {
+    await open();
+    vi.mocked(BmsApi.getHvacLifecycle).mockResolvedValue({ hvacId: id, tenantId: "t", siteId: "s", lifecycleStatus: "INACTIVE" });
+    fireEvent.click(screen.getByRole("button", { name: "Turn On" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Turn On" })).toBeDisabled());
+    await waitFor(() => expect(screen.getAllByText(/HVAC lifecycle is INACTIVE/).length).toBeGreaterThan(0));
+    expect(createR1DemoCommand).not.toHaveBeenCalled();
+  });
+
+  it("blocks physical submission when lifecycle changes after preflight", async () => {
+    await openPhysical("MODBUS_RTU", "BMS_ADMIN");
+    vi.mocked(BmsApi.getHvacLifecycle).mockResolvedValue({ hvacId: id, tenantId: "t", siteId: "s", lifecycleStatus: "INACTIVE" });
+    physicalClick();
+    await waitFor(() => expect(screen.getAllByText(/HVAC lifecycle is INACTIVE/).length).toBeGreaterThan(0));
+    expect(preflightPhysicalHvacCommand).toHaveBeenCalledTimes(1);
+    expect(BmsApi.createReadableHvacCommand).not.toHaveBeenCalled();
+  });
+
+  it("blocks approval when lifecycle changes before the approval call", async () => {
+    await openApproval({}, "BMS_ADMIN");
+    vi.mocked(BmsApi.getHvacLifecycle).mockResolvedValue({ hvacId: id, tenantId: "t", siteId: "s", lifecycleStatus: "DECOMMISSIONED" });
+    approveClick();
+    await waitFor(() => expect(screen.getAllByText(/HVAC lifecycle is DECOMMISSIONED/).length).toBeGreaterThan(0));
+    expect(BmsApi.approvePhysicalHvacCommand).not.toHaveBeenCalled();
+  });
+
+  it("shows history without controls for a decommissioned HVAC", async () => {
+    const command = { commandId: id, status: "COMPLETED", tenantId: "t", siteId: "s", hvacId: id,
+      externalDeviceId: "device", protocol: "SIMULATOR", commandType: "SET_ON_OFF" } as const;
+    vi.mocked(BmsApi.listHvacCommands).mockResolvedValue([command, { ...command, hvacId: "another", commandType: "RESTART_HVAC" }]);
+    render(<Panel {...props} historyOnly />);
+    expect(await screen.findByRole("heading", { name: "HVAC Command History" })).toBeVisible();
+    expect(await screen.findByText("SET_ON_OFF")).toBeVisible();
+    expect(screen.queryByText("RESTART_HVAC")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Turn On" })).toBeNull();
+    expect(BmsApi.getHvacLifecycle).not.toHaveBeenCalled();
   });
 });

@@ -189,11 +189,17 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
         );
 
         if (!isCurrent()) return;
-        const mappedRows = Array.isArray(data) ? data.filter(row => (!row.tenantId || row.tenantId === tenantId) && (!row.siteId || row.siteId === siteId)) : [];
+        const mappedRows = Array.isArray(data) ? data.filter(row => row.lifecycleStatus !== "DECOMMISSIONED" && (!row.tenantId || row.tenantId === tenantId) && (!row.siteId || row.siteId === siteId)) : [];
         const mergedRows = mergeMappedRowsWithLiveData(mappedRows);
 
         rowsRef.current = mergedRows;
         setRows(mergedRows);
+        setSelectedHvac((current: HvacSiteDetailsDto | null) => {
+          if (!current) return null;
+          const row = mergedRows.find(candidate => candidate.hvacId === current.hvacId &&
+            resolveExternalDeviceId(candidate) === current.externalDeviceId);
+          return row ? { ...row, externalDeviceId: resolveExternalDeviceId(row) } : null;
+        });
         hasLoadedOnceRef.current = true;
       } catch (err) {
         if (!isCurrent()) return;
@@ -714,6 +720,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                           hvacName: row.hvacName,
                           unitName: row.unitName,
                           protocol: row.protocol ?? null,
+                          lifecycleStatus: row.lifecycleStatus,
                           temperature: row.temperature,
                           setpoint: row.setpoint,
                           onState: row.onState,
@@ -835,7 +842,8 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
           tenantId={tenantId}
           siteId={siteId}
           edgeControllerId={edgeControllerId as string}
-          selectedHvac={selectedHvac}
+          selectedHvac={selectedHvac && (!selectedHvacId || selectedHvac.hvacId === selectedHvacId)
+            ? selectedHvac : null}
         />
       ) : (
         <div className="rounded-3xl border border-amber-400/20 bg-amber-500/10 p-5 text-sm text-amber-200 shadow-[0_12px_40px_rgba(0,0,0,0.20)] backdrop-blur-xl">

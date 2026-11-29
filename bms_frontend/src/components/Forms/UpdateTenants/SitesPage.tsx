@@ -131,7 +131,7 @@ const SitesPage: FC = () => {
             <div>
               <div className="flex items-center gap-2 text-sm font-semibold uppercase tracking-[0.2em] text-cyan-300">
                 <Sparkles className="h-4 w-4" />
-                Site Workspace
+                Sites
               </div>
 
               <h1 className="mt-3 text-3xl font-bold tracking-tight text-slate-100">
@@ -140,7 +140,7 @@ const SitesPage: FC = () => {
 
               <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-400">
                 View tenant sites, manage HVACs, configure mappings, upload
-                floor plans, and maintain AI-ready building operations.
+                floor plans, and maintain building operations.
               </p>
 
               <p className="mt-3 max-w-2xl break-all text-sm text-slate-400">
@@ -188,7 +188,7 @@ const SitesPage: FC = () => {
       )}
 
       {!loading && !error && sites.length > 0 && (
-        <div className="grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-3">
+        <div className="bms-entity-grid">
           {sites.map((site) => {
             const address = formatAddress(site);
 
@@ -198,8 +198,9 @@ const SitesPage: FC = () => {
                 eyebrow="Site"
                 title={site.siteName || "Unnamed Site"}
                 icon={<Building2 className="h-5 w-5" />}
-                statusLabel="Active"
-                status="active"
+                entityId={site.siteId}
+                visibleActionCount={2}
+                primaryActionOnOwnRow
                 meta={
                   <div className="space-y-2">
                     {address && (
@@ -220,22 +221,9 @@ const SitesPage: FC = () => {
                         </span>
                       </p>
                     )}
-
-                    <p>
-                      <span className="text-slate-500">Site ID:</span>{" "}
-                      <span className="break-all text-slate-300">
-                        {site.siteId}
-                      </span>
-                    </p>
                   </div>
                 }
-                helperText="AI-ready site workspace"
                 actions={[
-                  ...(tenantId && site.siteId && hasNavigationRole("ROOT_ADMIN", "ADMIN", "BMS_ADMIN") ? [{
-                    label: <><Cpu className="h-4 w-4" />Edge Controller</>,
-                    variant: "secondary" as const,
-                    onClick: () => nav(`/admin/tenants/${tenantId}/sites/${site.siteId}/edge-controller`),
-                  }] : []),
                   {
                     label: (
                       <>
@@ -249,6 +237,24 @@ const SitesPage: FC = () => {
                         `/admin/tenants/query/${tenantId}/sites/${site.siteId}/hvacs`
                       ),
                   },
+                  {
+                    label: (
+                      <>
+                        <Layers className="h-4 w-4" />
+                        View Plans
+                      </>
+                    ),
+                    variant: "ghost",
+                    onClick: () =>
+                      nav(
+                        `/admin/tenants/${tenantId}/sites/${site.siteId}/floor-plans/view`
+                      ),
+                  },
+                  ...(tenantId && site.siteId && hasNavigationRole("ROOT_ADMIN", "ADMIN", "BMS_ADMIN") ? [{
+                    label: <><Cpu className="h-4 w-4" />Edge Controller</>,
+                    variant: "secondary" as const,
+                    onClick: () => nav(`/admin/tenants/${tenantId}/sites/${site.siteId}/edge-controller`),
+                  }] : []),
                   {
                     label: (
                       <>
@@ -302,19 +308,6 @@ const SitesPage: FC = () => {
                     onClick: () =>
                       nav(
                         `/admin/tenants/${tenantId}/sites/${site.siteId}/floor-plans/upload`
-                      ),
-                  },
-                  {
-                    label: (
-                      <>
-                        <Layers className="h-4 w-4" />
-                        View Floor Plans
-                      </>
-                    ),
-                    variant: "ghost",
-                    onClick: () =>
-                      nav(
-                        `/admin/tenants/${tenantId}/sites/${site.siteId}/floor-plans/view`
                       ),
                   },
                   {

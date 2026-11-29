@@ -16,6 +16,7 @@ import { keycloak, onSessionLoss } from "@/keycloak";
 import { createR1DemoCommand, isDemoOpen } from "@/api/r1Demo";
 import { preflightPhysicalHvacCommand, type PhysicalPreflightRequest } from "@/api/physicalHvacPreflight";
 import { HvacManufacturerPointsApi } from "@/api/hvacManufacturerPoints";
+import type { HvacLifecycleStatus } from "@/types/hvac";
 import { useR1DemoState } from "@/hooks/useR1DemoState";
 
 import BmsDatePicker from "@/components/common/BmsDatePicker";
@@ -27,6 +28,7 @@ type SelectedHvac = {
   hvacName?: string | null;
   unitName?: string | null;
   protocol?: string | null;
+  lifecycleStatus?: HvacLifecycleStatus | null;
 
   temperature?: number | null;
   setpoint?: number | null;
@@ -41,6 +43,7 @@ type Props = {
   siteId: string;
   edgeControllerId: string;
   selectedHvac: SelectedHvac | null;
+  historyOnly?: boolean;
 };
 
 type CommandFilter = "ALL" | "ACTIVE" | "COMPLETED" | "REJECTED" | "EXPIRED";
@@ -71,6 +74,7 @@ export default function HvacCommandPanel({
   siteId,
   edgeControllerId,
   selectedHvac,
+  historyOnly = false,
 }: Props) {
   const [blockingReasons, setBlockingReasons] = useState<string[]>([]);
   const physicalRevision = useRef(0);
@@ -137,7 +141,7 @@ export default function HvacCommandPanel({
     return isTechnician && !canAuditCommands;
   }, [isTechnician, canAuditCommands]);
 
-  const canSendCommand = useMemo(() => {
+  const hasCommandTarget = useMemo(() => {
     return Boolean(
       tenantId &&
         siteId &&
@@ -154,6 +158,29 @@ export default function HvacCommandPanel({
     selectedHvac?.externalDeviceId,
     selectedHvac?.protocol,
   ]);
+
+  const hvacId = selectedHvac?.hvacId;
+  const lifecycleScope = JSON.stringify([tenantId, siteId, edgeControllerId, hvacId, selectedHvac?.protocol, selectedHvac?.externalDeviceId, historyOnly]);
+  const lifecycleScopeRef = useRef(lifecycleScope);
+  lifecycleScopeRef.current = lifecycleScope;
+  const [lifecycle, setLifecycle] = useState<{ scope: string; status?: HvacLifecycleStatus | null } | null>(null);
+  const observedStatus = selectedHvac?.lifecycleStatus;
+  const lifecycleStatus = observedStatus === "INACTIVE" || observedStatus === "DECOMMISSIONED"
+    ? observedStatus : lifecycle?.scope === lifecycleScope ? lifecycle.status : undefined;
+  const canSendCommand = hasCommandTarget && !historyOnly && lifecycleStatus === "ACTIVE";
+
+  const readLifecycle = useCallback(async () => {
+    if (!hvacId || !tenantId || !siteId || historyOnly || !keycloak.authenticated) return;
+    if (["ROOT_ADMIN", "BMS_ADMIN", "SITE_MANAGER"].some(role => keycloak.hasRealmRole(role))) {
+      const record = await BmsApi.getHvacLifecycle(tenantId, siteId, hvacId);
+      if (record.tenantId === tenantId && record.siteId === siteId && record.hvacId === hvacId) return record.lifecycleStatus;
+      return;
+    }
+    // Legacy control roles can read current equipment through the scoped card endpoint.
+    const records = await BmsApi.getHvacsByTenantSite(tenantId, siteId, false, false);
+    return records.find(record => record.hvacId === hvacId &&
+      (!record.tenantId || record.tenantId === tenantId) && (!record.siteId || record.siteId === siteId))?.lifecycleStatus;
+  }, [tenantId, siteId, hvacId, historyOnly]);
 
   const protocol = useMemo<HvacProtocol>(() =>
     (selectedHvac?.protocol ?? "").trim().toUpperCase(), [selectedHvac?.protocol]);
@@ -188,7 +215,7 @@ export default function HvacCommandPanel({
     (keycloak.hasRealmRole("ADMIN") || keycloak.hasRealmRole("BMS_ADMIN"));
   const isModbus = ["MODBUS_TCP", "MODBUS_RTU"].includes(protocol);
   const physicalSupported = ["MODBUS_TCP", "MODBUS_RTU", "BACNET", "BACNET_IP"].includes(protocol);
-  const physicalAvailable = physicalAuthorized && physicalSupported && Boolean(tenantId && siteId && selectedHvac?.hvacId);
+  const physicalAvailable = physicalAuthorized && physicalSupported && canSendCommand;
   const physicalContext = JSON.stringify([tenantId, siteId, edgeControllerId, selectedHvac?.hvacId, protocol, selectedHvac?.externalDeviceId]);
   const latestPhysical = useRef({ context: physicalContext, authorized: physicalAvailable });
   latestPhysical.current = { context: physicalContext, authorized: physicalAvailable };
@@ -214,6 +241,7 @@ export default function HvacCommandPanel({
     const unsubscribe = onSessionLoss(() => {
       generation.current += 1;
       sessionEnded.current = true;
+      setLifecycle(null);
       setVendorPoints(null); setVendorPointId(""); setFanValue(""); setVendorValue(""); setPointsMessage(null);
       physicalRevision.current += 1;
       setBlockingReasons([]);
@@ -227,6 +255,29 @@ export default function HvacCommandPanel({
     });
     return () => { generation.current += 1; unsubscribe(); };
   }, [tenantId, siteId, edgeControllerId, selectedHvac?.hvacId, selectedHvac?.protocol, selectedHvac?.externalDeviceId]);
+
+  useEffect(() => {
+    if (!hvacId || historyOnly) return;
+    let cancelled = false;
+    const current = generation.current;
+    setLifecycle(null);
+    void readLifecycle().catch(() => undefined).then(status => {
+      if (!cancelled && current === generation.current && lifecycleScopeRef.current === lifecycleScope && keycloak.authenticated) {
+        setLifecycle({ scope: lifecycleScope, status });
+      }
+    });
+    return () => { cancelled = true; };
+  }, [hvacId, historyOnly, lifecycleScope, readLifecycle]);
+
+  async function verifyActiveLifecycle(stillCurrent: () => boolean, setMessage: (message: string) => void) {
+    const status = await readLifecycle().catch(() => undefined);
+    if (!stillCurrent() || lifecycleScopeRef.current !== lifecycleScope) return false;
+    setLifecycle({ scope: lifecycleScope, status });
+    if (status === "ACTIVE") return true;
+    setMessage(status ? `HVAC lifecycle is ${status}. New BMS commands are disabled.`
+      : "HVAC lifecycle could not be verified. Refresh the equipment details before trying again.");
+    return false;
+  }
 
   const canRestart = isAdmin || isSiteManager || isTechnician;
 
@@ -355,7 +406,8 @@ export default function HvacCommandPanel({
     try {
       const data = await BmsApi.listHvacCommands(tenantId, siteId);
       if (current === generation.current) {
-        setRecentCommands(data.filter(command => command.tenantId === tenantId && command.siteId === siteId));
+        setRecentCommands(data.filter(command => command.tenantId === tenantId && command.siteId === siteId &&
+          (!historyOnly || command.hvacId === hvacId)));
         setHistoryError(null);
       }
     } catch (error) {
@@ -365,7 +417,7 @@ export default function HvacCommandPanel({
         setHistoryError("Command history could not be loaded. Refresh to check the outcome; do not retry a command blindly.");
       }
     }
-  }, [tenantId, siteId]);
+  }, [tenantId, siteId, historyOnly, hvacId]);
 
   useEffect(() => {
     refreshRecentCommands();
@@ -519,6 +571,7 @@ export default function HvacCommandPanel({
     setApprovingCommand(command.commandId);
     setApprovalMessage(null);
     try {
+      if (!await verifyActiveLifecycle(stillCurrent, setApprovalMessage) || !stillCurrent()) return;
       await BmsApi.approvePhysicalHvacCommand({ tenantId, siteId, hvacId: command.hvacId, commandId: command.commandId });
       if (!stillCurrent()) return;
       setRecentCommands([]);
@@ -627,6 +680,7 @@ export default function HvacCommandPanel({
         return;
       }
       if (!stillCurrent()) return;
+      if (!await verifyActiveLifecycle(stillCurrent, setStatusMessage) || !stillCurrent()) return;
       const physicalIdempotencyKey = crypto.randomUUID();
       const body: PhysicalHvacCommandRequest = request.commandType !== "SET_ON_OFF"
         ? { commandType: request.commandType, payload: { value: request.value }, physicalPointId: decision.physicalPointId!, physicalIdempotencyKey }
@@ -723,12 +777,15 @@ export default function HvacCommandPanel({
 
       const payload = buildCommandPayload(commandType, value);
 
+      const stillCurrent = () => current === generation.current && lifecycleScopeRef.current === lifecycleScope &&
+        !sessionEnded.current && keycloak.authenticated;
       let command: EdgeCommandResponse;
       if (isDemoCommand) {
         const expected = demo.state;
         if (!demoReady || !isDemoOpen(expected, edgeControllerId)) throw new Error("R1 DEMO activation is unknown or closed.");
+        if (!await verifyActiveLifecycle(stillCurrent, setStatusMessage) || !stillCurrent()) return;
         const fresh = await demo.refresh();
-        if (current !== generation.current) return;
+        if (!stillCurrent() || !keycloak.hasRealmRole("ROOT_ADMIN")) return;
         if (!isDemoOpen(fresh, edgeControllerId) || fresh.activationId !== expected.activationId || fresh.epoch !== expected.epoch) {
           demo.invalidate();
           throw new Error("R1 DEMO activation changed. Review current state before submitting.");
@@ -743,6 +800,7 @@ export default function HvacCommandPanel({
           hvacId: selectedHvac.hvacId!, edgeControllerId, externalDeviceId: selectedHvac.externalDeviceId!,
           protocol, commandType, payload: request.payload };
       } else {
+        if (!await verifyActiveLifecycle(stillCurrent, setStatusMessage) || !stillCurrent()) return;
         command = await BmsApi.createHvacCommand(tenantId, siteId, {
           edgeControllerId, hvacId: selectedHvac.hvacId!, externalDeviceId: selectedHvac.externalDeviceId!,
           protocol, commandType, payload,
@@ -858,7 +916,7 @@ export default function HvacCommandPanel({
         </p>
 
         <h2 className="mt-2 text-xl font-semibold text-white">
-          HVAC Command Console
+          {historyOnly ? "HVAC Command History" : "HVAC Command Console"}
         </h2>
 
         <BmsCard variant="glass" className="mt-3 p-4">
@@ -876,11 +934,11 @@ export default function HvacCommandPanel({
             {selectedHvac.externalDeviceId ?? "N/A"}
           </p>
 
-          <p className="mt-1 break-all text-xs text-slate-500">
+          {!historyOnly && <p className="mt-1 break-all text-xs text-slate-500">
             Edge Controller ID: {edgeControllerId || "Missing"}
-          </p>
+          </p>}
 
-          {isTechnician && (
+          {!historyOnly && isTechnician && (
             <p className="mt-3 rounded-2xl border border-amber-300/20 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
               Technician access: setpoint, on/off, restart, acknowledge, and
               maintenance workflow commands are allowed. Simulator-only and
@@ -888,7 +946,7 @@ export default function HvacCommandPanel({
             </p>
           )}
 
-          {!isSimulator && (
+          {!historyOnly && !isSimulator && (
             <p className="mt-3 rounded-2xl border border-cyan-300/20 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-100">
               Physical ON/OFF and setpoint actions first request backend preflight. Preflight is advisory only and does not establish equipment readiness. Backend submission remains authoritative; separate approval is required. Monitoring and mapping do not authorize equipment control.
             </p>
@@ -896,6 +954,13 @@ export default function HvacCommandPanel({
         </BmsCard>
       </div>
 
+      {!historyOnly && lifecycleStatus !== "ACTIVE" && (
+        <p role="status" className="mb-4 text-amber-100">
+          {lifecycleStatus ? `HVAC lifecycle is ${lifecycleStatus}. New BMS commands are disabled.`
+            : "New BMS commands require verified ACTIVE lifecycle status."}
+        </p>
+      )}
+      {!historyOnly && <>
       {/* Overlapping status slots reserve the same height at every viewport width. */}
       {isSimulator && <div role="status" aria-label={demoMessages[demoStatus]} className="mb-4 grid text-amber-100">
         {Object.entries(demoMessages).map(([status, message]) => <p
@@ -905,7 +970,7 @@ export default function HvacCommandPanel({
         >{message}</p>)}
       </div>}
       {isSimulator && demo.root && <div className="mb-4 flex flex-wrap gap-2"><BmsButton disabled={loading} onClick={() => void demo.refresh()}>Refresh DEMO state</BmsButton></div>}
-      {!canSendCommand && (
+      {!hasCommandTarget && (
         <BmsCard
           variant="glass"
           className="mb-4 border-amber-300/20 bg-amber-500/10 p-3 text-sm text-amber-100"
@@ -1081,6 +1146,8 @@ export default function HvacCommandPanel({
           )}
         </BmsCard>
       </div>
+
+      </>}
 
       <div className="mt-4">
       {statusMessage && (

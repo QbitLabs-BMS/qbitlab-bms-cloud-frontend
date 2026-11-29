@@ -10,7 +10,7 @@ vi.mock("@/keycloak", () => ({ keycloak: {
   get authenticated() { return auth.authenticated; },
   hasRealmRole: (role: string) => (role === "ROOT_ADMIN" && auth.root) || auth.roles.includes(role),
 } }));
-vi.mock("@/api/bms", () => ({ BmsApi: { getCurrentUser: vi.fn(), getReadableSiteEdgeAssignment: vi.fn() } }));
+vi.mock("@/api/bms", () => ({ BmsApi: { getCurrentUser: vi.fn(), getHvacsByTenantSite: vi.fn(), getReadableSiteEdgeAssignment: vi.fn() } }));
 vi.mock("react-intersection-observer", () => ({ useInView: () => ({ ref: () => {}, inView: true }) }));
 vi.mock("framer-motion", () => ({ motion: {
   div: ({ children, className }: { children: ReactNode; className?: string }) => <div className={className}>{children}</div>,
@@ -23,10 +23,12 @@ vi.mock("./HvacWsTable", () => ({ default: function Table({ onSelectHvac, select
   return <button onClick={() => onSelectHvac({ hvacId: "h", unitName: "Selected Unit", externalDeviceId: "device", protocol: "SIMULATOR" })}>Select test HVAC</button>;
 } }));
 vi.mock("@/components/Maintenance/HvacMaintenanceNotesPanel", () => ({ default: () => <p>Maintenance information</p> }));
+vi.mock("@/components/Hvac/HvacCommandPanel", () => ({ default: ({ historyOnly }: { historyOnly?: boolean }) => historyOnly ? <p>Read-only command history</p> : null }));
 vi.mock("@/components/Hvac/HvacAiInsightPanel", () => ({ default: () => <p>AI insights</p> }));
 
 beforeEach(() => {
   vi.clearAllMocks(); auth.authenticated = true; auth.root = false; auth.roles = [];
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([]);
   vi.mocked(BmsApi.getReadableSiteEdgeAssignment).mockResolvedValue({
     edgeControllerId: "edge", edgeKey: "key", edgeName: "Edge", siteId: "site",
   } as Awaited<ReturnType<typeof BmsApi.getReadableSiteEdgeAssignment>>);
@@ -158,4 +160,20 @@ it.each([
   expect(screen.getByTestId("location").textContent).toBe(`/admin/tenants/query/${tenant}/sites`);
   expect(screen.queryByText("Tenants list")).toBeNull();
   expect(screen.queryByText("User Sites")).toBeNull();
+});
+
+it("opens explicitly selected decommissioned history outside the operational telemetry table", async () => {
+  auth.roles = ["BMS_ADMIN"];
+  const current = { hvacId: "h", hvacName: "Current HVAC", lifecycleStatus: "ACTIVE" } as const;
+  const retired = { hvacId: "retired", hvacName: "Retired HVAC", lifecycleStatus: "DECOMMISSIONED" } as const;
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([current, retired, { ...retired, hvacId: "other", siteId: "other", hvacName: "Other site HVAC" }]);
+  await showSite(["BMS_ADMIN"]);
+  expect(await screen.findByText("Current HVAC")).toBeVisible();
+  expect(screen.queryByText("Retired HVAC")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Show decommissioned HVACs" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Historical Details" }));
+  expect(screen.getByText("Read-only command history")).toBeVisible();
+  expect(screen.queryByText("Other site HVAC")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Select test HVAC" })).toBeNull();
+  expect(BmsApi.getHvacsByTenantSite).toHaveBeenLastCalledWith("tenant", "site", true, false);
 });

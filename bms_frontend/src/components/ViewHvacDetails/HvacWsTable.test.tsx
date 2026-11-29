@@ -191,3 +191,15 @@ it("updates row temperature and Avg Temp from custom probes across versions and 
  expect(screen.queryByText("25.0°C")).toBeNull();
  expect(mocks.clients).toHaveLength(1);
 });
+
+it("excludes decommissioned equipment from live rows and URL-based operational selection", async () => {
+  mocks.api.mockResolvedValue([
+    { hvacId: "h", hvacName: "Current Unit", externalDeviceId: "device", lifecycleStatus: "ACTIVE" },
+    { hvacId: "retired", hvacName: "Retired Unit", externalDeviceId: "old-device", lifecycleStatus: "DECOMMISSIONED" },
+  ]);
+  const onSelectHvac = vi.fn();
+  render(<HvacWsTable tenantId="t" siteId="s" selectedHvacId="retired" onSelectHvac={onSelectHvac} />);
+  expect(await screen.findByText("Current Unit")).toBeVisible();
+  expect(screen.queryByText("Retired Unit")).toBeNull();
+  expect(onSelectHvac).not.toHaveBeenCalled();
+});

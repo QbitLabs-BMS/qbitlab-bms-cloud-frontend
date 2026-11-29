@@ -3,16 +3,12 @@ import { useNavigate } from "react-router-dom";
 import {
   ArrowRight,
   Building2,
-  ChevronRight,
-  Clock3,
-  Globe2,
-  MapPin,
   Search,
   Sparkles,
 } from "lucide-react";
 
 import { BmsApi, type Page, type TenantDto } from "@/api/bms";
-import { BmsButton, BmsCard, BmsInput } from "@/components/UI";
+import { BmsCard, BmsEntityCard, BmsInput } from "@/components/UI";
 
 export default function UserViewTenants() {
   const navigate = useNavigate();
@@ -175,7 +171,7 @@ export default function UserViewTenants() {
             </p>
           </BmsCard>
         ) : (
-          <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+          <div className="bms-entity-grid">
             {filteredTenants.map((tenant) => {
               const tenantId = String(
                 tenant.tenantId ?? tenant.id ?? ""
@@ -189,106 +185,25 @@ export default function UserViewTenants() {
                 tenant.timezone && String(tenant.timezone).trim().length > 0;
 
               return (
-                <BmsCard
+                <BmsEntityCard
                   key={tenantId}
-                  variant="glass"
-                  hover
-                  className="group p-5 transition hover:-translate-y-0.5"
-                >
-                  <div className="flex items-start gap-4">
-                    <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-white/4 text-blue-300">
-                      <Building2 className="h-7 w-7" />
-                    </div>
-
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <h3 className="truncate text-xl font-semibold text-white">
-                            {tenantName}
-                          </h3>
-
-                          <p className="mt-1 break-all text-sm text-slate-400">
-                            Tenant ID: {tenantId || "-"}
-                          </p>
-                        </div>
-
-                        <ChevronRight className="mt-1 h-5 w-5 shrink-0 text-slate-500 transition group-hover:translate-x-1 group-hover:text-blue-300" />
-                      </div>
-
-                      <div className="mt-5 space-y-3">
-                        {locationText && (
-                          <div className="flex items-start gap-3 rounded-2xl border border-white/10 bg-white/4 px-3 py-3">
-                            <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-
-                            <div>
-                              <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                                Address
-                              </p>
-
-                              <p className="text-sm text-slate-200">
-                                {locationText}
-                              </p>
-                            </div>
-                          </div>
-                        )}
-
-                        {regionText && (
-                          <div className="flex items-start gap-3 rounded-2xl border border-white/10 bg-white/4 px-3 py-3">
-                            <Globe2 className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-
-                            <div>
-                              <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                                Region
-                              </p>
-
-                              <p className="text-sm text-slate-200">
-                                {regionText}
-                              </p>
-                            </div>
-                          </div>
-                        )}
-
-                        {hasTimezone && (
-                          <div className="flex items-start gap-3 rounded-2xl border border-white/10 bg-white/4 px-3 py-3">
-                            <Clock3 className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-
-                            <div>
-                              <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                                Timezone
-                              </p>
-
-                              <p className="text-sm text-slate-200">
-                                {tenant.timezone}
-                              </p>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
-                        <div>
-                          <p className="text-sm font-medium text-white">
-                            Open this tenant
-                          </p>
-
-                          <p className="text-xs text-slate-400">
-                            View sites and continue to floor plans
-                          </p>
-                        </div>
-
-                        <BmsButton
-                          type="button"
-                          variant="primary"
-                          size="sm"
-                          onClick={() => handleOpenTenantSites(tenantId)}
-                        >
-                          Open Sites
-                          <ArrowRight className="h-4 w-4" />
-                        </BmsButton>
-                      </div>
-                    </div>
-                  </div>
-                </BmsCard>
+                  eyebrow="Tenant"
+                  title={tenantName}
+                  entityId={tenantId}
+                  icon={<Building2 className="h-5 w-5" />}
+                  meta={(locationText || regionText || hasTimezone) && (
+                    <>
+                      {locationText && <p>{locationText}</p>}
+                      {regionText && <p>{regionText}</p>}
+                      {hasTimezone && <p>Timezone: {tenant.timezone}</p>}
+                    </>
+                  )}
+                  actions={[{
+                    label: <>Open Sites <ArrowRight className="h-4 w-4 shrink-0" /></>,
+                    variant: "primary",
+                    onClick: () => handleOpenTenantSites(tenantId),
+                  }]}
+                />
               );
             })}
           </div>

@@ -4,6 +4,7 @@ import { api }  from "./http";
 import { BACKEND_URL as API_BASE_URL } from "@/utils/config";
 import type { BmsUserResponse, CreateBmsUserRequest } from "@/types/userManagement";
 import { keycloak } from "@/keycloak";
+import type { HvacLifecycleAction, HvacLifecycleResponse, HvacLifecycleStatus } from "@/types/hvac";
 
 export type TenantDto = {
     tenantName?: string;
@@ -114,6 +115,7 @@ export type CreateHvacDeviceMappingRequest = {
 
 export type HvacDto = {
   hvacId: string;
+  lifecycleStatus?: HvacLifecycleStatus | null;
   tenantId?: string;
   siteId?: string;
 
@@ -1178,7 +1180,14 @@ export const BmsApi = {
                 }
         ),
 
-    getHvacsByTenantSite: async (tenantId: string, siteId: string) => await api<HvacDto[]>(`/api/hvacs/query/${tenantId}/sites/${siteId}/hvacs`),
+    getHvacsByTenantSite: async (tenantId: string, siteId: string, includeDecommissioned = false, handle403Redirect = true) =>
+        await api<HvacDto[]>(`/api/hvacs/query/${tenantId}/sites/${siteId}/hvacs${includeDecommissioned ? "?includeDecommissioned=true" : ""}`, { handle403Redirect }),
+
+    getHvacLifecycle: async (tenantId: string, siteId: string, hvacId: string) =>
+        await api<HvacLifecycleResponse>(`/api/admin/tenants/${tenantId}/sites/${siteId}/hvacs/${hvacId}/lifecycle`, { handle403Redirect: false }),
+
+    changeHvacLifecycle: async (tenantId: string, siteId: string, hvacId: string, action: HvacLifecycleAction) =>
+        await api<HvacLifecycleResponse>(`/api/admin/tenants/${tenantId}/sites/${siteId}/hvacs/${hvacId}/lifecycle/${action}`, { method: "POST", handle403Redirect: false }),
 
     getCurrentUser: async () => await api<CurrentUserDto>("/api/me"),
 
@@ -1259,7 +1268,7 @@ export const BmsApi = {
         await api<void>(`/api/tenants/deleteSite/${tenantId}/sites/${siteId}`, {method: "DELETE"}),
 
     deleteHvac: async (tenantId: string, siteId: string, hvacId: string) =>
-        await api<void>(`/api/tenants/deleteHvac/${tenantId}/sites/${siteId}/hvacs/${hvacId}`, {method: "DELETE"}),
+        await api<void>(`/api/tenants/deleteHvac/${tenantId}/sites/${siteId}/hvacs/${hvacId}`, { method: "DELETE", handle403Redirect: false }),
 
     deleteTenant: async (tenantId: string) => 
        await api<void>(`/api/tenants/delete/${tenantId}`, {method: "DELETE"}),
@@ -1490,7 +1499,7 @@ export const BmsApi = {
     ): Promise<void> => {
         await api<void>(
         `/api/admin/tenants/${tenantId}/sites/${siteId}/hvac-device-mapping/${mappingId}`,
-        { method: "DELETE" }
+        { method: "DELETE", handle403Redirect: false }
         );
     },
 
@@ -2152,9 +2161,7 @@ export const BmsApi = {
     ): Promise<void> =>
         await api<void>(
             `/api/admin/tenants/${tenantId}/sites/${siteId}/hvacs/${hvacId}/point-mapping`,
-            {
-                method: "DELETE",
-            }
+            { method: "DELETE", handle403Redirect: false }
         ),
 
 

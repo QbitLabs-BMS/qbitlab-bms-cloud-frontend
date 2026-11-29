@@ -3,10 +3,11 @@ import { cn } from "../../lib/cn";
 import { BmsCard } from "./BmsCard";
 import { BmsButton } from "./BmsButton";
 import type { BmsButtonVariant } from "./BmsButton";
+import { BmsManageMenu } from "./BmsManageMenu";
 
 type BmsEntityStatus = "active" | "inactive" | "warning" | "danger" | "neutral";
 
-type BmsEntityAction = {
+export type BmsEntityAction = {
   label: ReactNode;
   onClick: () => void;
   variant?: BmsButtonVariant;
@@ -23,6 +24,9 @@ type BmsEntityCardProps = {
   meta?: ReactNode;
   helperText?: ReactNode;
   actions?: BmsEntityAction[];
+  visibleActionCount?: number;
+  primaryActionOnOwnRow?: boolean;
+  entityId?: string;
   className?: string;
 };
 
@@ -44,13 +48,16 @@ export function BmsEntityCard({
   meta,
   helperText,
   actions = [],
+  visibleActionCount = 1,
+  primaryActionOnOwnRow = false,
+  entityId,
   className,
 }: BmsEntityCardProps) {
   return (
     <BmsCard
         hover
         className={cn(
-            "relative overflow-hidden p-5 sm:p-6",
+            "relative flex h-full min-w-0 flex-col overflow-hidden p-4 sm:p-5",
             "border border-cyan-300/20",
             "bg-[linear-gradient(145deg,rgba(20,31,54,0.92),rgba(15,23,42,0.82)_48%,rgba(49,46,129,0.34))]",
             "shadow-[0_24px_70px_rgba(0,0,0,0.38),inset_0_1px_0_rgba(255,255,255,0.05)]",
@@ -62,8 +69,8 @@ export function BmsEntityCard({
       <div className="pointer-events-none absolute -right-10 -top-10 h-36 w-36 rounded-full bg-cyan-400/12 blur-3xl" />
       <div className="pointer-events-none absolute -left-10 bottom-0 h-28 w-28 rounded-full bg-indigo-400/10 blur-3xl" />
 
-      <div className="relative">
-        <div className="flex items-start justify-between gap-4">
+      <div className="relative flex min-w-0 flex-1 flex-col">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex min-w-0 items-center gap-3">
             {icon && (
               <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-cyan-300/15 bg-slate-900/55 text-cyan-200 shadow-lg shadow-cyan-950/20">
@@ -76,7 +83,7 @@ export function BmsEntityCard({
                 {eyebrow}
               </p>
 
-              <h3 className="mt-1 truncate text-xl font-bold tracking-tight text-slate-100 sm:text-2xl">
+              <h3 className="mt-1 text-lg font-semibold leading-6 tracking-tight text-slate-100 [overflow-wrap:anywhere]">
                 {title}
               </h3>
             </div>
@@ -95,7 +102,7 @@ export function BmsEntityCard({
         </div>
 
         {meta && (
-          <div className="mt-5 rounded-2xl border border-slate-300/10 bg-slate-950/32 px-4 py-3 text-sm leading-6 text-slate-300">
+          <div className="mt-4 text-sm leading-6 text-slate-300 [overflow-wrap:anywhere]">
             {meta}
           </div>
         )}
@@ -109,20 +116,29 @@ export function BmsEntityCard({
 
         {children && <div className="mt-4">{children}</div>}
 
+        {entityId && <details className="mt-3 text-xs text-slate-400">
+          <summary className="w-fit cursor-pointer rounded focus-visible:outline-2 focus-visible:outline-cyan-300">{eyebrow} ID</summary>
+          <p className="mt-2 select-all break-all text-slate-300">{entityId}</p>
+        </details>}
+
         {actions.length > 0 && (
-          <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {actions.map((action, index) => (
+          <div className="mt-auto flex flex-wrap items-stretch gap-2 pt-5">
+            {actions.slice(0, visibleActionCount).map((action, index) => (
               <BmsButton
                 key={index}
                 variant={action.variant ?? "secondary"}
-                size="lg"
+                size="md"
                 onClick={action.onClick}
                 disabled={action.disabled}
-                className="w-full"
+                className={cn(
+                  "min-h-11 min-w-0 whitespace-normal [overflow-wrap:anywhere] focus-visible:outline-2 focus-visible:outline-cyan-300",
+                  primaryActionOnOwnRow && index === 0 ? "basis-full" : "flex-[1_1_7rem]"
+                )}
               >
                 {action.label}
               </BmsButton>
             ))}
+            {actions.length > visibleActionCount && <BmsManageMenu actions={actions.slice(visibleActionCount)} label={typeof title === "string" ? title : eyebrow} />}
           </div>
         )}
       </div>

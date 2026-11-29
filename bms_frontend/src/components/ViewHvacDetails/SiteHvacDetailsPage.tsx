@@ -10,11 +10,12 @@ import {
 import { motion } from "framer-motion";
 import { useInView } from "react-intersection-observer";
 
+import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
 import HvacWsTable from "./HvacWsTable";
 import HvacMaintenanceNotesPanel from "@/components/Maintenance/HvacMaintenanceNotesPanel";
 import HvacAiInsightPanel from "@/components/Hvac/HvacAiInsightPanel";
 import { BmsApi, type CurrentUserDto, type HvacDto } from "@/api/bms";
-import { BmsButton } from "@/components/UI";
+import { BmsButton, BmsEntityCard } from "@/components/UI";
 import BackButton from "@/components/common/BackButton";
 import { hasNavigationRole, sitesParent } from "@/utils/siteNavigation";
 
@@ -75,25 +76,58 @@ function normalizeRole(role: string): string {
 }
 
 export default function SiteHvacDetailsPage() {
+  const { tenantId, siteId } = useParams();
+  return <ScopedSiteHvacDetails key={JSON.stringify([tenantId, siteId])} tenantId={tenantId} siteId={siteId} />;
+}
+
+function ScopedSiteHvacDetails({ tenantId, siteId }: { tenantId?: string; siteId?: string }) {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedHvacId = searchParams.get("hvacId") || undefined;
 
-  const { tenantId, siteId } = useParams<{
-    tenantId: string;
-    siteId: string;
-  }>();
+  const historyView = searchParams.get("history") === "true";
+  const [assets, setAssets] = useState<{ historyView: boolean; records: HvacDto[]; failed?: boolean } | null>(null);
+  const displayedAssets = assets?.historyView === historyView ? assets.records : [];
+  const historicalAsset = historyView ? displayedAssets.find(hvac => hvac.hvacId === requestedHvacId) : undefined;
+
+  useEffect(() => {
+    if (!tenantId || !siteId) return;
+    let cancelled = false;
+    setAssets(null);
+    const request = BmsApi.getHvacsByTenantSite(tenantId, siteId, historyView, false);
+    void request.then(records => {
+      if (!cancelled) setAssets({ historyView, records: records.filter(hvac =>
+        Boolean(hvac.hvacId) && (!hvac.tenantId || hvac.tenantId === tenantId) &&
+        (!hvac.siteId || hvac.siteId === siteId) &&
+        (historyView ? hvac.lifecycleStatus === "DECOMMISSIONED" : hvac.lifecycleStatus !== "DECOMMISSIONED")
+      ) });
+    }).catch(() => {
+      if (!cancelled) setAssets({ historyView, records: [], failed: true });
+    });
+    return () => { cancelled = true; };
+  }, [tenantId, siteId, historyView]);
+
+  function showHistory(show: boolean) {
+    setSelection(null);
+    setSearchParams(previous => {
+      const next = new URLSearchParams(previous);
+      next.delete("hvacId");
+      if (show) next.set("history", "true");
+      else next.delete("history");
+      return next;
+    }, { state: location.state });
+  }
 
   const state = location.state as LocationState | null;
   const siteName = state?.siteName || "Selected Site";
 
   const [selection, setSelection] = useState<{ tenantId?: string; siteId?: string; hvac: HvacDto } | null>(null);
-  const selectedHvac = selection?.tenantId === tenantId && selection?.siteId === siteId &&
+  const selectedHvac = historyView ? historicalAsset ?? null : selection?.tenantId === tenantId && selection?.siteId === siteId &&
     (!requestedHvacId || selection?.hvac.hvacId === requestedHvacId) ? selection?.hvac ?? null : null;
 
   function selectHvac(hvac: HvacDto) {
-    setSelection({ tenantId, siteId, hvac });
+    if (!historyView) setSelection({ tenantId, siteId, hvac });
     if (hvac.hvacId && hvac.hvacId !== requestedHvacId) {
       setSearchParams((previous) => {
         const next = new URLSearchParams(previous);
@@ -243,7 +277,7 @@ export default function SiteHvacDetailsPage() {
               <div className="min-w-0">
                 <div className="flex items-center gap-2 text-sm font-semibold uppercase tracking-[0.2em] text-blue-300">
                   <Sparkles className="h-4 w-4 shrink-0" />
-                  Live HVAC Monitoring
+                  {historyView ? "HVAC History" : "Live HVAC Monitoring"}
                 </div>
 
                 <h1 className="mt-3 flex items-center gap-3 text-3xl font-bold">
@@ -321,16 +355,54 @@ export default function SiteHvacDetailsPage() {
                 )}
 
                 <div className="rounded-2xl border border-cyan-400/20 bg-cyan-500/10 px-4 py-2.5 text-sm font-medium text-cyan-300">
-                  Real-time telemetry view
+                  {historyView ? "Historical equipment" : "Real-time telemetry view"}
                 </div>
               </div>
             </div>
           </div>
         </ViewportReveal>
 
+        <section aria-label={historyView ? "Decommissioned HVACs" : "Site HVACs"} className="space-y-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-lg font-semibold text-slate-100">{historyView ? "Decommissioned HVACs" : "Site HVACs"}</h2>
+            <BmsButton variant="secondary" onClick={() => showHistory(!historyView)}>
+              {historyView ? "Show current equipment" : "Show decommissioned HVACs"}
+            </BmsButton>
+          </div>
+          {assets?.failed && <p role="status" className="text-amber-100">Equipment records are unavailable for this site.</p>}
+          {historyView && assets && !assets.failed && !displayedAssets.length && (
+            <p className="text-slate-300">No decommissioned HVACs found.</p>
+          )}
+          {displayedAssets.length > 0 && <div className="bms-entity-grid">
+            {displayedAssets.map(hvac => (
+              <BmsEntityCard
+                key={hvac.hvacId}
+                eyebrow="HVAC"
+                title={hvac.hvacName ?? hvac.unitName ?? hvac.name ?? "Unnamed HVAC"}
+                icon={<Fan className="h-5 w-5" />}
+                entityId={hvac.hvacId}
+                statusLabel={hvac.lifecycleStatus ?? undefined}
+                status={hvac.lifecycleStatus === "ACTIVE" ? "active" : hvac.lifecycleStatus === "INACTIVE" ? "inactive" : "neutral"}
+                className={hvac.hvacId === requestedHvacId ? "ring-2 ring-cyan-300" : undefined}
+                meta={<>{hvac.protocol && <p>Protocol: {hvac.protocol}</p>}{hvac.unitType && <p>Unit type: {hvac.unitType}</p>}</>}
+                actions={[{
+                  label: historyView ? "Historical Details" : "Monitoring & Details",
+                  variant: "primary",
+                  onClick: () => selectHvac(hvac),
+                }]}
+              />
+            ))}
+          </div>}
+        </section>
+
+        {historicalAsset && (
+          <HvacCommandPanel tenantId={tenantId} siteId={siteId} edgeControllerId=""
+            selectedHvac={historicalAsset} historyOnly />
+        )}
+
         {/* ================= Edge Loading ================= */}
 
-        {edgeLoading && (
+        {!historyView && edgeLoading && (
           <ViewportReveal>
             <div className="rounded-3xl border border-white/10 bg-white/5 p-5 text-slate-300">
               Loading edge controller assignment...
@@ -340,7 +412,7 @@ export default function SiteHvacDetailsPage() {
 
         {/* ================= Edge Error ================= */}
 
-        {edgeError && (
+        {!historyView && edgeError && (
           <ViewportReveal>
             <div className="rounded-3xl border border-amber-400/20 bg-amber-500/10 p-5 text-amber-100">
               <p className="font-medium">
@@ -356,11 +428,11 @@ export default function SiteHvacDetailsPage() {
 
         {/* ================= HVAC Live Table ================= */}
 
-        {!edgeLoading && edgeControllerId && (
+        {!historyView && !edgeLoading && edgeControllerId && (
           <ViewportReveal delay={0.08}>
             <div className="min-w-0 max-w-full overflow-x-hidden">
               <HvacWsTable
-                key={reloadKey}
+                key={`${edgeControllerId}/${reloadKey}`}
                 tenantId={tenantId}
                 siteId={siteId}
                 edgeControllerId={edgeControllerId}
@@ -371,7 +443,7 @@ export default function SiteHvacDetailsPage() {
           </ViewportReveal>
         )}
 
-        {!edgeLoading && !edgeControllerId && !edgeError && (
+        {!historyView && !edgeLoading && !edgeControllerId && !edgeError && (
           <ViewportReveal>
             <div className="rounded-3xl border border-amber-400/20 bg-amber-500/10 p-5 text-amber-100">
               <p className="font-medium">
@@ -413,12 +485,12 @@ export default function SiteHvacDetailsPage() {
                         `/tenants/${tenantId}/sites/${siteId}/hvacs/${selectedHvac.hvacId}/fault-alarms?returnTo=${encodeURIComponent(`/user/tenants/${tenantId}/sites/${siteId}/hvacs?hvacId=${encodeURIComponent(selectedHvac.hvacId)}`)}`
                       )}><AlertTriangle className="h-4 w-4" />Component Faults</BmsButton>
                     )}
-                    {hasNavigationRole("ADMIN", "BMS_ADMIN", "SITE_MANAGER") && (
+                    {!historyView && hasNavigationRole("ADMIN", "BMS_ADMIN", "SITE_MANAGER") && (
                       <BmsButton variant="secondary" onClick={() => navigate(
                         `/tenants/${tenantId}/sites/${siteId}/hvacs/${selectedHvac.hvacId}/fault-mapping?externalDeviceId=${encodeURIComponent(selectedHvac.externalDeviceId ?? selectedHvac.deviceId ?? "")}&returnTo=${encodeURIComponent(`/user/tenants/${tenantId}/sites/${siteId}/hvacs?hvacId=${encodeURIComponent(selectedHvac.hvacId)}`)}`
                       )}>Fault Mapping</BmsButton>
                     )}
-                    {hasNavigationRole("ADMIN", "BMS_ADMIN") && (
+                    {!historyView && hasNavigationRole("ADMIN", "BMS_ADMIN") && (
                       <BmsButton variant="secondary" onClick={() => navigate(
                         `/admin/tenants/query/${tenantId}/sites/${siteId}/hvacs?hvacId=${encodeURIComponent(selectedHvac.hvacId)}`
                       )}>HVAC Configuration</BmsButton>
@@ -454,8 +526,8 @@ export default function SiteHvacDetailsPage() {
               <HvacMaintenanceNotesPanel
                 tenantId={tenantId}
                 siteId={siteId}
-                externalDeviceId={selectedHvac.externalDeviceId ?? ""}
-                unitName={selectedHvac.unitName}
+                externalDeviceId={selectedHvac.externalDeviceId ?? selectedHvac.deviceId ?? ""}
+                unitName={selectedHvac.unitName ?? selectedHvac.hvacName}
                 temperature={selectedHvac.temperature}
                 setpoint={selectedHvac.setpoint}
                 fanSpeed={
@@ -472,14 +544,14 @@ export default function SiteHvacDetailsPage() {
               />
             </div>
           </div>
-        ) : (
+        ) : !historyView ? (
           <ViewportReveal delay={0.1}>
             <div className="rounded-3xl border border-white/10 bg-white/10 p-5 text-slate-300">
-              Select an HVAC from the table to view AI insight and maintenance
+              Select an HVAC to view AI insight and maintenance
               notes.
             </div>
           </ViewportReveal>
-        )}
+        ) : null}
       </div>
     </div>
   );

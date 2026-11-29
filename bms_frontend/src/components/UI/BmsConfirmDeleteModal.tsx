@@ -1,5 +1,5 @@
-import { AnimatePresence, motion, useDragControls } from "framer-motion";
-import type { ReactNode } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -54,7 +54,42 @@ export function BmsConfirmDeleteModal({
   onClose,
   onConfirmDelete,
 }: BmsConfirmDeleteModalProps) {
-  const dragControls = useDragControls();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const deletingRef = useRef(deleting);
+  deletingRef.current = deleting;
+  const titleId = useId();
+  useEffect(() => {
+    if (!open) return;
+    const previous = document.activeElement as HTMLElement | null;
+    dialogRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+
+    function keydown(event: KeyboardEvent) {
+      if (event.key === "Escape" && !deletingRef.current) {
+        event.preventDefault();
+        closeRef.current();
+        return;
+      }
+      const dialog = dialogRef.current;
+      if (event.key !== "Tab" || !dialog) return;
+
+      const items = dialog.querySelectorAll<HTMLElement>('button:not(:disabled), [href], input:not(:disabled), [tabindex="0"]');
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      const boundary = event.shiftKey ? first : last;
+      if (!first || active === boundary || !dialog.contains(active)) {
+        event.preventDefault();
+        (first ? (event.shiftKey ? last : first) : dialog).focus();
+      }
+    }
+    document.addEventListener("keydown", keydown);
+    return () => {
+      document.removeEventListener("keydown", keydown);
+      if (previous?.isConnected) previous.focus();
+    };
+  }, [open]);
   const isSuccess = Boolean(success);
 
   const handleClose = () => {
@@ -79,41 +114,40 @@ export function BmsConfirmDeleteModal({
             exit={{ opacity: 0 }}
           />
 
-          <div className="absolute inset-0 flex items-center justify-center p-4">
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-4">
             <motion.div
-              className="relative w-[92vw] max-w-lg overflow-hidden rounded-3xl border border-rose-300/20 bg-[linear-gradient(145deg,rgba(20,31,54,0.96),rgba(15,23,42,0.94)_48%,rgba(76,29,49,0.42))] shadow-[0_28px_90px_rgba(0,0,0,0.52),inset_0_1px_0_rgba(255,255,255,0.05)] ring-1 ring-white/5 backdrop-blur-2xl"
+              ref={dialogRef}
+              role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}
+              className="pointer-events-auto relative max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-x-hidden overflow-y-auto rounded-3xl border border-rose-300/20 bg-[linear-gradient(145deg,rgba(20,31,54,0.96),rgba(15,23,42,0.94)_48%,rgba(76,29,49,0.42))] shadow-[0_28px_90px_rgba(0,0,0,0.52),inset_0_1px_0_rgba(255,255,255,0.05)] ring-1 ring-white/5 backdrop-blur-2xl"
               initial={{ opacity: 0, scale: 0.96, y: 18 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.96, y: 12 }}
               transition={{ duration: 0.18, ease: "easeOut" }}
               onClick={(event) => event.stopPropagation()}
-              drag
-              dragControls={dragControls}
-              dragListener={false}
-              dragMomentum={false}
             >
-              <div className="pointer-events-none absolute inset-x-5 top-0 h-px bg-linear-to-r from-transparent via-rose-300/45 to-transparent" />
-              <div className="pointer-events-none absolute -right-12 -top-12 h-40 w-40 rounded-full bg-rose-400/14 blur-3xl" />
-              <div className="pointer-events-none absolute -left-12 bottom-0 h-36 w-36 rounded-full bg-indigo-400/10 blur-3xl" />
-              <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_right,rgba(251,113,133,0.12),transparent_30%),radial-gradient(circle_at_bottom_left,rgba(129,140,248,0.10),transparent_28%)]" />
+              <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+                <div className="pointer-events-none absolute inset-x-5 top-0 h-px bg-linear-to-r from-transparent via-rose-300/45 to-transparent" />
+                <div className="pointer-events-none absolute -right-12 -top-12 h-40 w-40 rounded-full bg-rose-400/14 blur-3xl" />
+                <div className="pointer-events-none absolute -left-12 bottom-0 h-36 w-36 rounded-full bg-indigo-400/10 blur-3xl" />
+                <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_right,rgba(251,113,133,0.12),transparent_30%),radial-gradient(circle_at_bottom_left,rgba(129,140,248,0.10),transparent_28%)]" />
+              </div>
 
               <div
-                className="relative cursor-move select-none border-b border-rose-300/15 px-6 py-5"
-                onPointerDown={(event) => dragControls.start(event)}
+                className="relative border-b border-rose-300/15 px-4 py-5 sm:px-6"
               >
                 <div className="flex items-start justify-between gap-4">
-                  <div className="flex items-start gap-4">
+                  <div className="flex min-w-0 items-start gap-3">
                     <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-300/20 bg-rose-500/10 text-rose-100 shadow-lg shadow-rose-950/20">
                       {icon ?? <Trash2 className="h-5 w-5" />}
                     </div>
 
-                    <div>
+                    <div className="min-w-0 [overflow-wrap:anywhere]">
                       <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.22em] text-rose-300">
                         <Sparkles className="h-4 w-4" />
                         {eyebrow}
                       </div>
 
-                      <h2 className="mt-2 text-2xl font-bold tracking-tight text-slate-100">
+                      <h2 id={titleId} className="mt-2 break-words text-xl font-bold tracking-tight text-slate-100">
                         {title}
                       </h2>
 
@@ -142,12 +176,13 @@ export function BmsConfirmDeleteModal({
                 </div>
               </div>
 
-              <div className="relative px-6 py-5">
+              <div className="relative px-4 py-5 sm:px-6">
                 {error && (
                   <motion.div
+                    role="alert"
                     initial={{ opacity: 0, y: -5 }}
                     animate={{ opacity: 1, y: 0 }}
-                    className="mb-4 flex items-start gap-3 whitespace-pre-wrap rounded-2xl border border-rose-300/20 bg-rose-400/10 px-4 py-3 text-sm font-medium text-rose-100"
+                    className="mb-4 flex items-start gap-3 whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl border border-rose-300/20 bg-rose-400/10 px-4 py-3 text-sm font-medium text-rose-100"
                   >
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                     <span>{error}</span>
@@ -170,7 +205,7 @@ export function BmsConfirmDeleteModal({
                     <div className="flex items-start gap-3">
                       <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-300" />
 
-                      <div>
+                      <div className="min-w-0 [overflow-wrap:anywhere]">
                         <p className="font-semibold text-slate-100">
                           Are you sure?
                         </p>

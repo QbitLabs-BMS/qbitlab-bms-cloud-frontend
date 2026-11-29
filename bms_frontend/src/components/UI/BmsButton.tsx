@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import type { ButtonHTMLAttributes, ReactNode, Ref } from "react";
 import { cn } from "../../lib/cn";
 
 export type BmsButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "success" | "warning";
@@ -6,6 +6,7 @@ export type BmsButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "s
 export type BmsButtonSize = "sm" | "md" | "lg";
 
 type BmsButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
+  ref?: Ref<HTMLButtonElement>;
   variant?: BmsButtonVariant;
   size?: BmsButtonSize;
   children: ReactNode;

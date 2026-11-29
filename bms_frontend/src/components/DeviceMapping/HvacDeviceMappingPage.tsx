@@ -1,4 +1,7 @@
 import { canManageDiscoveredDevices } from "@/api/discoveredDevices";
+import { keycloak } from "@/keycloak";
+import { hasNavigationRole } from "@/utils/siteNavigation";
+import { hvacOperationError, hvacConflictCode } from "@/utils/hvacLifecycle";
 import BackButton from "@/components/common/BackButton";
 import { discoveredDeviceDragId } from "@/utils/hvacDeviceIdentity";
 import { canonicalProtocol, protocolIssue, protocolError } from "@/utils/hvacProtocol";
@@ -11,7 +14,7 @@ import {
   type HvacPointMappingResponse,
   type SiteEdgeAssignmentResponse,
 } from "@/api/bms";
-import { BmsButton, BmsCard } from "@/components/UI";
+import { BmsButton, BmsCard, BmsConfirmDeleteModal } from "@/components/UI";
 import { useCallback, useEffect, useMemo, useRef, useState, type FC } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
@@ -28,8 +31,12 @@ import HvacPointMappingPanel from "./HvacPointMappingPanel";
 import ManufacturerPointConfigurationPanel from "./ManufacturerPointConfigurationPanel";
 
 const HvacDeviceMappingPage: FC = () => {
-  const navigate = useNavigate();
   const { tenantId, siteId } = useParams<{ tenantId: string; siteId: string }>();
+  return <ScopedHvacDeviceMapping key={JSON.stringify([tenantId, siteId])} tenantId={tenantId} siteId={siteId} />;
+};
+
+function ScopedHvacDeviceMapping({ tenantId, siteId }: { tenantId?: string; siteId?: string }) {
+  const navigate = useNavigate();
 
   const [assignmentFailure, setAssignmentFailure] = useState<{ hvacId: string; sourceId: string; message: string } | null>(null);
   const [validatingHvacId, setValidatingHvacId] = useState<string | null>(null);
@@ -53,6 +60,15 @@ const HvacDeviceMappingPage: FC = () => {
   const [selectedPointMapping, setSelectedPointMapping] =
     useState<HvacDeviceMappingDto | null>(null);
 
+  const [pointsToRemove, setPointsToRemove] = useState<HvacDeviceMappingDto | null>(null);
+  const [removalError, setRemovalError] = useState<string | null>(null);
+  function canRemovePoints() {
+    return keycloak.authenticated &&
+      (keycloak.hasRealmRole("BMS_ADMIN") || keycloak.hasResourceRole("BMS_ADMIN", "bms-frontend"));
+  }
+
+  const removalLock = useRef(false);
+  const mounted = useRef(false);
   const assignmentLock = useRef(false);
   const dropAttempted = useRef(false);
   const loadGeneration = useRef(0);
@@ -92,7 +108,8 @@ const HvacDeviceMappingPage: FC = () => {
       }
 
       if (hvacs.status === "fulfilled") {
-        const safeHvacs = Array.isArray(hvacs.value) ? hvacs.value : [];
+        const safeHvacs = Array.isArray(hvacs.value) ? hvacs.value.filter(hvac => hvac.lifecycleStatus !== "DECOMMISSIONED" &&
+          (!hvac.tenantId || hvac.tenantId === tenantId) && (!hvac.siteId || hvac.siteId === siteId)) : [];
         setLogicalHvacs(safeHvacs);
         const snapshots = await Promise.all(safeHvacs.map(async (hvac) => {
           try { return [hvac.hvacId, await BmsApi.getHvacPointMapping(tenantId, siteId, hvac.hvacId)] as const; }
@@ -156,11 +173,12 @@ const HvacDeviceMappingPage: FC = () => {
   }, [tenantId, siteId]);
 
   useEffect(() => {
+    mounted.current = true;
     setSelectedPointMapping(null);
     setAssignmentFailure(null);
     setValidatingHvacId(null);
     void loadAll();
-    return () => { loadGeneration.current++; };
+    return () => { mounted.current = false; loadGeneration.current++; };
   }, [loadAll]);
 
   const mappedHvacIds = useMemo(() => {
@@ -274,7 +292,7 @@ const HvacDeviceMappingPage: FC = () => {
       if (generation !== loadGeneration.current) return;
       if (![freshDevices, freshHvacs, freshMappings].every(Array.isArray)) throw new Error("Configuration Review Required: malformed assignment validation response.");
       const devices = freshDevices.filter(d => d && d.externalDeviceId === selectedDevice.externalDeviceId);
-      const hvacs = freshHvacs.filter(h => h && h.hvacId === hvacId);
+      const hvacs = freshHvacs.filter(h => h && h.hvacId === hvacId && h.lifecycleStatus !== "DECOMMISSIONED");
       const freshDevice = devices[0], freshHvac = hvacs[0];
       if (devices.length !== 1 || hvacs.length !== 1) throw new Error("Configuration Review Required: selected device or HVAC is missing or ambiguous in fresh data.");
       // Discovery carries mandatory scope; HVAC scope is optional in its scoped-list contract.
@@ -351,30 +369,65 @@ const HvacDeviceMappingPage: FC = () => {
   };
 
   const handleUnmap = async (mappingId: string) => {
-    if (!tenantId || !siteId) return;
+    const mapping = mappings.find(record => record.mappingId === mappingId);
+    if (!tenantId || !siteId || !mapping || saving || removalLock.current || assignmentLock.current) return;
 
+    if (parents[mapping.hvacId] && canRemovePoints()) {
+      setRemovalError(null);
+      setPointsToRemove(mapping);
+      return;
+    }
+
+    removalLock.current = true;
     setSaving(true);
     setErrorMessage(null);
     setSuccessMessage(null);
-
     try {
       await BmsApi.unmapByMappingId(tenantId, siteId, mappingId);
+      if (!mounted.current) return;
       setSelectedPointMapping(null);
       setSuccessMessage("Mapping removed successfully.");
       await loadAll();
-    } catch (error: any) {
-      setErrorMessage(
-        protocolError(error) || error?.message ||
-          "Failed to remove mapping."
-      );
+    } catch (error) {
+      if (!mounted.current) return;
+      if (hvacConflictCode(error) === "POINT_MAPPING_EXISTS") {
+        if (canRemovePoints()) {
+          setRemovalError(null);
+          setPointsToRemove(mapping);
+        } else {
+          setErrorMessage("Device unmapping is blocked by an existing point mapping. An authorized administrator must remove it first.");
+        }
+      } else {
+        setErrorMessage(hvacOperationError(error, "Failed to remove device mapping."));
+      }
     } finally {
-      setSaving(false);
-
-      window.setTimeout(() => {
-        setSuccessMessage(null);
-      }, 2500);
+      removalLock.current = false;
+      if (mounted.current) setSaving(false);
     }
   };
+
+  async function removePointMapping() {
+    if (!tenantId || !siteId || !pointsToRemove || removalLock.current || !canRemovePoints()) return;
+    removalLock.current = true;
+    setSaving(true);
+    setRemovalError(null);
+    setSuccessMessage(null);
+    try {
+      await BmsApi.deleteHvacPointMapping(tenantId, siteId, pointsToRemove.hvacId);
+      if (!mounted.current) return;
+      setSelectedPointMapping(null);
+      setPointsToRemove(null);
+      setLegacyRevision(value => value + 1);
+      setPointRevision(value => value + 1);
+      setSuccessMessage("Point configuration removed. Review the refreshed mapping, then select Unmap to remove the device mapping.");
+      await loadAll();
+    } catch (error) {
+      if (mounted.current) setRemovalError(hvacOperationError(error, "Failed to remove point configuration."));
+    } finally {
+      removalLock.current = false;
+      if (mounted.current) setSaving(false);
+    }
+  }
 
   const handleConfigurePoints = (mapping: HvacDeviceMappingDto) => {
     setSelectedPointMapping(mapping);
@@ -441,17 +494,24 @@ const HvacDeviceMappingPage: FC = () => {
             </p>
           </div>
 
-          <BmsButton
-            type="button"
-            variant="primary"
-            onClick={() => void loadAll()}
-            disabled={loading || saving}
-          >
-            <RefreshCw
-              className={`h-4 w-4 ${loading ? "animate-spin" : ""}`}
-            />
-            Refresh
-          </BmsButton>
+          <div className="flex flex-wrap gap-2">
+            {hasNavigationRole("ROOT_ADMIN") && (
+              <BmsButton variant="secondary" onClick={() =>
+                navigate(`/admin/tenants/query/${tenantId}/sites/${siteId}/hvacs`)
+              }>HVAC Asset Lifecycle</BmsButton>
+            )}
+            <BmsButton
+              type="button"
+              variant="primary"
+              onClick={() => void loadAll()}
+              disabled={loading || saving}
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${loading ? "animate-spin" : ""}`}
+              />
+              Refresh
+            </BmsButton>
+          </div>
         </BmsCard>
 
         {errorMessage && (
@@ -553,9 +613,26 @@ const HvacDeviceMappingPage: FC = () => {
             )}
           </>
         )}
+        {pointsToRemove && (
+          <BmsConfirmDeleteModal
+            open
+            eyebrow="Point Mapping"
+            title="Remove HVAC Point Configuration"
+            entityLabel="HVAC"
+            entityName={logicalHvacs.find(hvac => hvac.hvacId === pointsToRemove.hvacId)?.hvacName ?? pointsToRemove.hvacId}
+            entityId={pointsToRemove.hvacId}
+            description="The point configuration must be removed before unmapping the device. Confirm removal of this HVAC's configured points. The device mapping remains in place until you select Unmap separately."
+            deleting={saving}
+            error={removalError}
+            confirmLabel="Remove Point Configuration"
+            deletingLabel="Removing..."
+            onClose={() => setPointsToRemove(null)}
+            onConfirmDelete={removePointMapping}
+          />
+        )}
       </div>
     </div>
   );
-};
+}
 
 export default HvacDeviceMappingPage;

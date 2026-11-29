@@ -186,7 +186,7 @@ const TenantsPage: FC = () => {
             <div>
               <div className="flex items-center gap-2 text-sm font-semibold uppercase tracking-[0.2em] text-cyan-300">
                 <Sparkles className="h-4 w-4" />
-                Tenant Workspace
+                Tenants
               </div>
 
               <h1 className="mt-3 text-3xl font-bold tracking-tight text-slate-100">
@@ -195,8 +195,7 @@ const TenantsPage: FC = () => {
 
               <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-400">
                 View tenant accounts, open sites, add new sites, and manage
-                tenant records with the same AI-ready glass experience used
-                across QbitLabs BMS.
+                tenant records.
               </p>
             </div>
 
@@ -212,12 +211,10 @@ const TenantsPage: FC = () => {
           </div>
         </section>
 
-        <div className="grid grid-cols-1 gap-6 md:grid-cols-2 2xl:grid-cols-3">
+        <div className="bms-entity-grid">
           {cards.map((t) => {
             const tenantTitle = t.tenantName ?? t.name ?? "Unnamed Tenant";
-            const created = (t as any).createdAt
-              ? new Date((t as any).createdAt).toLocaleString()
-              : "Not available";
+            const created = t.createdAt ? new Date(t.createdAt) : null;
 
             return (
               <BmsEntityCard
@@ -225,23 +222,13 @@ const TenantsPage: FC = () => {
                 eyebrow="Tenant"
                 title={tenantTitle}
                 icon={<Building2 className="h-5 w-5" />}
-                statusLabel="Active"
-                status="active"
-                meta={
-                  <div className="space-y-1">
-                    <p>
-                      <span className="text-slate-500">Tenant ID:</span>{" "}
-                      <span className="break-all text-slate-300">
-                        {t.tenantId}
-                      </span>
-                    </p>
-                    <p>
-                      <span className="text-slate-500">Created:</span>{" "}
-                      <span className="text-slate-300">{created}</span>
-                    </p>
-                  </div>
-                }
-                helperText="AI-ready tenant workspace"
+                entityId={t.tenantId}
+                meta={created && !Number.isNaN(created.getTime()) && (
+                  <p>
+                    <span className="text-slate-500">Created:</span>{" "}
+                    <span className="text-slate-300">{created.toLocaleString()}</span>
+                  </p>
+                )}
                 actions={[
                   {
                     label: (
@@ -259,12 +246,12 @@ const TenantsPage: FC = () => {
                     onClick: () => openAddSite(t),
                   },
                   {
-                    label: "Edit",
+                    label: "Edit Tenant",
                     variant: "ghost",
                     onClick: () => openEditTenant(t),
                   },
                   {
-                    label: "Delete",
+                    label: "Delete Tenant",
                     variant: "danger",
                     onClick: () => handleOpenDeleteTenant(t),
                   },

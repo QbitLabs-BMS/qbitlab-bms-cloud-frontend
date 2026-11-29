@@ -1,6 +1,6 @@
 import { HVAC_PROTOCOL_LABELS, type CanonicalHvacProtocol } from "@/utils/hvacProtocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import Page from "./HvacDeviceMappingPage";
 import LegacyPanel from "./HvacPointMappingPanel";
@@ -137,7 +137,8 @@ describe("mapping integration and legacy regression", () => {
     expect(HvacManufacturerPointsApi.list).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Add point" })).not.toBeInTheDocument();
   });
-  it("preserves unmapping and closes configuration", async () => {
+  it("preserves unmapping and closes configuration when no point mapping remains", async () => {
+    vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue(null);
     renderPage(); fireEvent.click(await screen.findByRole("button", { name: /Configure Points/ }));
     await screen.findByText("Manufacturer Point Configuration");
     fireEvent.click(screen.getByRole("button", { name: /Unmap/ }));
@@ -178,4 +179,31 @@ it("reserves simulator defaults for ROOT_ADMIN without granting mapping mutation
  expect(BmsApi.getHvacPointMapping).not.toHaveBeenCalled();
  fireEvent.click(defaults);
  await waitFor(() => expect(BmsApi.createSimulatorPointMappingDefaults).toHaveBeenCalledWith("t", "s", "h", { edgeControllerId: "edge", externalDeviceId: "d", unitName: "Unit" }));
+});
+
+it("offers confirmed removal after a POINT_MAPPING_EXISTS unmapping conflict", async () => {
+  vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue(null);
+  vi.mocked(BmsApi.getHvacMappings).mockReset().mockResolvedValue([mapping]);
+  vi.mocked(BmsApi.unmapByMappingId).mockRejectedValueOnce({ status: 409, body: { code: "POINT_MAPPING_EXISTS" } });
+  renderPage();
+  fireEvent.click(await screen.findByRole("button", { name: /Unmap/ }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Remove HVAC Point Configuration" }));
+  expect(BmsApi.deleteHvacPointMapping).not.toHaveBeenCalled();
+  fireEvent.click(dialog.getByRole("button", { name: "Remove Point Configuration" }));
+  expect(await screen.findByText(/Point configuration removed/)).toBeVisible();
+  expect(BmsApi.deleteHvacPointMapping).toHaveBeenCalledWith("t", "s", "h");
+  expect(BmsApi.unmapByMappingId).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: /Unmap/ }));
+  expect(BmsApi.unmapByMappingId).toHaveBeenCalledTimes(2);
+});
+
+it("explains a point removal authority conflict without deselecting or retrying", async () => {
+  vi.mocked(BmsApi.deleteHvacPointMapping).mockRejectedValue({ status: 409, body: { message: "Command authority outstanding" } });
+  renderPage();
+  fireEvent.click(await screen.findByRole("button", { name: /Unmap/ }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Remove HVAC Point Configuration" }));
+  fireEvent.click(dialog.getByRole("button", { name: "Remove Point Configuration" }));
+  await waitFor(() => expect(dialog.getByText(/Command authority outstanding.*execution deadline/)).toBeVisible());
+  expect(BmsApi.deleteHvacPointMapping).toHaveBeenCalledTimes(1);
+  expect(BmsApi.unmapByMappingId).not.toHaveBeenCalled();
 });

@@ -1,6 +1,30 @@
 @import "tailwindcss";
 @import "@fontsource-variable/inter";
 
+.bms-entity-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr));
+  gap: 1rem;
+  align-items: stretch;
+  justify-items: start;
+  min-width: 0;
+}
+
+.bms-entity-grid > * {
+  width: 100%;
+  max-width: 24rem;
+}
+
+@media (max-width: 30rem) {
+  .bms-entity-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .bms-entity-grid > * {
+    max-width: none;
+  }
+}
+
 /*
   QbitLabs BMS - AI + Glass Design System
   Tailwind v4 compatible.

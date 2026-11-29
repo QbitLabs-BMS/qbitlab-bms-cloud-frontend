@@ -38,7 +38,7 @@ const ConfirmDeleteHvacModal = ({
       entityIdLabel="HVAC ID"
       entityId={hvacId}
       icon={<Cpu className="h-5 w-5" />}
-      description="This will permanently delete this HVAC from the site. This action cannot be undone."
+      description="Permanent deletion is irreversible and is subject to dependency checks. Use decommissioning to keep the asset and its historical records."
       deleting={deleting}
       error={error}
       success={success}

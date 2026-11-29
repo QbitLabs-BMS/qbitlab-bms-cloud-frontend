@@ -4,22 +4,23 @@ import { useNavigate, useParams } from "react-router-dom";
 import {
   ArrowLeft,
   Building2,
-  ChevronRight,
-  Clock3,
   Fan,
   FileCheck2,
   LayoutTemplate,
-  MapPin,
   Search,
   Sparkles,
 } from "lucide-react";
 
 import { BmsApi, type SiteDto, type TenantDto } from "@/api/bms";
-import { BmsButton, BmsCard, BmsInput } from "@/components/UI";
+import { BmsButton, BmsCard, BmsEntityCard, BmsInput } from "@/components/UI";
 
 export default function UserViewSites() {
-  const navigate = useNavigate();
   const { tenantId } = useParams<{ tenantId: string }>();
+  return <ScopedUserSites key={tenantId} tenantId={tenantId} />;
+}
+
+function ScopedUserSites({ tenantId }: { tenantId?: string }) {
+  const navigate = useNavigate();
 
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -29,41 +30,26 @@ export default function UserViewSites() {
   const [search, setSearch] = useState("");
 
   useEffect(() => {
-    void loadData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tenantId]);
-
-  async function loadData() {
     if (!tenantId) {
       setErrorMessage("Tenant ID is missing in the route.");
       setLoading(false);
       return;
     }
-
-    try {
-      setLoading(true);
-      setErrorMessage(null);
-
-      const [tenantData, siteData] = await Promise.all([
-        BmsApi.getTenantById(tenantId),
-        BmsApi.getSitesByTenant(tenantId),
-      ]);
-
-      setTenant(tenantData ?? null);
-      setSites(Array.isArray(siteData) ? siteData : []);
-    } catch (error: any) {
-      console.error(error);
-
-      if (error?.status === 403) {
-        navigate("/access-denied", { replace: true });
-        return;
-      }
-
-      setErrorMessage("Failed to load tenant sites.");
-    } finally {
-      setLoading(false);
-    }
-  }
+    let cancelled = false;
+    void Promise.all([BmsApi.getTenantById(tenantId), BmsApi.getSitesByTenant(tenantId)])
+      .then(([tenantData, siteData]) => {
+        if (cancelled) return;
+        setTenant(tenantData ?? null);
+        setSites(Array.isArray(siteData) ? siteData : []);
+      })
+      .catch(error => {
+        if (cancelled) return;
+        if (error?.status === 403) navigate("/access-denied", { replace: true });
+        else setErrorMessage("Failed to load tenant sites.");
+      })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [tenantId, navigate]);
 
   const filteredSites = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -237,7 +223,7 @@ export default function UserViewSites() {
             </p>
           </BmsCard>
         ) : (
-          <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+          <div className="bms-entity-grid">
             {filteredSites.map((site) => {
               const siteId = String(site.siteId ?? "").trim();
               const locationText = buildLocationText(site);
@@ -245,115 +231,36 @@ export default function UserViewSites() {
                 site.timezone && String(site.timezone).trim().length > 0;
 
               return (
-                <BmsCard
+                <BmsEntityCard
                   key={siteId}
-                  variant="glass"
-                  hover
-                  className="group p-5 transition hover:-translate-y-0.5"
-                >
-                  <div className="flex items-start gap-4">
-                    <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-white/10 bg-white/4 text-blue-300">
-                      <Building2 className="h-7 w-7" />
-                    </div>
-
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <h3 className="truncate text-xl font-semibold text-white">
-                            {site.siteName || "Unnamed Site"}
-                          </h3>
-
-                          <p className="mt-1 break-all text-sm text-slate-400">
-                            Site ID: {siteId || "-"}
-                          </p>
-                        </div>
-
-                        <ChevronRight className="mt-1 h-5 w-5 shrink-0 text-slate-500 transition group-hover:translate-x-1 group-hover:text-blue-300" />
-                      </div>
-
-                      <div className="mt-5 space-y-3">
-                        {locationText && (
-                          <div className="flex items-start gap-3 rounded-2xl border border-white/10 bg-white/4 px-3 py-3">
-                            <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-
-                            <div>
-                              <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                                Address
-                              </p>
-
-                              <p className="text-sm text-slate-200">
-                                {locationText}
-                              </p>
-                            </div>
-                          </div>
-                        )}
-
-                        {hasTimezone && (
-                          <div className="flex items-start gap-3 rounded-2xl border border-white/10 bg-white/4 px-3 py-3">
-                            <Clock3 className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-
-                            <div>
-                              <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                                Timezone
-                              </p>
-
-                              <p className="text-sm text-slate-200">
-                                {site.timezone}
-                              </p>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
-                        <div>
-                          <p className="text-sm font-medium text-white">
-                            Open this site
-                          </p>
-
-                          <p className="text-xs text-slate-400">
-                            View plans, inspect HVACs, or export compliance
-                            evidence
-                          </p>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          <BmsButton
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => handleViewPlans(siteId)}
-                          >
-                            <LayoutTemplate className="h-4 w-4" />
-                            View Plans
-                          </BmsButton>
-
-                          <BmsButton
-                            type="button"
-                            variant="primary"
-                            size="sm"
-                            onClick={() =>
-                              handleViewHvacs(siteId, site.siteName)
-                            }
-                          >
-                            <Fan className="h-4 w-4" />
-                            View HVACs
-                          </BmsButton>
-
-                          <BmsButton
-                            type="button"
-                            variant="success"
-                            size="sm"
-                            onClick={() => handleComplianceReport(siteId)}
-                          >
-                            <FileCheck2 className="h-4 w-4" />
-                            Compliance Report
-                          </BmsButton>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </BmsCard>
+                  eyebrow="Site"
+                  title={site.siteName || "Unnamed Site"}
+                  entityId={siteId}
+                  icon={<Building2 className="h-5 w-5" />}
+                  meta={(locationText || hasTimezone) && (
+                    <>
+                      {locationText && <p>{locationText}</p>}
+                      {hasTimezone && <p>Timezone: {site.timezone}</p>}
+                    </>
+                  )}
+                  visibleActionCount={2}
+                  actions={[
+                    {
+                      label: <><Fan className="h-4 w-4 shrink-0" />View HVACs</>,
+                      variant: "primary",
+                      onClick: () => handleViewHvacs(siteId, site.siteName),
+                    },
+                    {
+                      label: <><LayoutTemplate className="h-4 w-4 shrink-0" />View Plans</>,
+                      variant: "ghost",
+                      onClick: () => handleViewPlans(siteId),
+                    },
+                    {
+                      label: <><FileCheck2 className="h-4 w-4 shrink-0" />Compliance Report</>,
+                      onClick: () => handleComplianceReport(siteId),
+                    },
+                  ]}
+                />
               );
             })}
           </div>

@@ -11,8 +11,18 @@
 //     telemetryTime: string;
 // }
 
+export type HvacLifecycleStatus = "ACTIVE" | "INACTIVE" | "DECOMMISSIONED";
+export type HvacLifecycleAction = "deactivate" | "reactivate" | "decommission";
+export type HvacLifecycleResponse = {
+  hvacId: string;
+  tenantId: string;
+  siteId: string;
+  lifecycleStatus: HvacLifecycleStatus;
+};
+
 export type HvacSiteDetailsDto = {
   hvacId: string;
+  lifecycleStatus?: HvacLifecycleStatus | null;
   tenantId?: string | null;
   siteId: string;
   hvacName: string;
