@@ -3,7 +3,7 @@ import { Component, lazy, Suspense, useState, type ReactNode } from "react";
 
 import { floorPlanModelApi, type FloorPlanModelScope } from "@/api/floorPlanModel";
 import { BmsButton, BmsCard } from "@/components/UI";
-import { PROVISIONAL_METERS_PER_PIXEL, PROVISIONAL_OPENING_HEIGHTS } from "./geometry";
+import { PROVISIONAL_OPENING_HEIGHTS } from "./geometry";
 import { useFloorPlanModel, type FloorPlanModelReader, type ModelAudience } from "./useFloorPlanModel";
 
 const BuildingModelViewer = lazy(() => import("./BuildingModelViewer"));
@@ -114,12 +114,14 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, childre
         <div className="space-y-2">
           <ul className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-amber-200" aria-label="Model review notes">
             {scene.reviewRequired && <li>Manual review required.</li>}
-            {scene.estimatedScale && <li>Uncalibrated scale. Display uses {PROVISIONAL_METERS_PER_PIXEL} m per source pixel. Dimensions are estimated.</li>}
+            <li>{scene.estimatedScale ? "Uncalibrated scale. Estimated preview proportions." : "Calibrated plan scale."}</li>
             {(scene.frames.length > 0 || scene.glazing.length > 0) && (
-              <li>
-                Display estimates are up to {PROVISIONAL_OPENING_HEIGHTS.door} m for door height,{" "}
-                {PROVISIONAL_OPENING_HEIGHTS.window} m for window height, and {PROVISIONAL_OPENING_HEIGHTS.sill} m for sill height.
-              </li>
+              scene.estimatedScale ? <li>Opening heights are estimated.</li> : (
+                <li>
+                  Display estimates are up to {PROVISIONAL_OPENING_HEIGHTS.door} m for door height,{" "}
+                  {PROVISIONAL_OPENING_HEIGHTS.window} m for window height, and {PROVISIONAL_OPENING_HEIGHTS.sill} m for sill height.
+                </li>
+              )
             )}
           </ul>
           <ViewerBoundary onReturnToPlan={() => setSelectedView("plan")}>

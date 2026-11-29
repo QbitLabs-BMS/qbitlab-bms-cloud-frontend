@@ -37,6 +37,7 @@ const scene: BuildingScene = {
   walls: [],
   frames: [],
   glazing: [],
+  worldUnitsPerSourcePixel: 0.05,
   estimatedScale: true,
   reviewRequired: true,
 };
@@ -74,13 +75,35 @@ describe("floor plan model workflow", () => {
     expect(screen.getByText("Existing floor plan")).toBeVisible();
     fireEvent.click(await screen.findByRole("button", { name: "Generate 3D Model" }));
     expect(await screen.findByText("Manual review required.")).toBeVisible();
-    expect(screen.getByText(/Uncalibrated scale/)).toBeVisible();
+    expect(screen.getByText("Uncalibrated scale. Estimated preview proportions.")).toBeVisible();
     expect(reader.requestGeneration).toHaveBeenCalledExactlyOnceWith(scope, expect.anything());
     expect(reader.getDraft).toHaveBeenCalledExactlyOnceWith(scope, expect.anything(), 1);
     expect(reader.getPublished).not.toHaveBeenCalled();
 
     fireEvent.click(await screen.findByRole("button", { name: "Return to plan from viewer" }));
     expect(screen.getByText("Existing floor plan")).toBeVisible();
+  });
+
+  it.each([true, false])("labels opening estimates according to the scale (estimated: %s)", async (estimatedScale) => {
+    const reader = createReader();
+    reader.getPublished.mockResolvedValueOnce({
+      ...scene,
+      estimatedScale,
+      frames: [{ position: [1, 1, 1], size: [1, 1, 1], rotationY: 0 }],
+    });
+    render(view(reader, "published"));
+    const openModel = screen.getByRole("button", { name: "3D Model" });
+    await waitFor(() => expect(openModel).toBeEnabled());
+    fireEvent.click(openModel);
+
+    if (estimatedScale) {
+      expect(screen.getByText("Uncalibrated scale. Estimated preview proportions.")).toBeVisible();
+      expect(screen.getByText("Opening heights are estimated.")).toBeVisible();
+      expect(screen.queryByText(/2\.05 m/)).toBeNull();
+    } else {
+      expect(screen.getByText("Calibrated plan scale.")).toBeVisible();
+      expect(screen.getByText(/Display estimates are up to 2\.05 m/)).toBeVisible();
+    }
   });
 
   it("uses only published models on the user page and preserves 2D if none exists", async () => {

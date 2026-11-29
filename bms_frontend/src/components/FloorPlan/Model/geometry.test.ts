@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { buildScene, decodeBuildingModel, sourceToWorld, type BuildingPlan } from "./geometry";
+import { buildScene, decodeBuildingModel, sourceToWorld, type BuildingPlan, type PlanPoint } from "./geometry";
 
 const plan: BuildingPlan = {
   widthPixels: 1000,
@@ -25,7 +25,59 @@ describe("building scene geometry", () => {
     const scene = buildScene({ ...plan, metersPerPixel: null, reviewRequired: undefined });
     expect(scene.estimatedScale).toBe(true);
     expect(scene.reviewRequired).toBe(true);
-    expect(scene.walls[1].position).toEqual([1.5, 1.5, 1.2]);
+    expect(scene.walls[1].position).toEqual(sourceToWorld([150, 120], 1.5, scene.worldUnitsPerSourcePixel));
+  });
+
+  it("renders the same uncalibrated proportions and anchor at both resolutions despite image padding", () => {
+    const outline: PlanPoint[] = [[60, 70], [420, 70], [420, 310], [60, 310]];
+    const lowResolution: BuildingPlan = {
+      ...plan,
+      widthPixels: 499,
+      heightPixels: 400,
+      metersPerPixel: null,
+      floor: { id: "boundary", outline },
+      rooms: [{ id: "room", outline }],
+      walls: [
+        { id: "left", start: [60, 100], end: [140, 100], thicknessPixels: 4 },
+        { id: "right", start: [160, 100], end: [420, 100], thicknessPixels: 4 },
+      ],
+      openings: [{ kind: "window", start: [140, 100], end: [160, 100], wallIds: ["left", "right"] }],
+    };
+    const upscale = ([x, z]: PlanPoint): PlanPoint => [x * 4, z * 4];
+    const highResolution: BuildingPlan = {
+      ...lowResolution,
+      widthPixels: 2400,
+      heightPixels: 1900,
+      floor: { id: "boundary", outline: outline.map(upscale) },
+      rooms: [{ id: "room", outline: outline.map(upscale) }],
+      walls: lowResolution.walls.map((wall) => ({
+        ...wall, start: upscale(wall.start), end: upscale(wall.end), thicknessPixels: wall.thicknessPixels * 4,
+      })),
+      openings: lowResolution.openings.map((opening) => ({
+        ...opening, start: upscale(opening.start), end: upscale(opening.end),
+      })),
+    };
+    const original = structuredClone(lowResolution);
+    const { worldUnitsPerSourcePixel: lowScale, ...low } = buildScene(lowResolution);
+    const { worldUnitsPerSourcePixel: highScale, ...high } = buildScene(highResolution);
+
+    expect(lowResolution).toEqual(original);
+    expect(low.estimatedScale).toBe(true);
+    expect(high).toEqual(low);
+    expect(highScale * 4).toBe(lowScale);
+    expect(360 * lowScale).toBeCloseTo(6 * lowResolution.wallHeightMeters);
+    const anchor: PlanPoint = [195, 135];
+    expect(sourceToWorld(anchor, 1, lowScale)).toEqual(sourceToWorld(upscale(anchor), 1, highScale));
+    expect(low.bounds.center[1]).toBe(1.5);
+    expect(low.bounds.radius).toBeCloseTo(Math.hypot(18, 3, 12) / 2);
+  });
+
+  it("can scale a narrow wall and rejects a zero-length uncalibrated footprint", () => {
+    const wall = { id: "wall", start: [1, 1], end: [2, 1], thicknessPixels: 2 } as const;
+    const uncalibrated = { ...plan, metersPerPixel: null, openings: [] };
+    const scene = buildScene({ ...uncalibrated, walls: [wall] });
+    expect(scene.walls[0].size).toEqual([9, 3, 18]);
+    expect(() => buildScene({ ...uncalibrated, walls: [{ ...wall, end: wall.start }] })).toThrow(/invalid/);
   });
 
   it("bridges a split door with a lintel while leaving the gap open underneath", () => {
@@ -108,6 +160,7 @@ describe("schema 1.0 model envelope", () => {
       geometry: { ...geometry, rooms: [...geometry.rooms, ...geometry.rooms], extra: "allowed" },
     }, 1);
     expect(scene.estimatedScale).toBe(false);
+    expect(scene.worldUnitsPerSourcePixel).toBe(0.04);
     expect(scene.reviewRequired).toBe(false);
     expect(scene.floor?.outline[2]).toEqual([4, 3.2]);
     expect(scene.rooms).toHaveLength(2);
@@ -115,7 +168,7 @@ describe("schema 1.0 model envelope", () => {
     expect(scene.glazing).toHaveLength(1);
   });
 
-  it("uses provisional scale for explicit null and flags missing review evidence", () => {
+  it("uses preview proportions for explicit null and flags missing review evidence", () => {
     const scene = decodeBuildingModel({
       ...envelope,
       geometry: {

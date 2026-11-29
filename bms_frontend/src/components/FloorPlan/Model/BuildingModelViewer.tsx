@@ -95,13 +95,14 @@ function CameraNavigation({ bounds, preset }: {
   const viewportWidth = useThree((state) => state.size.width);
   const viewportHeight = useThree((state) => state.size.height);
   const invalidate = useThree((state) => state.invalidate);
-  const aspect = viewportWidth / Math.max(viewportHeight, 1);
-  const fitAspect = Math.min(1, Math.max(aspect, 0.05));
+  const fitAspect = viewportWidth > 0 && viewportHeight > 0
+    ? Math.min(1, viewportWidth / viewportHeight)
+    : 0;
 
   useLayoutEffect(() => {
     const orbit = controls.current;
     const camera = orbit?.object;
-    if (!orbit || !(camera instanceof PerspectiveCamera)) return;
+    if (!orbit || !(camera instanceof PerspectiveCamera) || fitAspect === 0) return;
 
     const verticalHalfFov = camera.fov * Math.PI / 360;
     const halfFov = Math.atan(Math.tan(verticalHalfFov) * fitAspect);

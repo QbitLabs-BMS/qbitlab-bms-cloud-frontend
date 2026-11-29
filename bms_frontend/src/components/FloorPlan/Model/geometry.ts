@@ -23,6 +23,8 @@ export type BuildingScene = {
   walls: readonly ModelBox[];
   frames: readonly ModelBox[];
   glazing: readonly ModelBox[];
+  // Metres for calibrated scenes and display units for uncalibrated previews.
+  worldUnitsPerSourcePixel: number;
   estimatedScale: boolean;
   reviewRequired: boolean;
 };
@@ -54,8 +56,8 @@ export type BuildingPlan = {
   reviewRequired?: boolean;
 };
 
-// Display-only scale and opening elevations. Surveyed dimensions are not available for these values.
-export const PROVISIONAL_METERS_PER_PIXEL = 0.01;
+const PREVIEW_SPAN_TO_WALL_HEIGHT = 6;
+// Opening elevations are display estimates.
 export const PROVISIONAL_OPENING_HEIGHTS = { door: 2.05, window: 1.2, sill: 0.9 };
 const EPSILON = 0.000001;
 const OPENING_TOLERANCE_PX = 12;
@@ -172,8 +174,8 @@ function lengthOf({ start, end }: Segment) {
   return Math.hypot(end[0] - start[0], end[1] - start[1]);
 }
 
-export function sourceToWorld(point: PlanPoint, elevation: number, metersPerPixel: number): ModelBox["position"] {
-  return [point[0] * metersPerPixel, elevation, point[1] * metersPerPixel];
+export function sourceToWorld(point: PlanPoint, elevation: number, worldUnitsPerSourcePixel: number): ModelBox["position"] {
+  return [point[0] * worldUnitsPerSourcePixel, elevation, point[1] * worldUnitsPerSourcePixel];
 }
 
 function pointAlong(segment: Segment, distance: number, length: number): PlanPoint {
@@ -212,12 +214,12 @@ function fail(): never {
   throw new InvalidModelGeometryError("This model contains invalid or excessive geometry.");
 }
 
-function validatePlan(plan: BuildingPlan, scale: number) {
-  const { widthPixels, heightPixels, wallHeightMeters, floor, rooms, walls, openings } = plan;
+function validatePlan(plan: BuildingPlan) {
+  const { widthPixels, heightPixels, metersPerPixel, wallHeightMeters, floor, rooms, walls, openings } = plan;
   if (
     !Number.isSafeInteger(widthPixels) || widthPixels < 1 || widthPixels > 5000 ||
     !Number.isSafeInteger(heightPixels) || heightPixels < 1 || heightPixels > 5000 ||
-    !Number.isFinite(scale) || scale <= 0 || scale > 10 ||
+    (metersPerPixel !== null && (!Number.isFinite(metersPerPixel) || metersPerPixel <= 0 || metersPerPixel > 10)) ||
     !Number.isFinite(wallHeightMeters) || wallHeightMeters < 1 || wallHeightMeters > 10 ||
     walls.length < 1 || walls.length > 2000 || openings.length > 2000 || rooms.length > 500
   ) fail();
@@ -278,18 +280,50 @@ function nearWallEnd(point: PlanPoint, wall: PlanWall) {
   );
 }
 
-function trackBounds(surfaces: readonly ModelSurface[], boxes: readonly ModelBox[]): BuildingScene["bounds"] {
+function horizontalBounds() {
   let minX = Infinity;
   let minZ = Infinity;
   let maxX = -Infinity;
   let maxZ = -Infinity;
-  let maxY = 0;
   function include(x: number, z: number) {
     minX = Math.min(minX, x);
     minZ = Math.min(minZ, z);
     maxX = Math.max(maxX, x);
     maxZ = Math.max(maxZ, z);
   }
+  return { include, extents: () => ({ minX, minZ, maxX, maxZ }) };
+}
+
+function previewScale({ floor, rooms, walls, openings, wallHeightMeters }: BuildingPlan, wallById: ReadonlyMap<string, PlanWall>) {
+  const { include, extents } = horizontalBounds();
+  function includeSegment({ start, end }: Segment, thicknessPixels: number) {
+    const dx = end[0] - start[0];
+    const dz = end[1] - start[1];
+    const length = Math.hypot(dx, dz);
+    const halfX = Math.abs(dz / length) * thicknessPixels / 2;
+    const halfZ = Math.abs(dx / length) * thicknessPixels / 2;
+    include(Math.min(start[0], end[0]) - halfX, Math.min(start[1], end[1]) - halfZ);
+    include(Math.max(start[0], end[0]) + halfX, Math.max(start[1], end[1]) + halfZ);
+  }
+  for (const { outline } of floor ? [floor, ...rooms] : rooms) {
+    for (const point of outline) include(...point);
+  }
+  for (const wall of walls) {
+    includeSegment(wall, wall.thicknessPixels);
+  }
+  for (const opening of openings) {
+    const thickness = Math.min(...opening.wallIds.map((id) => (wallById.get(id) ?? fail()).thicknessPixels));
+    includeSegment(opening, thickness);
+  }
+  const { minX, minZ, maxX, maxZ } = extents();
+  const span = Math.max(maxX - minX, maxZ - minZ);
+  if (!Number.isFinite(span) || span <= 0) fail();
+  return PREVIEW_SPAN_TO_WALL_HEIGHT * wallHeightMeters / span;
+}
+
+function trackBounds(surfaces: readonly ModelSurface[], boxes: readonly ModelBox[]): BuildingScene["bounds"] {
+  const { include, extents } = horizontalBounds();
+  let maxY = 0;
   for (const surface of surfaces) {
     for (const [x, z] of surface.outline) include(x, z);
   }
@@ -302,6 +336,7 @@ function trackBounds(surfaces: readonly ModelSurface[], boxes: readonly ModelBox
     include(x + halfX, z + halfZ);
     maxY = Math.max(maxY, y + height / 2);
   }
+  const { minX, minZ, maxX, maxZ } = extents();
   if (!Number.isFinite(minX)) fail();
   return {
     center: [(minX + maxX) / 2, maxY / 2, (minZ + maxZ) / 2],
@@ -310,11 +345,11 @@ function trackBounds(surfaces: readonly ModelSurface[], boxes: readonly ModelBox
 }
 
 export function buildScene(plan: BuildingPlan): BuildingScene {
-  const scale = plan.metersPerPixel === null ? PROVISIONAL_METERS_PER_PIXEL : plan.metersPerPixel;
-  validatePlan(plan, scale);
-  const wallHeight = plan.wallHeightMeters;
+  validatePlan(plan);
   const wallById = new Map(plan.walls.map((wall) => [wall.id, wall]));
   if (wallById.size !== plan.walls.length) fail();
+  const scale = plan.metersPerPixel ?? previewScale(plan, wallById);
+  const wallHeight = plan.wallHeightMeters;
 
   const walls: ModelBox[] = [];
   const frames: ModelBox[] = [];
@@ -371,7 +406,10 @@ export function buildScene(plan: BuildingPlan): BuildingScene {
 
   const scaleSurface = (surface: ModelSurface): ModelSurface => ({
     id: surface.id,
-    outline: surface.outline.map(([x, z]) => [x * scale, z * scale]),
+    outline: surface.outline.map((point) => {
+      const [x, , z] = sourceToWorld(point, 0, scale);
+      return [x, z];
+    }),
   });
   const floor = plan.floor ? scaleSurface(plan.floor) : null;
   const rooms = plan.rooms.map(scaleSurface);
@@ -382,6 +420,7 @@ export function buildScene(plan: BuildingPlan): BuildingScene {
     walls,
     frames,
     glazing,
+    worldUnitsPerSourcePixel: scale,
     estimatedScale: plan.metersPerPixel === null,
     reviewRequired: plan.reviewRequired !== false,
   };
