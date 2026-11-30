@@ -49,9 +49,29 @@ function readPublished(scope: FloorPlanModelScope, signal: AbortSignal) {
 }
 
 function sameSource(saved: FloorPlanDraft, base: FloorPlanDraft) {
-  return saved.sourceSha256.toLowerCase() === base.sourceSha256.toLowerCase() &&
+  return saved.sourceRevision === base.sourceRevision &&
+    saved.sourceSha256.toLowerCase() === base.sourceSha256.toLowerCase() &&
     saved.geometry.source.width === base.geometry.source.width &&
     saved.geometry.source.height === base.geometry.source.height;
+}
+
+function orderedGeometry(geometry: GeometryDocument) {
+  return JSON.stringify(geometry, (_key, value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+    const object = value as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(object).sort().map((key) => [key, object[key]]));
+  });
+}
+
+export function isSameDraftRevision(current: FloorPlanDraft, base: FloorPlanDraft) {
+  return sameSource(current, base) && current.revisionNo === base.revisionNo &&
+    current.revisionId.toLowerCase() === base.revisionId.toLowerCase();
+}
+
+export function matchesSavedDraft(saved: FloorPlanDraft, base: FloorPlanDraft, geometry: GeometryDocument) {
+  return sameSource(saved, base) && saved.revisionNo === base.revisionNo + 1 &&
+    saved.revisionId.toLowerCase() !== base.revisionId.toLowerCase() &&
+    orderedGeometry(saved.geometry) === orderedGeometry(geometry);
 }
 
 async function readGeneration(scope: FloorPlanModelScope, signal: AbortSignal, request = false): Promise<GenerationStatus> {
@@ -97,10 +117,8 @@ export const floorPlanModelApi = {
       handle403Redirect: false,
     });
     const saved = decodeFloorPlanDraft(payload, base.sourceRevision);
-    if (!sameSource(saved, base) ||
-        saved.revisionId.toLowerCase() === base.revisionId.toLowerCase() ||
-        saved.revisionNo !== base.revisionNo + 1) {
-      throw new InvalidModelGeometryError("The server returned an unexpected draft revision.");
+    if (!matchesSavedDraft(saved, base, geometry)) {
+      throw new InvalidModelGeometryError("The server returned a draft that differs from the submitted correction.");
     }
     return saved;
   },

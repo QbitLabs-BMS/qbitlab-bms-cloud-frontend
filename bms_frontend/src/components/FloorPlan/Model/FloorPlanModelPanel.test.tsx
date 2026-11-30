@@ -6,7 +6,7 @@ import UserViewFloorPlan from "@/components/Buildings/FloorPlans/UserViewFloorPl
 import ViewFloorPlan from "../ViewFloorPlan";
 import FloorPlanModelPanel from "./FloorPlanModelPanel";
 import { decodeFloorPlanDraft, reopenGeometryReview, type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
-import type { FloorPlanModelReader, ModelAudience } from "./useFloorPlanModel";
+import { discardDraftCorrections, type FloorPlanModelReader, type ModelAudience } from "./useFloorPlanModel";
 
 vi.mock("./BuildingModelViewer", () => ({
   default: ({ scene, onReturnToPlan }: { scene: BuildingScene; onReturnToPlan: () => void }) => (
@@ -83,6 +83,7 @@ function view(reader: FloorPlanModelReader, audience: ModelAudience, floorPlanId
 
 afterEach(() => {
   cleanup();
+  discardDraftCorrections({ tenantId, siteId, floorPlanId });
   transport.mockReset();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -316,6 +317,85 @@ describe("admin geometry correction", () => {
     fireEvent.click(screen.getByRole("button", { name: "Verify source in test" }));
     fireEvent.click(screen.getByRole("button", { name: "Make test correction" }));
   }
+
+  const successorId = "00000000-0000-4000-8000-000000000004";
+  const successor = { ...modelPayload, revisionId: successorId, revisionNo: 2, geometry: reviewedGeometry(testDraft.geometry) };
+
+  async function saveReviewedDraft() {
+    const page = openFloorPlan("admin");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit geometry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Verify source in test" }));
+    fireEvent.click(screen.getByRole("button", { name: "Complete review in test" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save reviewed draft" }));
+    return page;
+  }
+
+  function putCount() {
+    return transport.mock.calls.filter(([, options]) => options?.method === "PUT").length;
+  }
+
+  it("recovers a committed save after timeout and navigation without replaying the PUT", async () => {
+    const reordered = JSON.parse(JSON.stringify(successor, (_key, value: unknown) =>
+      value && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).reverse()) : value));
+    transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing)
+      .mockRejectedValueOnce(new DOMException("Timed out", "TimeoutError"))
+      .mockResolvedValueOnce(status).mockResolvedValueOnce(reordered).mockRejectedValueOnce(missing)
+      .mockResolvedValueOnce(status).mockResolvedValueOnce(reordered).mockRejectedValueOnce(missing);
+    const page = await saveReviewedDraft();
+    expect(await screen.findByText(/draft save timed out/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save reviewed draft" })).toBeDisabled();
+    page.unmount();
+    openFloorPlan("admin");
+    const publish = await screen.findByRole("button", { name: "Publish model" });
+    expect(publish).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Check save outcome" }));
+    expect(await screen.findByText("Draft revision 2 saved. Ready to publish.")).toBeVisible();
+    expect(publish).toBeEnabled();
+    expect(putCount()).toBe(1);
+  });
+
+  it("preserves review after a failed reconciliation and allows explicit retry after confirming the original base", async () => {
+    transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing)
+      .mockRejectedValueOnce({ status: 502 }).mockRejectedValueOnce(new Error("Read failed"))
+      .mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing)
+      .mockResolvedValueOnce(successor);
+    await saveReviewedDraft();
+    expect(await screen.findByText(/Could not confirm the draft save/)).toBeVisible();
+    const save = screen.getByRole("button", { name: "Save reviewed draft" });
+    const publish = screen.getByRole("button", { name: "Publish model" });
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Check save outcome" }));
+    expect(await screen.findByText(/Could not check the save outcome/)).toBeVisible();
+    expect(save).toBeDisabled();
+    expect(publish).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Check save outcome" }));
+    expect(await screen.findByText(/original revision is still current/)).toBeVisible();
+    expect(save).toBeEnabled();
+    expect(putCount()).toBe(1);
+    expect(publish).toBeDisabled();
+    fireEvent.click(save);
+    expect(await screen.findByText("Draft revision 2 saved. Ready to publish.")).toBeVisible();
+    expect(publish).toBeEnabled();
+    const puts = transport.mock.calls.filter(([, options]) => options?.method === "PUT");
+    expect(puts).toHaveLength(2);
+    expect(puts[1][0]).toBe(puts[0][0]);
+    expect(puts[1][1].body).toBe(puts[0][1].body);
+  });
+
+  it("blocks replay and publication when a newer draft has different review flags", async () => {
+    const different = { ...successor, geometry: { ...successor.geometry, reviewConfirmed: false } };
+    transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing)
+      .mockResolvedValueOnce(different)
+      .mockResolvedValueOnce(status).mockResolvedValueOnce(different).mockRejectedValueOnce(missing);
+    await saveReviewedDraft();
+    expect(await screen.findByText(/Could not confirm the draft save/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Check save outcome" }));
+    expect(await screen.findByText(/server revision differs from your save attempt/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save reviewed draft" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Publish model" })).toBeDisabled();
+    expect(putCount()).toBe(1);
+  });
 
   it("saves review separately, publishes, and corrects from the publication when the remaining draft is older", async () => {
     let draft = testDraft;

@@ -174,7 +174,7 @@ export function useFloorPlanModel(
   };
 }
 
-type WorkingDraft = { base: FloorPlanDraft; geometry: GeometryDocument };
+type WorkingDraft = { base: FloorPlanDraft; geometry: GeometryDocument; attemptedGeometry?: GeometryDocument };
 const workingCopies = new Map<string, WorkingDraft>();
 
 function warnBeforeUnload(event: BeforeUnloadEvent) {
@@ -209,13 +209,19 @@ export function useDraftCorrections(scope: FloorPlanModelScope, audience: ModelA
 
   useEffect(() => onSessionLoss(() => setWorking(undefined)), []);
 
+  function update(draft: WorkingDraft) {
+    workingCopies.set(key, draft);
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    setWorking(draft);
+  }
+
   return {
     working,
     stage: (base: FloorPlanDraft, geometry: GeometryDocument) => {
-      const draft = { base, geometry };
-      workingCopies.set(key, draft);
-      window.addEventListener("beforeunload", warnBeforeUnload);
-      setWorking(draft);
+      if (!working?.attemptedGeometry) update({ base, geometry });
+    },
+    setAttemptedGeometry: (attemptedGeometry?: GeometryDocument) => {
+      if (working) update({ ...working, attemptedGeometry });
     },
     clear: () => {
       discardDraftCorrections(scope);

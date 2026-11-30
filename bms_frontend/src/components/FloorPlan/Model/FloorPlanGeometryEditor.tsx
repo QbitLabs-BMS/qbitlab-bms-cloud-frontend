@@ -9,7 +9,8 @@ import {
 import FloorPlanModelReviewPanel from "./FloorPlanModelReviewPanel";
 import { pointInSourceImage, verifiedSourceRaster } from "./sourcePlanImage";
 
-type Layer = "walls" | "doors" | "windows" | "rooms";
+const layers = ["walls", "rooms", "doors", "windows"] as const;
+type Layer = typeof layers[number];
 type Selection = { layer: Layer | "buildingBoundary"; index: number };
 type Pick =
   | { kind: "wall"; start?: SourcePoint }
@@ -92,6 +93,10 @@ function elementName(selection: Selection, item: { id?: string }) {
     `${layerNames[selection.layer]} ${selection.index + 1}${item.id ? ` (${item.id})` : ""}`;
 }
 
+function reviewKey(layer: Selection["layer"], index: number, id?: string) {
+  return JSON.stringify([layer, index, layer === "buildingBoundary" ? undefined : id]);
+}
+
 function pointList(points: SourcePoint[]) {
   return points.map(([x, y]) => `${x},${y}`).join(" ");
 }
@@ -105,6 +110,7 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
 }) {
   const [verified, setVerified] = useState(false);
   const [selection, setSelection] = useState<Selection>({ layer: "buildingBoundary", index: 0 });
+  const [reviewSelection, setReviewSelection] = useState<Set<string>>(() => new Set());
   const [pick, setPick] = useState<Pick>();
   const [calibration, setCalibration] = useState<[SourcePoint, SourcePoint]>();
   const [distance, setDistance] = useState("");
@@ -129,17 +135,30 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
 
   function change(next: GeometryDocument) {
     setProblem("");
+    setReviewSelection(new Set());
     onChange(reopenGeometryReview(geometry, next));
   }
 
-  function confirmElement() {
-    if (!selected || !elementNeedsReview(selected)) return;
-    const { layer, index } = selection;
-    const confirm = <T extends object>(item: T) => ({ ...item, uncertain: false, manualReview: false });
-    const reviewed = layer === "buildingBoundary"
-      ? { ...geometry, buildingBoundary: confirm(buildingBoundary) }
-      : { ...geometry, [layer]: geometry[layer].map((item, position) => position === index ? confirm(item) : item) };
-    onChange({ ...reviewed, reviewConfirmed: false });
+  function confirmElements(keys: ReadonlySet<string>) {
+    if (disabled || pick || !keys.size) return;
+    let changed = false;
+    function confirm<T extends { id?: string; uncertain?: boolean; manualReview?: boolean }>(
+      item: T, layer: Selection["layer"], index: number,
+    ) {
+      if (!keys.has(reviewKey(layer, index, item.id)) || !elementNeedsReview(item)) return item;
+      changed = true;
+      return { ...item, uncertain: false, manualReview: false };
+    }
+    const reviewed = {
+      ...geometry,
+      buildingBoundary: confirm(buildingBoundary, "buildingBoundary", 0),
+      walls: walls.map((wall, index) => confirm(wall, "walls", index)),
+      rooms: rooms.map((room, index) => confirm(room, "rooms", index)),
+      doors: doors.map((door, index) => confirm(door, "doors", index)),
+      windows: windows.map((window, index) => confirm(window, "windows", index)),
+      reviewConfirmed: false,
+    };
+    if (changed) onChange(reviewed);
   }
 
   function editOpening(next: GeometryDocument["doors"][number]) {
@@ -226,12 +245,13 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
     change({ ...geometry, scale: { ...scale, calibrated: true, metersPerPixel: metresPerPixel } });
   }
 
-  function shapeProps(layer: Selection["layer"], index: number, item: { uncertain?: boolean; manualReview?: boolean }) {
+  function shapeProps(layer: Selection["layer"], index: number, item: { id?: string; uncertain?: boolean; manualReview?: boolean }) {
     const active = layer === selection.layer && index === selection.index;
     const pending = elementNeedsReview(item);
+    const selectedForReview = reviewSelection.has(reviewKey(layer, index, item.id));
     return {
-      stroke: pending ? "#fbbf24" : active ? "#22d3ee" : "#2563eb",
-      strokeWidth: active ? 4 : 2,
+      stroke: selectedForReview ? "#c084fc" : pending ? "#fbbf24" : active ? "#22d3ee" : "#2563eb",
+      strokeWidth: active || selectedForReview ? 4 : 2,
       strokeDasharray: pending ? "6 3" : undefined,
       vectorEffect: "non-scaling-stroke" as const,
       className: pick ? "pointer-events-none" : "cursor-pointer",
@@ -239,7 +259,16 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
     };
   }
 
-  const layers: Layer[] = ["walls", "doors", "windows", "rooms"];
+  const reviewGroups = [
+    { label: "boundary", elements: [{ key: reviewKey("buildingBoundary", 0), label: layerNames.buildingBoundary }] },
+    ...layers.map((layer) => ({
+      label: layer,
+      elements: geometry[layer].map((item, index) => ({
+        key: reviewKey(layer, index, item.id),
+        label: elementName({ layer, index }, item),
+      })),
+    })),
+  ];
   const pendingPoint = pick?.kind === "wall" ? pick.start : pick?.kind === "scale" ? pick.first : undefined;
   const instruction = pick?.kind === "wall" ? `Select the wall's ${pick.start ? "end" : "start"} point.` :
     pick?.kind === "scale" ? `Select the ${pick.first ? "second" : "first"} calibration point.` :
@@ -251,7 +280,7 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
     <section aria-label="Geometry editor" className="space-y-3 rounded-2xl border border-white/10 bg-slate-900 p-3 sm:p-4">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
         <h2 className="font-semibold text-slate-100">Geometry editor</h2>
-        <p className="text-amber-200">Amber dashed elements require administrator review.</p>
+        <p className="text-slate-200">Dashed elements require review. Purple outlines mark the review selection.</p>
       </div>
       <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(16rem,21rem)]">
         <RegisteredPlan
@@ -325,8 +354,18 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
               ))}
             </select>
           </label>
-          <FloorPlanModelReviewPanel geometry={geometry} selected={selected} onConfirmElement={confirmElement}
-            onChange={onChange} picking={!!pick} />
+          <FloorPlanModelReviewPanel geometry={geometry} selected={selected}
+            onConfirmElement={() => {
+              if (selected) {
+                const id = selection.layer === "buildingBoundary" ? undefined : geometry[selection.layer][selection.index]?.id;
+                confirmElements(new Set([reviewKey(selection.layer, selection.index, id)]));
+              }
+            }}
+            onChange={onChange} picking={!!pick} groups={reviewGroups} selection={reviewSelection}
+            onSelect={setReviewSelection} onConfirmSelection={() => {
+              confirmElements(reviewSelection);
+              setReviewSelection(new Set());
+            }} />
           <div className="max-h-44 space-y-1 overflow-y-auto" aria-label="Element points">
             {points.map(([x, y], index) => (
               <div key={index} className="flex flex-wrap items-center gap-1.5">

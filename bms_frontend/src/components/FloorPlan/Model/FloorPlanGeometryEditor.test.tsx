@@ -148,7 +148,7 @@ it("confirms each selected element and suitability before overall review, then r
     fireEvent.click(button("Confirm selected element"));
     expect(screen.getByText("Selected element reviewed.")).toBeVisible();
   }
-  expect(screen.getByText("0 elements require review.")).toBeVisible();
+  expect(screen.getByText(/0 elements require review\./)).toBeVisible();
   expect(overall).toBeDisabled();
   fireEvent.click(button("Confirm architectural suitability"));
   expect(overall).toBeEnabled();
@@ -164,7 +164,64 @@ it("confirms each selected element and suitability before overall review, then r
   expect(current()?.windows[0]).toMatchObject({ uncertain: false, manualReview: false });
   expect(current()?.reviewConfirmed).toBe(false);
   expect(overall).toBeDisabled();
-  expect(screen.getByText("1 element requires review.")).toBeVisible();
+  expect(screen.getByText(/1 element requires review\./)).toBeVisible();
+});
+
+it("highlights individually and group-selected elements and reviews only those explicitly confirmed", async () => {
+  const { changed, current } = open();
+  await loadPlan();
+  const progress = screen.getByRole("progressbar", { name: "Element review progress" });
+  const confirm = button("Confirm selected elements");
+  const boundary = screen.getByRole("checkbox", { name: "Building boundary" });
+  const overlay = screen.getByLabelText("Geometry overlay");
+  const highlighted = () => overlay.querySelectorAll('[stroke="#c084fc"]');
+
+  expect(progress).toHaveAttribute("max", "6");
+  expect(progress).toHaveAttribute("value", "0");
+  expect(confirm).toBeDisabled();
+  fireEvent.click(boundary);
+  fireEvent.click(button("Select all walls"));
+  expect(highlighted()).toHaveLength(3);
+  fireEvent.click(screen.getByRole("checkbox", { name: "Wall 2 (right)" }));
+  expect(highlighted()).toHaveLength(2);
+  expect(changed).not.toHaveBeenCalled();
+
+  fireEvent.click(confirm);
+  expect(current()?.buildingBoundary).toMatchObject({ manualReview: false, uncertain: false });
+  expect(current()?.walls[0]).toMatchObject({ manualReview: false, uncertain: false });
+  expect(current()?.walls[1]).toEqual(geometry.walls[1]);
+  expect(highlighted()).toHaveLength(0);
+  expect(progress).toHaveAttribute("value", "2");
+  expect(screen.getByText(/2 of 6 reviewed. 4 elements require review/)).toBeVisible();
+
+  for (const layer of ["rooms", "doors", "windows"]) fireEvent.click(button(`Select all ${layer}`));
+  expect(highlighted()).toHaveLength(3);
+  fireEvent.click(button("Clear selection"));
+  expect(confirm).toBeDisabled();
+  expect(highlighted()).toHaveLength(0);
+  expect(changed).toHaveBeenCalledTimes(1);
+  fireEvent.click(button("Select all elements"));
+  expect(highlighted()).toHaveLength(6);
+  expect(progress).toHaveAttribute("value", "2");
+  fireEvent.click(confirm);
+  expect(progress).toHaveAttribute("value", "6");
+  expect(current()?.reviewConfirmed).toBe(false);
+
+  const overall = screen.getByRole("checkbox", { name: "Confirm overall model review" });
+  expect(overall).toBeDisabled();
+  fireEvent.click(button("Confirm architectural suitability"));
+  fireEvent.click(overall);
+  expect(current()?.reviewConfirmed).toBe(true);
+  fireEvent.click(button("Select all elements"));
+  select("walls:0");
+  fireEvent.change(screen.getByLabelText("Wall thickness (px)"), { target: { value: "8" } });
+  expect(highlighted()).toHaveLength(0);
+  expect(progress).toHaveAttribute("value", "3");
+  for (const element of [current()?.walls[0], current()?.doors[0], current()?.windows[0]]) {
+    expect(element).toMatchObject({ manualReview: true, uncertain: true });
+  }
+  expect(current()?.reviewConfirmed).toBe(false);
+  expect(overall).toBeDisabled();
 });
 
 it("calibrates from two original pixels and allows global wall-height edits", async () => {
