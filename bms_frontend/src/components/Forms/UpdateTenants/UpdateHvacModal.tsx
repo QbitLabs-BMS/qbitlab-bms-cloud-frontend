@@ -1,5 +1,5 @@
 import EquipmentSubtypeSelect from "@/components/Equipment/EquipmentSubtypeSelect";
-import { canConfigureEquipment, hvacUnitTypes, equipmentSubtype } from "@/utils/hvacEquipment";
+import { canConfigureEquipment, hvacUnitTypeLabels, hvacUnitTypes } from "@/utils/hvacEquipment";
 import { canonicalProtocol } from "@/utils/hvacProtocol";
 import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -212,10 +212,11 @@ const UpdateHvacModal: FC<UpdateHvacModalProps> = ({
               disabled={saving}
             >
               {form.unitType === "" && <option value="" disabled>Select the existing unit type</option>}
-              {hvacUnitTypes.map((type) => <option key={type}>{type}</option>)}
+              {hvacUnitTypes.map((type) => <option key={type} value={type}>{hvacUnitTypeLabels[type]}</option>)}
             </BmsSelect>
             <EquipmentSubtypeSelect
-              current={equipmentSubtype(hvac)}
+              current={hvac?.visualEquipmentSubtype ?? null}
+              unitType={form.unitType}
               value={form.visualEquipmentSubtype}
               onChange={(value) => setField("visualEquipmentSubtype", value)}
               disabled={saving}

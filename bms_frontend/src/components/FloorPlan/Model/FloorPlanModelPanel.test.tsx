@@ -329,19 +329,18 @@ describe("floor-plan page model requests", () => {
   };
   const hvac = { hvacId: legacy.itemId, hvacName: legacy.itemName, visualEquipmentSubtype: "CEILING_CASSETTE" as const };
 
-  it("shows one primary plan in Buildings and retains the optional legacy marker popup", async () => {
+  it("shows one primary plan in Buildings and lists the historical equipment in the sidebar", async () => {
     transport.mockResolvedValueOnce({ ...modelPayload, geometry: reviewedGeometry(testDraft.geometry) });
     vi.mocked(BmsApi.getFloorPlanPlacements).mockResolvedValueOnce([legacy]);
     vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValueOnce([hvac]);
     openFloorPlan("published");
 
     expect(await screen.findByRole("img", { name: "Original floor plan" })).toBeVisible();
-    expect(screen.getByAltText("Floor plan")).not.toBeVisible();
+    expect(screen.getAllByAltText(/floor plan/i)).toHaveLength(1);
     expect(screen.queryByRole("button", { name: /Align equipment/ })).toBeNull();
-    fireEvent.click(screen.getByText("Legacy placement reference"));
-    expect(screen.getByAltText("Floor plan")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: legacy.itemName }));
-    expect(screen.getByText("Ceiling cassette")).toBeVisible();
+    expect(screen.queryByText("Legacy placement reference")).not.toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: "Equipment sidebar" })).toHaveTextContent(legacy.itemName);
+    expect(screen.getByText(/12.0% · Y: 34.0% · Unlocked · 90° · 2.4 m/)).toBeVisible();
   });
 
   it("uses only the wrapper when raster verification fails", async () => {
@@ -353,7 +352,7 @@ describe("floor-plan page model requests", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "3D Model" })).toBeEnabled());
     expect(screen.getAllByRole("img", { name: "Floor plan" })).toHaveLength(1);
     expect(screen.queryByText("Legacy placement reference")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: legacy.itemName })).toBeVisible();
+    expect(screen.getByRole("complementary", { name: "Equipment sidebar" })).toHaveTextContent(legacy.itemName);
   });
 
   it("shows equipment in the 3D draft after the administrator saves a confirmed alignment", async () => {
@@ -370,13 +369,15 @@ describe("floor-plan page model requests", () => {
     openFloorPlan("admin");
 
     const preview = await screen.findByRole("button", { name: "3D Draft" });
-    const image = await screen.findByRole("img", { name: "Original floor plan" });
+    await screen.findByRole("img", { name: "Original floor plan" });
     fireEvent.click(preview);
     expect(await screen.findByRole("button", { name: "Return to plan from viewer" })).toBeVisible();
     expect(screen.queryByLabelText(legacy.itemName)).toBeNull();
+    expect(screen.queryByAltText(/floor plan/i)).not.toBeInTheDocument();
     expect(screen.getByText("Unaligned equipment: 1")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Return to plan from viewer" }));
 
+    const image = await screen.findByRole("img", { name: "Original floor plan" });
     vi.spyOn(image, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 300));
     fireEvent.click(screen.getByRole("button", { name: `Align equipment: ${legacy.itemName}` }));
     fireEvent.click(image, { clientX: 200, clientY: 150 });

@@ -1,9 +1,9 @@
 import EquipmentSubtypeSelect from "@/components/Equipment/EquipmentSubtypeSelect";
-import { canSetSubtypeOnCreate } from "@/utils/hvacEquipment";
+import { canSetSubtypeOnCreate, hvacUnitTypeLabels, hvacUnitTypes } from "@/utils/hvacEquipment";
 import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Cpu } from "lucide-react";
-import { Controller, useForm } from "react-hook-form";
+import { Controller, useForm, useWatch } from "react-hook-form";
 
 import {
   BmsButton,
@@ -55,6 +55,7 @@ export default function HvacForm({
     formState: { errors, isSubmitting },
   } = form;
 
+  const unitType = useWatch({ control: form.control, name: "unitType" });
   const disabled = busy || isSubmitting;
 
   return (
@@ -142,11 +143,7 @@ export default function HvacForm({
             </span>
 
             <BmsSelect disabled={disabled} {...register("unitType")}>
-              <option value="OTHER">Other</option>
-              <option value="AHU">AHU</option>
-              <option value="SPLIT">Split</option>
-              <option value="VRF">VRF</option>
-              <option value="FAN_COIL">Fan Coil</option>
+              {hvacUnitTypes.map((type) => <option key={type} value={type}>{hvacUnitTypeLabels[type]}</option>)}
             </BmsSelect>
 
             {errors.unitType?.message && (
@@ -157,7 +154,7 @@ export default function HvacForm({
           </label>
 
           <Controller control={form.control} name="visualEquipmentSubtype" render={({ field }) => (
-            <EquipmentSubtypeSelect value={field.value} onChange={(value) => field.onChange(value ?? null)} disabled={disabled} />
+            <EquipmentSubtypeSelect unitType={unitType} value={field.value} onChange={(value) => field.onChange(value ?? null)} disabled={disabled} />
           )} />
 
           <label className="block space-y-2 md:col-span-2">

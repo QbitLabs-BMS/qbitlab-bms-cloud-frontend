@@ -215,12 +215,11 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     setPlacementError(null);
   }
 
-  function handlePlaceItem(hvac: HvacDto, x: number, y: number, sourceRevision?: number) {
+  function handlePlaceItem(hvac: HvacDto, x: number, y: number, sourceRevision: number) {
     const itemId = hvac.hvacId;
     if (!itemId || activePlacementChange.current || failedChange) return;
     const existing = visiblePlacements.find((placement) => placement.itemId === itemId);
-    if (existing?.locked || (existing && sourceRevision == null)) return;
-    if (sourceRevision != null && !canAlign) return;
+    if (existing?.locked || !canAlign) return;
 
     stagePlacement({
       itemId,
@@ -230,8 +229,9 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
       x,
       y,
       locked: false,
-      coordinateFrame: sourceRevision == null ? "LEGACY_WRAPPER_PERCENT" : "SOURCE_IMAGE_PERCENT_V1",
-      ...(sourceRevision != null && { sourceRevision, alignmentStatus: "CURRENT_SOURCE" as const }),
+      coordinateFrame: "SOURCE_IMAGE_PERCENT_V1",
+      sourceRevision,
+      alignmentStatus: "CURRENT_SOURCE",
     });
     setSelectedItemId(null);
   }
@@ -240,7 +240,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     if (activePlacementChange.current || failedChange) return;
     const placement = visiblePlacements.find((item) => item.itemId === itemId);
     if (!placement || placement.locked || (placement.x === x && placement.y === y)) return;
-    if (hasStaleSource(placement) || (placement.coordinateFrame === "SOURCE_IMAGE_PERCENT_V1" && !canAlign)) return;
+    if (!canAlign || placement.coordinateFrame !== "SOURCE_IMAGE_PERCENT_V1" || hasStaleSource(placement)) return;
     stagePlacement({ ...placement, x, y });
   }
 
@@ -330,18 +330,18 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     }
   }
 
-  function handleToggleLock(itemId: string, locked: boolean) {
+  function handlePlacementSave(itemId: string, locked: boolean, saveDraft = false) {
     if (activePlacementChange.current || failedChange) return;
     const before = placements.find((item) => item.itemId === itemId);
-    const placement = visiblePlacements.find((item) => item.itemId === itemId);
-    if (!placement || (before?.locked && locked)) return;
+    const placement = saveDraft ? drafts.find((item) => item.itemId === itemId) : before;
+    if (!placement || (saveDraft && (!canAlign || before?.locked)) || (before?.locked && locked)) return;
     if (hasStaleSource(before) && before?.locked) {
       if (!locked && canAlign && before.alignmentStatus === "STALE_SOURCE") {
         return changePlacement({ itemId, itemType: before.itemType, before, requested: { ...before, locked: false }, recoverStale: true }, "submit");
       }
       return;
     }
-    const requested = { ...(before?.locked ? before : placement), locked };
+    const requested = { ...placement, locked };
     if (samePlacement(before, requested)) return;
     if (hasStaleSource(requested)) {
       setPlacementError("This placement refers to an older floor plan image. Pick its location on the current source image before saving.");
@@ -656,9 +656,10 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
                   sourceRevision={source?.revision}
                   onAlignItem={canAlign && source ? setSelectedItemId : undefined}
                   canRecoverStale={canAlign}
+                  draftItemIds={drafts.map((item) => item.itemId)}
                   selectedItemId={selectedItemId}
                   onSelectItem={setSelectedItemId}
-                  onToggleLock={handleToggleLock}
+                  onToggleLock={handlePlacementSave}
                   onRemoveItem={handleRemoveItem}
                 />
               </fieldset>
@@ -677,8 +678,8 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
                 selectedItemId={selectedItemId}
                 onPlaceItem={handlePlaceItem}
                 onMoveItem={handleMoveItem}
-                onToggleLock={handleToggleLock}
-                onRemoveItem={handleRemoveItem}
+                onToggleLock={handlePlacementSave}
+                onSaveDraft={(itemId, locked) => handlePlacementSave(itemId, locked, true)}
               />
             </div>
           </>}

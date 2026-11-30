@@ -6,7 +6,7 @@ import RegisteredPlan from "../Model/RegisteredPlan";
 import type { BuildingScene } from "../Model/geometry";
 import { pointInSourceImage } from "../Model/sourcePlanImage";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Lock, Unlock, Trash2, Loader2, ImageIcon, AlertCircle, Save, Settings2 } from "lucide-react";
+import { ImageIcon, AlertCircle, Settings2 } from "lucide-react";
 import type { HvacDto } from "@/api/bms";
 import type { FloorPlanPlacement } from "../types/floorplan.types";
 import { isFailedHvac } from "@/utils/hvac.utils";
@@ -24,10 +24,10 @@ type Props = {
   drafts: FloorPlanPlacement[];
   placementControlsDisabled: boolean;
   selectedItemId: string | null;
-  onPlaceItem: (hvac: HvacDto, x: number, y: number, sourceRevision?: number) => void;
+  onPlaceItem: (hvac: HvacDto, x: number, y: number, sourceRevision: number) => void;
   onMoveItem: (itemId: string, x: number, y: number) => void;
   onToggleLock: (itemId: string, locked: boolean) => Promise<void> | void;
-  onRemoveItem: (itemId: string) => Promise<void> | void;
+  onSaveDraft: (itemId: string, locked: boolean) => Promise<void> | void;
 };
 
 type DragState = {
@@ -44,14 +44,11 @@ export default function FloorPlanCanvas({
   onPlaceItem,
   onMoveItem,
   onToggleLock,
-  onRemoveItem,
+  onSaveDraft,
 }: Props) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
-  const legacyReference = useRef<HTMLDetailsElement>(null);
   const alignmentGuide = useRef<HTMLDivElement>(null);
 
-  const [alignmentItemId, setAlignmentItemId] = useState<string>();
   const [verifiedPlanKey, setVerifiedPlanKey] = useState<string>();
 
   const [settingsItemId, setSettingsItemId] = useState<string>();
@@ -59,7 +56,6 @@ export default function FloorPlanCanvas({
   const [infoItemId, setInfoItemId] = useState<string>();
   const [hoveredItemId, setHoveredItemId] = useState<string | null>(null);
   const [savingItemId, setSavingItemId] = useState<string | null>(null);
-  const [deletingItemId, setDeletingItemId] = useState<string | null>(null);
 
   const { resolvedImageUrl, imageLoadError, imageLoading } =
     useProtectedImageUrl(imageUrl);
@@ -70,53 +66,22 @@ export default function FloorPlanCanvas({
     hvacs.find((h) => (h.hvacId ?? h.externalDeviceId ?? "") === selectedItemId) ?? null;
 
   const selectedPlacement = placements.find((item) => item.itemId === selectedItemId);
-  const alignmentSelectionId = canAlign && source && selectedHvac && selectedPlacement &&
-    !isAlignedPlacement(selectedPlacement, source.revision) ? selectedPlacement.itemId : undefined;
-  const alignmentDraft = drafts.find((item) => item.itemId === alignmentItemId && isAlignedPlacement(item, source?.revision));
+  const sourcePlacements = placements.filter((item) => isAlignedPlacement(item, source?.revision));
+  const sourceDrafts = drafts.filter((item) => isAlignedPlacement(item, source?.revision));
 
   useEffect(() => {
-    if (!alignmentSelectionId) return;
-    legacyReference.current?.removeAttribute("open");
-    alignmentGuide.current?.focus();
-  }, [alignmentSelectionId]);
+    if (canAlign && selectedItemId) alignmentGuide.current?.focus();
+  }, [canAlign, selectedItemId]);
 
   const hvacMap = useMemo(() => {
     return new Map(hvacs.map((h) => [h.hvacId ?? h.externalDeviceId ?? "", h] as const));
   }, [hvacs]);
 
-  function clamp(value: number, min: number, max: number) {
-    return Math.max(min, Math.min(max, value));
-  }
-
-  function clientToPercent(clientX: number, clientY: number, frame?: FloorPlanPlacement["coordinateFrame"]) {
-    const element = frame === "SOURCE_IMAGE_PERCENT_V1" ? imageRef.current : containerRef.current;
-    const rect = element?.getBoundingClientRect();
-    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
-
-    const x = ((clientX - rect.left) / rect.width) * 100;
-    const y = ((clientY - rect.top) / rect.height) * 100;
-
-    return {
-      x: clamp(x, 0, 100),
-      y: clamp(y, 0, 100),
-    };
-  }
-
-  function handleCanvasClick(e: React.MouseEvent<HTMLDivElement>) {
-    if (source || !selectedHvac || !resolvedImageUrl || placementControlsDisabled) return;
-
-    const point = clientToPercent(e.clientX, e.clientY);
-    if (!point) return;
-
-    onPlaceItem(selectedHvac, point.x, point.y);
-  }
-
   function handlePointerDown(
     e: React.PointerEvent<HTMLDivElement>,
     placement: FloorPlanPlacement
   ) {
-    if (placement.locked || placementControlsDisabled || savingItemId === placement.itemId ||
-        (placement.coordinateFrame === "SOURCE_IMAGE_PERCENT_V1" && !canAlign)) {
+    if (!sourceReady || !canAlign || placement.locked || placementControlsDisabled || savingItemId === placement.itemId) {
       return;
     }
 
@@ -126,15 +91,14 @@ export default function FloorPlanCanvas({
   }
 
   function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
-    if (!dragState || placementControlsDisabled) return;
+    if (!sourceReady || !dragState || placementControlsDisabled) return;
 
-    const activePlacement = placements.find((p) => p.itemId === dragState.itemId);
-    if (!activePlacement || activePlacement.locked) return;
+    const activePlacement = sourcePlacements.find((p) => p.itemId === dragState.itemId);
+    const rect = imageRef.current?.getBoundingClientRect();
+    if (!activePlacement || activePlacement.locked || !rect) return;
 
-    const point = clientToPercent(e.clientX, e.clientY, activePlacement.coordinateFrame);
-    if (!point) return;
-
-    onMoveItem(dragState.itemId, point.x, point.y);
+    const point = pointInSourceImage(e.clientX, e.clientY, rect, 100, 100);
+    if (point) onMoveItem(dragState.itemId, ...point);
   }
 
   function handlePointerUp(e: React.PointerEvent<HTMLDivElement>) {
@@ -148,33 +112,12 @@ export default function FloorPlanCanvas({
     setDragState(null);
   }
 
-  async function handleToggleLock(
-    e: React.MouseEvent<HTMLButtonElement>,
-    placement: FloorPlanPlacement,
-    locked = !placement.locked
-  ) {
-    e.stopPropagation();
-
+  async function applyPlacementAction(itemId: string, action: () => Promise<void> | void) {
     try {
-      setSavingItemId(placement.itemId);
-      await onToggleLock(placement.itemId, locked);
+      setSavingItemId(itemId);
+      await action();
     } finally {
       setSavingItemId(null);
-    }
-  }
-
-  async function handleRemove(
-    e: React.MouseEvent<HTMLButtonElement>,
-    placement: FloorPlanPlacement
-  ) {
-    e.preventDefault();
-    e.stopPropagation();
-
-    try {
-      setDeletingItemId(placement.itemId);
-      await onRemoveItem(placement.itemId);
-    } finally {
-      setDeletingItemId(null);
     }
   }
 
@@ -200,9 +143,8 @@ export default function FloorPlanCanvas({
       hvac?.hvacName ?? hvac?.name ?? placement.itemName ?? "Unnamed HVAC";
 
     const isSaving = savingItemId === placement.itemId;
-    const isDeleting = deletingItemId === placement.itemId;
     const isDraft = drafts.some((item) => item.itemId === placement.itemId);
-    const disabled = placementControlsDisabled || isSaving || isDeleting;
+    const disabled = placementControlsDisabled || isSaving;
 
     return (
       <div
@@ -278,54 +220,6 @@ export default function FloorPlanCanvas({
                 <Settings2 className="size-3.5" />
               </button>
             )}
-            {isDraft && (
-              <button
-                type="button"
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => handleToggleLock(e, placement, false)}
-                disabled={disabled}
-                className="rounded-full bg-white/10 p-1.5 hover:bg-white/15 disabled:opacity-60"
-                title="Save position"
-                aria-label="Save position"
-              >
-                <Save className="h-3.5 w-3.5" />
-              </button>
-            )}
-            <button
-              type="button"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => handleToggleLock(e, placement)}
-              disabled={disabled}
-              className={`rounded-full p-1.5 transition disabled:cursor-not-allowed disabled:opacity-60 ${
-                placement.locked
-                  ? "bg-white/10 hover:bg-white/20"
-                  : "bg-white/10 hover:bg-white/15"
-              }`}
-              title={placement.locked ? "Unlock item" : "Lock item"}
-            >
-              {isSaving ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : placement.locked ? (
-                <Lock className="h-3.5 w-3.5" />
-              ) : (
-                <Unlock className="h-3.5 w-3.5" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => handleRemove(e, placement)}
-              disabled={disabled || placement.locked}
-              className="rounded-full bg-rose-500/90 p-1.5 text-white transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-60"
-              title="Remove from floor plan"
-            >
-              {isDeleting ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Trash2 className="h-3.5 w-3.5" />
-              )}
-            </button>
           </div>
 
           {(infoItemId === placement.itemId || (!infoItemId && hoveredItemId === placement.itemId)) && (
@@ -338,14 +232,11 @@ export default function FloorPlanCanvas({
     );
   }
 
-  const sourcePlacements = placements.filter((item) => isAlignedPlacement(item, source?.revision));
-  const wrapperPlacements = placements.filter((item) => !item.coordinateFrame || item.coordinateFrame === "LEGACY_WRAPPER_PERCENT");
-  const settings = [...sourcePlacements, ...wrapperPlacements].find((item) => item.itemId === settingsItemId && !item.locked);
+  const settings = sourceReady && sourcePlacements.find((item) => item.itemId === settingsItemId && !item.locked);
   const settingsDefaults = equipmentDimensions[equipmentSubtype(hvacMap.get(settingsItemId ?? ""))];
 
   const wrapper = (
-    <div ref={containerRef} className="relative overflow-hidden rounded-3xl border border-white/10 bg-slate-950/40"
-      style={{ minHeight: 600 }} onClick={handleCanvasClick}>
+    <div className="relative overflow-hidden rounded-3xl border border-white/10 bg-slate-950/40" style={{ minHeight: 600 }}>
       {imageLoadError ? (
         <div className="flex min-h-[600px] items-center justify-center p-6 text-center text-rose-300">
           <AlertCircle className="mr-2 size-5" />{imageLoadError}
@@ -358,12 +249,6 @@ export default function FloorPlanCanvas({
         <div className="flex min-h-[600px] items-center justify-center gap-2 p-6 text-slate-400">
           <ImageIcon className="size-5 text-blue-300" />{imageLoading ? "Loading floor plan..." : "No floor plan image"}
         </div>
-      )}
-      {resolvedImageUrl && wrapperPlacements.map(renderPlacement)}
-      {!source && resolvedImageUrl && selectedHvac && (
-        <p className="pointer-events-none absolute bottom-4 left-4 rounded-xl bg-slate-950/90 px-4 py-2 text-sm text-white">
-          Click on the plan to place {selectedHvac.hvacName ?? selectedHvac.name}.
-        </p>
       )}
     </div>
   );
@@ -388,75 +273,66 @@ export default function FloorPlanCanvas({
           <p className="w-full text-xs text-slate-400">Clear a field to use the model default. Mounting elevation is measured from the floor to the equipment base.</p>
         </fieldset>
       )}
-      {drafts.length > 0 && <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-amber-200">
-        {drafts.map((item) => <button type="button" key={item.itemId} className="underline disabled:opacity-60"
-          disabled={placementControlsDisabled} onClick={() => onDiscardDraft(item.itemId)}>
-          Discard unsaved placement for {item.itemName}
-        </button>)}
-      </div>}
+      {!source && <p className="text-sm text-amber-200">
+        Verified placement is unavailable because this plan has no registered source image. Historical placements are listed in the equipment sidebar.
+      </p>}
+      {source && !sourceReady && <p className="text-sm text-amber-200">
+        Verified placement requires the original floor plan image to pass verification.
+      </p>}
+      {canAlign && selectedHvac && (
+        <div ref={alignmentGuide} tabIndex={-1} className="rounded-xl border border-cyan-400/25 bg-cyan-950/50 p-3 text-sm text-cyan-100">
+          <p className="font-semibold">Place {selectedHvac.hvacName ?? selectedHvac.name}</p>
+          {sourceReady && (selectedPlacement?.locked ? (
+            <>
+              <p>Unlock this placement before choosing a position.</p>
+              <BmsButton type="button" variant="secondary" size="sm" className="mt-2"
+                disabled={placementControlsDisabled || savingItemId === selectedPlacement.itemId}
+                onClick={() => void applyPlacementAction(selectedPlacement.itemId, () => onToggleLock(selectedPlacement.itemId, false))}>
+                Unlock to place
+              </BmsButton>
+            </>
+          ) : <p>Click the verified floor plan to choose a position.</p>)}
+        </div>
+      )}
       <div onPointerMove={handlePointerMove} onPointerUp={handlePointerUp} onPointerCancel={handlePointerUp}>
-        {source && (
-          <>
-            {canAlign && selectedHvac && (
-              <div ref={alignmentGuide} tabIndex={-1} className="mb-3 rounded-xl border border-cyan-400/25 bg-cyan-950/50 p-3 text-sm text-cyan-100">
-                {alignmentSelectionId && <p className="font-semibold">Align {selectedHvac.hvacName ?? selectedHvac.name}</p>}
-                <p aria-live="polite">
-                  {!sourceReady
-                    ? "A verified source image is required to pick a new position."
-                    : selectedPlacement?.locked
-                      ? "Unlock this placement to pick a fresh position on the verified source image."
-                      : `Pick a position for ${selectedHvac.hvacName ?? selectedHvac.name} on the verified source image.`}
-                </p>
-                {sourceReady && alignmentSelectionId && selectedPlacement?.locked && (
-                  <BmsButton type="button" variant="secondary" size="sm" className="mt-2"
-                    disabled={placementControlsDisabled || savingItemId === selectedPlacement.itemId}
-                    onClick={(event) => void handleToggleLock(event, selectedPlacement, false)}>
-                    Unlock to align
-                  </BmsButton>
-                )}
-              </div>
-            )}
-            {!selectedHvac && canAlign && alignmentDraft && (
-              <div className="mb-3 rounded-xl border border-cyan-400/25 bg-cyan-950/50 p-3 text-sm text-cyan-100">
-                <p className="font-semibold">Review alignment for {alignmentDraft.itemName}</p>
-                <p>Review the marker on the plan and confirm the new position when prompted.</p>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  <BmsButton type="button" variant="primary" size="sm"
-                    disabled={placementControlsDisabled || savingItemId === alignmentDraft.itemId}
-                    onClick={(event) => void handleToggleLock(event, alignmentDraft, false)}>
-                    Confirm and save
-                  </BmsButton>
-                  <BmsButton type="button" variant="secondary" size="sm"
-                    disabled={placementControlsDisabled || savingItemId === alignmentDraft.itemId}
-                    onClick={(event) => void handleToggleLock(event, alignmentDraft, true)}>
-                    Confirm, save and lock
-                  </BmsButton>
-                </div>
-              </div>
-            )}
-            <RegisteredPlan key={sourceKey}
-              resolvedImageUrl={resolvedImageUrl} imageLoadError={imageLoadError} source={source} imageRef={imageRef}
-              onReady={(ready) => setVerifiedPlanKey(ready ? sourceKey : undefined)}
-              fallback={resolvedImageUrl && wrapper}
-              onPick={canAlign && selectedHvac && !selectedPlacement?.locked && !placementControlsDisabled ? (event) => {
-                const point = pointInSourceImage(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect(), 100, 100);
-                if (point) {
-                  setAlignmentItemId(alignmentSelectionId);
-                  onPlaceItem(selectedHvac, ...point, source.revision);
-                }
-              } : undefined}>
-              {(ready) => ready && sourcePlacements.map(renderPlacement)}
-            </RegisteredPlan>
-          </>
-        )}
-        {!source && wrapper}
-        {sourceReady && wrapperPlacements.length > 0 && (
-          <details ref={legacyReference} className="mt-3 rounded-xl border border-white/15 p-2">
-            <summary className="cursor-pointer px-2 py-1 text-sm font-medium text-slate-200">Legacy placement reference</summary>
-            <div className="mt-2">{wrapper}</div>
-          </details>
-        )}
+        {source ? (
+          <RegisteredPlan key={sourceKey}
+            resolvedImageUrl={resolvedImageUrl} imageLoadError={imageLoadError} source={source} imageRef={imageRef}
+            onReady={(ready) => setVerifiedPlanKey(ready ? sourceKey : undefined)}
+            fallback={resolvedImageUrl && wrapper}
+            onPick={canAlign && selectedHvac && !selectedPlacement?.locked && !placementControlsDisabled ? (event) => {
+              const point = pointInSourceImage(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect(), 100, 100);
+              if (point) onPlaceItem(selectedHvac, ...point, source.revision);
+            } : undefined}>
+            {(ready) => ready && sourcePlacements.map(renderPlacement)}
+          </RegisteredPlan>
+        ) : wrapper}
       </div>
+      {drafts.map((draft) => (
+        <div key={draft.itemId} className="rounded-xl border border-cyan-400/25 bg-cyan-950/50 p-3 text-sm text-cyan-100">
+          <p className="font-semibold">Review placement for {draft.itemName}</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {sourceReady && sourceDrafts.includes(draft) && (
+              <>
+                <BmsButton type="button" variant="primary" size="sm"
+                  disabled={placementControlsDisabled || savingItemId === draft.itemId}
+                  onClick={() => void applyPlacementAction(draft.itemId, () => onSaveDraft(draft.itemId, false))}>
+                  Confirm and save
+                </BmsButton>
+                <BmsButton type="button" variant="secondary" size="sm"
+                  disabled={placementControlsDisabled || savingItemId === draft.itemId}
+                  onClick={() => void applyPlacementAction(draft.itemId, () => onSaveDraft(draft.itemId, true))}>
+                  Confirm, save and lock
+                </BmsButton>
+              </>
+            )}
+            <BmsButton type="button" variant="ghost" size="sm" disabled={placementControlsDisabled}
+              onClick={() => onDiscardDraft(draft.itemId)}>
+              Discard unsaved placement for {draft.itemName}
+            </BmsButton>
+          </div>
+        </div>
+      ))}
     </div>
   );
 }

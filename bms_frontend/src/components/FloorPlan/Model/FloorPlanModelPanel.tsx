@@ -72,7 +72,6 @@ function validationMessage(error: unknown) {
 function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUrl, children, equipment, equipmentPreview }: Props) {
   const { working, stage, setAttemptedGeometry, clear } = useDraftCorrections(scope, audience);
   const [selectedView, setSelectedView] = useState<ModelView | null>(working ? "editor" : null);
-  const [editorOpened, setEditorOpened] = useState(!!working);
   const [editorCycle, setEditorCycle] = useState(0);
   const [verifiedSource, setVerifiedSource] = useState<string>();
   const [saving, setSaving] = useState(false);
@@ -132,11 +131,6 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     });
     return () => { abort(); unsubscribe(); };
   }, []);
-
-  function openEditor() {
-    setEditorOpened(true);
-    setSelectedView("editor");
-  }
 
   function finishRequest(controller: AbortController) {
     if (pending.current === controller) pending.current = null;
@@ -304,7 +298,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           </BmsButton>
           {canEdit && (
             <BmsButton type="button" size="sm" variant={view === "editor" ? "primary" : "secondary"}
-              aria-pressed={view === "editor"} onClick={openEditor}>
+              aria-pressed={view === "editor"} onClick={() => setSelectedView("editor")}>
               <Pencil size={16} aria-hidden /> Edit geometry
             </BmsButton>
           )}
@@ -351,11 +345,13 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
         </div>
       </BmsCard>
 
-      <div hidden={view !== "plan" && (canEdit || showModel)} className="space-y-6">
-        {typeof children === "function" ? children(planSource) : children}
-      </div>
-      {canEdit && editorOpened && (
-        <div hidden={view !== "editor"} className="space-y-3">
+      {!(canEdit && view === "editor") && !showModel && (
+        <div className="space-y-6">
+          {typeof children === "function" ? children(planSource) : children}
+        </div>
+      )}
+      {canEdit && view === "editor" && (
+        <div className="space-y-3">
           <FloorPlanGeometryEditor
             key={sourceKey}
             imageUrl={imageUrl}

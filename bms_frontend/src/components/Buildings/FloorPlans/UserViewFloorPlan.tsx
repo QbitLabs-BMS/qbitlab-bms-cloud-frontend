@@ -334,7 +334,7 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
         {(source) => {
           const sourceKey = source && JSON.stringify([floorPlanImageUrl, resolvedImageUrl, source.revision, source.sha256, source.width, source.height]);
           const sourceReady = sourceKey !== undefined && sourceKey === verifiedPlanKey && !imageLoadError;
-          const legacy = placements.filter((item) => !item.coordinateFrame || item.coordinateFrame === "LEGACY_WRAPPER_PERCENT");
+          const unaligned = placements.filter((item) => !sourceReady || !isAlignedPlacement(item, source?.revision));
           const wrapper = (
             <div className="relative overflow-clip rounded-3xl border border-white/10 bg-slate-950/40" style={{ minHeight: 600 }}>
               {imageLoadError ? (
@@ -342,10 +342,7 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
                   <AlertCircle className="size-5" />{imageLoadError}
                 </div>
               ) : resolvedImageUrl ? (
-                <>
-                  <img src={resolvedImageUrl} alt="Floor plan" className="block h-auto w-full select-none object-contain" draggable={false} />
-                  {legacy.map(renderMarker)}
-                </>
+                <img src={resolvedImageUrl} alt="Floor plan" className="block h-auto w-full select-none object-contain" draggable={false} />
               ) : (
                 <div className="flex min-h-150 items-center justify-center p-6 text-slate-400">
                   {imageLoading ? "Loading floor plan..." : "No floor plan image"}
@@ -354,21 +351,46 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
             </div>
           );
           return (
-            <BmsCard variant="section" className="space-y-4 p-4">
-              {source && <RegisteredPlan key={sourceKey}
-                resolvedImageUrl={resolvedImageUrl} imageLoadError={imageLoadError} source={source}
-                onReady={(ready) => setVerifiedPlanKey(ready ? sourceKey : undefined)}
-                fallback={resolvedImageUrl && wrapper}>
-                {(ready) => ready && placements.filter((item) => isAlignedPlacement(item, source.revision)).map(renderMarker)}
-              </RegisteredPlan>}
-              {!source && wrapper}
-              {sourceReady && legacy.length > 0 && (
-                <details className="rounded-xl border border-white/15 p-2">
-                  <summary className="cursor-pointer px-2 py-1 text-sm font-medium text-slate-200">Legacy placement reference</summary>
-                  <div className="mt-2">{wrapper}</div>
-                </details>
+            <div className={`grid min-w-0 gap-4 ${unaligned.length > 0 ? "xl:grid-cols-[minmax(0,1fr)_minmax(14rem,20rem)]" : ""}`}>
+              <BmsCard variant="section" className="min-w-0 space-y-3 p-4">
+                {!sourceReady && <p className="text-sm text-amber-200">
+                  {source
+                    ? "Equipment positions require the original floor plan image to pass verification."
+                    : "Verified placement is unavailable because this plan has no registered source image."}
+                </p>}
+                {source ? <RegisteredPlan key={sourceKey}
+                  resolvedImageUrl={resolvedImageUrl} imageLoadError={imageLoadError} source={source}
+                  onReady={(ready) => setVerifiedPlanKey(ready ? sourceKey : undefined)}
+                  fallback={resolvedImageUrl && wrapper}>
+                  {(ready) => ready && placements.filter((item) => isAlignedPlacement(item, source.revision)).map(renderMarker)}
+                </RegisteredPlan> : wrapper}
+              </BmsCard>
+              {unaligned.length > 0 && (
+                <aside aria-label="Equipment sidebar" className="min-w-0 xl:col-start-2">
+                  <BmsCard variant="section" className="space-y-3 p-4">
+                    <h2 className="font-semibold text-white">Unaligned equipment</h2>
+                    <ul className="space-y-3">
+                      {unaligned.map((item) => {
+                        const hvac = hvacMap.get(item.itemId);
+                        return (
+                          <li key={item.itemId} className="space-y-2 rounded-xl border border-white/10 p-3">
+                            <div className="flex items-center gap-2">
+                              <EquipmentIcon subtype={equipmentSubtype(hvac)} className="size-5 shrink-0 text-cyan-300" />
+                              <span className="min-w-0 break-words text-sm font-medium text-white">{hvac?.hvacName ?? hvac?.name ?? item.itemName}</span>
+                            </div>
+                            <p className="text-xs text-slate-400">
+                              X: {item.x.toFixed(1)}% · Y: {item.y.toFixed(1)}% · {item.locked ? "Locked" : "Unlocked"}
+                              {item.rotationDegrees != null && ` · ${item.rotationDegrees}°`}
+                              {item.mountingElevationMeters != null && ` · ${item.mountingElevationMeters} m`}
+                            </p>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </BmsCard>
+                </aside>
               )}
-            </BmsCard>
+            </div>
           );
         }}
       </FloorPlanModelPanel>
