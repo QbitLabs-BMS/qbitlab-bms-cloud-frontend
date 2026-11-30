@@ -10,10 +10,14 @@ vi.mock("@/keycloak", () => ({ keycloak: {
   hasRealmRole: (role: string) => auth.roles.includes(role),
 } }));
 vi.mock("@/api/bms", () => ({
-  BmsApi: { getHvacsByTenantSite: vi.fn(), getHvacLifecycle: vi.fn(), changeHvacLifecycle: vi.fn(), deleteHvac: vi.fn() },
+  BmsApi: { getHvacsByTenantSite: vi.fn(), getHvacSiteDetails: vi.fn(), getHvacLifecycle: vi.fn(), changeHvacLifecycle: vi.fn(), deleteHvac: vi.fn() },
 }));
 vi.mock("@/components/Hvac/HvacCommandPanel", () => ({ default: ({ historyOnly }: { historyOnly?: boolean }) => historyOnly ? <p>Read-only command history</p> : null }));
-vi.mock("./UpdateHvacModal", () => ({ default: () => null }));
+vi.mock("./UpdateHvacModal", () => ({
+  default: ({ form }: { form: { unitType: string; deviceId: string } }) => (
+    <output aria-label="Existing HVAC configuration">{form.unitType || "Select unit type"} | {form.deviceId}</output>
+  ),
+}));
 
 const tenantId = "045f186d-dfc5-49a9-861e-97e0fd22a4df";
 const siteId = "2e147972-3dc5-416e-bd34-5893f2a7a800";
@@ -147,6 +151,24 @@ describe("HVAC listing navigation", () => {
     expect(screen.getByText("HVAC-MO").closest(".ring-2")).not.toBeNull();
     expect(openManage().getByRole("menuitem", { name: "Edit HVAC" })).toBeVisible();
   });
+  it("loads the scoped functional unit type and device identity for a visual edit", async () => {
+    vi.mocked(BmsApi.getHvacSiteDetails).mockResolvedValue([
+      { hvacId: "hvac", tenantId: "another-tenant", siteId, unitType: "AHU", externalDeviceId: "wrong" },
+      { hvacId: "hvac", tenantId, siteId, unitType: "FAN_COIL", externalDeviceId: "fcu-1" },
+    ]);
+    await showListing();
+    fireEvent.click(openManage().getByRole("menuitem", { name: "Edit HVAC" }));
+    expect(await screen.findByLabelText("Existing HVAC configuration")).toHaveTextContent("FAN_COIL | fcu-1");
+    expect(BmsApi.getHvacSiteDetails).toHaveBeenCalledWith(tenantId, siteId, false);
+  });
+
+  it("asks for the existing functional type when the scoped API cannot supply it", async () => {
+    vi.mocked(BmsApi.getHvacSiteDetails).mockResolvedValue([]);
+    await showListing();
+    fireEvent.click(openManage().getByRole("menuitem", { name: "Edit HVAC" }));
+    expect(await screen.findByLabelText("Existing HVAC configuration")).toHaveTextContent("Select unit type");
+  });
+
   it("links Fault Mapping with all scope parameters and a scoped return", async () => {
     await showListing();
     fireEvent.click(openManage().getByRole("menuitem", { name: "Fault Mapping" }));
@@ -183,8 +205,8 @@ describe("HVAC asset lifecycle", () => {
     fireEvent.click(openManage().getByRole("menuitem", { name: label }));
     const dialog = within(await screen.findByRole("dialog", { name: label }));
     expect(BmsApi.changeHvacLifecycle).not.toHaveBeenCalled();
-    if (action === "decommission") expect(dialog.getByText(/irreversible.*Historical records are preserved/)).toBeVisible();
-    if (action !== "reactivate") expect(dialog.getByText(/will not automatically switch off/)).toBeVisible();
+    if (action === "decommission") await waitFor(() => expect(dialog.getByText(/irreversible.*Historical records are preserved/)).toBeVisible());
+    if (action !== "reactivate") await waitFor(() => expect(dialog.getByText(/will not automatically switch off/)).toBeVisible());
     fireEvent.click(dialog.getByRole("button", { name: label }));
     expect(await screen.findByText(`HVAC-MO lifecycle status is now ${result}.`)).toBeVisible();
     expect(BmsApi.changeHvacLifecycle).toHaveBeenCalledWith(tenantId, siteId, "hvac", action);

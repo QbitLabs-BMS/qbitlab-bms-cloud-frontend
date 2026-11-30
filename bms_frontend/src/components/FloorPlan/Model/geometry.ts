@@ -14,6 +14,7 @@ export type ModelBox = {
 };
 
 export type BuildingScene = {
+  source?: GeometryDocument["source"];
   bounds: {
     center: [x: number, y: number, z: number];
     radius: number;
@@ -213,7 +214,7 @@ export function buildGeometryScene(document: GeometryDocument): BuildingScene {
     if (lengthOf(opening) < 1 || Math.abs(opening.widthPx - lengthOf(opening)) > OPENING_TOLERANCE_PX) fail();
   }
 
-  return buildScene({
+  const scene = buildScene({
     widthPixels: source.width,
     heightPixels: source.height,
     metersPerPixel: scale.metersPerPixel,
@@ -224,6 +225,7 @@ export function buildGeometryScene(document: GeometryDocument): BuildingScene {
     openings: openings.map(({ kind, start, end, wallRefs }) => ({ kind, start, end, wallIds: wallRefs })),
     reviewRequired: !isModelReviewed(geometry),
   });
+  return { ...scene, source };
 }
 
 export function sourceDistance(start: PlanPoint, end: PlanPoint): number {

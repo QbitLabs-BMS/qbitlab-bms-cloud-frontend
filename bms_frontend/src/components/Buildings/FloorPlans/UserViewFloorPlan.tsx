@@ -1,15 +1,18 @@
+import EquipmentIcon from "@/components/Equipment/EquipmentIcon";
+import EquipmentDetails from "@/components/Equipment/EquipmentDetails";
+import { isAlignedPlacement } from "@/components/Equipment/equipmentPlacement";
+import RegisteredPlan from "@/components/FloorPlan/Model/RegisteredPlan";
+import { equipmentSubtype } from "@/utils/hvacEquipment";
 import BackButton from "@/components/common/BackButton";
 import { sitesParent } from "@/utils/siteNavigation";
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
-  Fan,
   Sparkles,
   Map as MapIcon,
   AlertCircle,
   CheckSquare,
-  Thermometer,
 } from "lucide-react";
 
 import { BmsApi, type FloorPlanDto, type HvacDto } from "@/api/bms";
@@ -18,7 +21,7 @@ import { BmsCard, BmsSelect } from "@/components/UI";
 import { useProtectedImageUrl } from "@/hooks/useProtectedImageUrl";
 import { isFailedHvac } from "@/utils/hvac.utils";
 
-import type { FloorPlanPlacement } from "../../../types/floorplan.types";
+import type { FloorPlanPlacement } from "@/components/FloorPlan/types/floorplan.types";
 
 export default function UserViewFloorPlan() {
   const { tenantId, siteId } = useParams<{ tenantId: string; siteId: string }>();
@@ -40,6 +43,7 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
   const [hvacs, setHvacs] = useState<HvacDto[]>([]);
   const [placements, setPlacements] = useState<FloorPlanPlacement[]>([]);
   const [hoveredItemId, setHoveredItemId] = useState<string | null>(null);
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
 
   const { resolvedImageUrl, imageLoadError, imageLoading } =
     useProtectedImageUrl(floorPlanImageUrl);
@@ -68,17 +72,21 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
     setErrorMessage(null);
 
     try {
-      const [plans, siteHvacs] = await Promise.all([
+      const [plans, details, listed] = await Promise.all([
         BmsApi.getFloorPlansByTenantSite(tenantId, siteId),
         BmsApi.getHvacFloorPlanDetails(tenantId, siteId),
+        BmsApi.getHvacsByTenantSite(tenantId, siteId, false, false).catch(() => []),
       ]);
       if (generation !== loadGeneration.current) return;
 
       const safePlans = Array.isArray(plans) ? plans : [];
-      const safeHvacs = Array.isArray(siteHvacs) ? siteHvacs : [];
+      const byId = new Map((Array.isArray(listed) ? listed : []).map((hvac) => [hvac.hvacId, hvac]));
+      for (const hvac of Array.isArray(details) ? details : []) {
+        byId.set(hvac.hvacId, { ...byId.get(hvac.hvacId), ...hvac });
+      }
 
       setFloorPlans(safePlans);
-      setHvacs(safeHvacs);
+      setHvacs([...byId.values()]);
 
       if (safePlans.length === 0) {
         setSelectedFloorPlanId(null);
@@ -142,6 +150,7 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
       BmsApi.getFloorPlanFileUrl(tenantId, siteId, floorPlanId)
     );
     setHoveredItemId(null);
+    setSelectedItemId(null);
     setPlacements([]);
 
     try {
@@ -161,21 +170,6 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
     }
   }
 
-  function formatTemp(value?: number | null) {
-    if (value == null) return "-";
-    return `${value.toFixed(1)}°C`;
-  }
-
-  function formatLastSeen(value?: string) {
-    if (!value) return "-";
-
-    const date = new Date(value);
-
-    if (Number.isNaN(date.getTime())) return value;
-
-    return date.toLocaleString();
-  }
-
   function getStatusDotClass(status?: string) {
     switch ((status ?? "").toUpperCase()) {
       case "ONLINE":
@@ -189,6 +183,40 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
       default:
         return "bg-slate-400";
     }
+  }
+
+  function renderMarker(placement: FloorPlanPlacement) {
+    const hvac = hvacMap.get(placement.itemId);
+    const failed = isFailedHvac(hvac);
+    const name = hvac?.hvacName ?? hvac?.name ?? placement.itemName;
+    const above = placement.y > 50;
+    const offset = `calc(${above ? 100 - placement.y : placement.y}% + 2rem)`;
+    const selected = selectedItemId === placement.itemId;
+
+    return (
+      <Fragment key={placement.itemId}>
+        <button type="button" aria-label={name} aria-expanded={selected || hoveredItemId === placement.itemId}
+          onMouseEnter={() => setHoveredItemId(placement.itemId)}
+          onMouseLeave={() => setHoveredItemId((id) => id === placement.itemId ? null : id)}
+          onClick={() => setSelectedItemId((id) => id === placement.itemId ? null : placement.itemId)}
+          className={`absolute flex max-w-[45%] -translate-x-1/2 -translate-y-1/2 items-center gap-2 rounded-xl border px-2 py-1.5 text-left text-white shadow-xl ${failed ? "border-rose-500/40 bg-slate-950 text-rose-200" : "border-cyan-400/25 bg-slate-950/90"}`}
+          style={{ left: `${placement.x}%`, top: `${placement.y}%` }}>
+          <EquipmentIcon subtype={equipmentSubtype(hvac)} rotation={placement.rotationDegrees ?? 0} className="size-6 shrink-0 text-cyan-300" />
+          <span className={`size-2 shrink-0 rounded-full ${getStatusDotClass(hvac?.status)}`} />
+          <span className="truncate text-xs font-semibold">{name}</span>
+        </button>
+        {(selected || (!selectedItemId && hoveredItemId === placement.itemId)) && (
+          <BmsCard variant="section" className="pointer-events-none absolute z-20 w-(--floor-details-width) bg-slate-950/95 p-3 [--floor-details-width:min(18rem,calc(100%_-_1rem))]"
+            style={{
+              left: `clamp(0.5rem, calc(${placement.x}% - var(--floor-details-width) / 2), calc(100% - var(--floor-details-width) - 0.5rem))`,
+              top: above ? undefined : offset,
+              bottom: above ? offset : undefined,
+            }}>
+            <EquipmentDetails hvac={hvac} name={name} />
+          </BmsCard>
+        )}
+      </Fragment>
+    );
   }
 
   if (loading) {
@@ -269,7 +297,7 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
 
               <span className="inline-flex items-center gap-2 rounded-full border border-emerald-400/20 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300">
                 <CheckSquare className="h-3.5 w-3.5" />
-                Visible HVACs: {placements.length}
+                Placed HVACs: {placements.length}
               </span>
             </div>
           </div>
@@ -300,195 +328,43 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
         </div>
       </BmsCard>
 
-      <FloorPlanModelPanel audience="published" scope={{ tenantId, siteId, floorPlanId: selectedFloorPlanId }}>
-        <BmsCard variant="section" className="p-4">
-          <div
-            className="relative overflow-clip rounded-3xl border border-white/10 bg-slate-950/40"
-            style={{ minHeight: 600 }}
-          >
-            {imageLoadError ? (
-              <div className="flex min-h-150 items-center justify-center p-6 text-center text-rose-300">
-                <div className="flex items-center gap-3 rounded-2xl border border-rose-500/20 bg-rose-500/10 px-4 py-3">
-                  <AlertCircle className="h-5 w-5" />
-                  {imageLoadError}
-                </div>
-              </div>
-            ) : resolvedImageUrl ? (
-              <img
-                src={resolvedImageUrl}
-                alt="Floor plan"
-                className="block h-auto w-full select-none object-contain"
-                draggable={false}
-              />
-            ) : (
-              <div className="flex min-h-150 items-center justify-center p-6 text-slate-400">
-                {imageLoading ? "Loading floor plan..." : "No floor plan image"}
-              </div>
-            )}
-
-            {resolvedImageUrl &&
-              placements.map((placement) => {
-                const hvac = hvacMap.get(placement.itemId);
-                const failed = isFailedHvac(hvac);
-                const hvacName =
-                  hvac?.hvacName ??
-                  hvac?.name ??
-                  placement.itemName ??
-                  "Unnamed HVAC";
-                const detailsAboveMarker = placement.y > 50;
-                const detailsOffset = `calc(${detailsAboveMarker ? 100 - placement.y : placement.y}% + 2.5rem)`;
-
-                return (
-                  <Fragment key={placement.itemId}>
-                    <div
-                      className="absolute -translate-x-1/2 -translate-y-1/2"
-                      style={{ left: `${placement.x}%`, top: `${placement.y}%` }}
-                      onMouseEnter={() => setHoveredItemId(placement.itemId)}
-                      onMouseLeave={() =>
-                        setHoveredItemId((previous) =>
-                          previous === placement.itemId ? null : previous
-                        )
-                      }
-                    >
-                      <div
-                        className={`flex min-w-35 items-center gap-2 rounded-2xl border px-3 py-2.5 shadow-2xl backdrop-blur-xl transition hover:scale-[1.02] ${
-                          failed
-                            ? "border-rose-500/30 bg-rose-500/10 text-rose-100"
-                            : "border-cyan-400/20 bg-slate-950/75 text-white"
-                        }`}
-                      >
-                        <div
-                          className={`flex h-9 w-9 items-center justify-center rounded-xl ${
-                            failed
-                              ? "bg-rose-500/10 text-rose-300"
-                              : "bg-cyan-500/10 text-cyan-300"
-                          }`}
-                        >
-                          <Fan
-                            className="h-4 w-4 animate-spin"
-                            style={{ animationDuration: "2s" }}
-                          />
-                        </div>
-
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`h-2.5 w-2.5 rounded-full ${getStatusDotClass(
-                                hvac?.status
-                              )}`}
-                            />
-
-                            <p className="truncate text-xs font-semibold">
-                              {hvacName}
-                            </p>
-                          </div>
-
-                          <p
-                            className={`truncate text-[11px] ${
-                              failed ? "text-rose-200" : "text-slate-400"
-                            }`}
-                          >
-                            {failed
-                              ? "Fault detected"
-                              : hvac?.deviceId || "No device ID"}
-                          </p>
-                        </div>
+      <FloorPlanModelPanel audience="published" scope={{ tenantId, siteId, floorPlanId: selectedFloorPlanId }}
+        equipment={{ placements, hvacs }}>
+        {(source) => {
+          const legacy = placements.filter((item) => !item.coordinateFrame || item.coordinateFrame === "LEGACY_WRAPPER_PERCENT");
+          return (
+            <BmsCard variant="section" className="space-y-4 p-4">
+              {source && <RegisteredPlan key={JSON.stringify([floorPlanImageUrl, source.revision, source.sha256, source.width, source.height])}
+                resolvedImageUrl={resolvedImageUrl} imageLoadError={imageLoadError} source={source}
+                fallback={legacy.length === 0 && resolvedImageUrl && (
+                  <img src={resolvedImageUrl} alt="Floor plan" className="block h-auto w-full" />
+                )}>
+                {(ready) => ready && placements.filter((item) => isAlignedPlacement(item, source.revision)).map(renderMarker)}
+              </RegisteredPlan>}
+              {(!source || legacy.length > 0) && (
+                <>
+                  {source && <p className="text-sm text-slate-400">Legacy placements on the original wrapper</p>}
+                  <div className="relative overflow-clip rounded-3xl border border-white/10 bg-slate-950/40" style={{ minHeight: 600 }}>
+                    {imageLoadError ? (
+                      <div className="flex min-h-150 items-center justify-center gap-2 p-6 text-rose-300">
+                        <AlertCircle className="size-5" />{imageLoadError}
                       </div>
-                    </div>
-
-                    {hoveredItemId === placement.itemId && hvac && (
-                      <BmsCard
-                        variant="section"
-                        className="pointer-events-none absolute z-20 w-(--floor-details-width) overflow-hidden bg-slate-950/95 p-3 text-white shadow-[0_24px_80px_rgba(0,0,0,0.45)] [--floor-details-width:min(18rem,calc(100%_-_1rem))] [overflow-wrap:anywhere]"
-                        style={{
-                          left: `clamp(0.5rem, calc(${placement.x}% - var(--floor-details-width) / 2), calc(100% - var(--floor-details-width) - 0.5rem))`,
-                          top: detailsAboveMarker ? undefined : detailsOffset,
-                          bottom: detailsAboveMarker ? detailsOffset : undefined,
-                        }}
-                      >
-                        <div className="mb-3 flex items-center gap-3">
-                          <div
-                            className={`flex h-10 w-10 items-center justify-center rounded-2xl ${
-                              failed
-                                ? "bg-rose-500/10 text-rose-300"
-                                : "bg-cyan-500/10 text-cyan-300"
-                            }`}
-                          >
-                            <Fan
-                              className="h-5 w-5 animate-spin"
-                              style={{ animationDuration: "2s" }}
-                            />
-                          </div>
-
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-sm font-semibold">
-                              {hvac.hvacName ?? hvac.name ?? "Unnamed HVAC"}
-                            </p>
-
-                            <p className="truncate text-xs text-slate-400">
-                              {hvac.deviceId || "No device ID"}
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-3 text-sm">
-                          <div>
-                            <p className="text-xs uppercase tracking-wide text-slate-500">
-                              Protocol
-                            </p>
-                            <p className="font-medium text-slate-200">
-                              {hvac.protocol || "-"}
-                            </p>
-                          </div>
-
-                          <div>
-                            <p className="text-xs uppercase tracking-wide text-slate-500">
-                              Unit Type
-                            </p>
-                            <p className="font-medium text-slate-200">
-                              {hvac.unitType || "-"}
-                            </p>
-                          </div>
-
-                          <div>
-                            <p className="text-xs uppercase tracking-wide text-slate-500">
-                              Status
-                            </p>
-                            <p
-                              className={`font-medium ${
-                                failed ? "text-rose-300" : "text-slate-200"
-                              }`}
-                            >
-                              {hvac.status || "-"}
-                            </p>
-                          </div>
-
-                          <div>
-                            <p className="inline-flex items-center gap-1 text-xs uppercase tracking-wide text-slate-500">
-                              <Thermometer className="h-3.5 w-3.5" />
-                              Temperature
-                            </p>
-                            <p className="font-medium text-slate-200">
-                              {formatTemp(hvac.temperature)}
-                            </p>
-                          </div>
-
-                          <div className="col-span-2">
-                            <p className="text-xs uppercase tracking-wide text-slate-500">
-                              Last Seen
-                            </p>
-                            <p className="font-medium text-slate-200">
-                              {formatLastSeen(hvac.lastSeenAt)}
-                            </p>
-                          </div>
-                        </div>
-                      </BmsCard>
+                    ) : resolvedImageUrl ? (
+                      <>
+                        <img src={resolvedImageUrl} alt="Floor plan" className="block h-auto w-full select-none object-contain" draggable={false} />
+                        {legacy.map(renderMarker)}
+                      </>
+                    ) : (
+                      <div className="flex min-h-150 items-center justify-center p-6 text-slate-400">
+                        {imageLoading ? "Loading floor plan..." : "No floor plan image"}
+                      </div>
                     )}
-                  </Fragment>
-                );
-              })}
-          </div>
-        </BmsCard>
+                  </div>
+                </>
+              )}
+            </BmsCard>
+          );
+        }}
       </FloorPlanModelPanel>
     </div>
   );

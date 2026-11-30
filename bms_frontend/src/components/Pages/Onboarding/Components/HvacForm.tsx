@@ -1,7 +1,9 @@
+import EquipmentSubtypeSelect from "@/components/Equipment/EquipmentSubtypeSelect";
+import { canSetSubtypeOnCreate } from "@/utils/hvacEquipment";
 import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Cpu } from "lucide-react";
-import { useForm } from "react-hook-form";
+import { Controller, useForm } from "react-hook-form";
 
 import {
   BmsButton,
@@ -42,6 +44,7 @@ export default function HvacForm({
       unitType: "OTHER",
       zone: "",
       protocol: "SIMULATOR",
+      visualEquipmentSubtype: null,
     },
   });
 
@@ -66,13 +69,17 @@ export default function HvacForm({
       <form
         className="space-y-5"
         onSubmit={handleSubmit(async (values) => {
-          await onAdd(values);
+          await onAdd({
+            ...values,
+            visualEquipmentSubtype: canSetSubtypeOnCreate() ? values.visualEquipmentSubtype ?? undefined : undefined,
+          });
 
           reset({
             ...values,
             hvacName: "",
             deviceId: "",
             zone: "",
+            visualEquipmentSubtype: null,
           });
         })}
       >
@@ -148,6 +155,10 @@ export default function HvacForm({
               </span>
             )}
           </label>
+
+          <Controller control={form.control} name="visualEquipmentSubtype" render={({ field }) => (
+            <EquipmentSubtypeSelect value={field.value} onChange={(value) => field.onChange(value ?? null)} disabled={disabled} />
+          )} />
 
           <label className="block space-y-2 md:col-span-2">
             <span className="text-sm font-medium text-slate-200">

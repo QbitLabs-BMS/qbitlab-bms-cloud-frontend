@@ -1,3 +1,5 @@
+import EquipmentSubtypeSelect from "@/components/Equipment/EquipmentSubtypeSelect";
+import { canConfigureEquipment, hvacUnitTypes, equipmentSubtype } from "@/utils/hvacEquipment";
 import { canonicalProtocol } from "@/utils/hvacProtocol";
 import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -25,14 +27,16 @@ import {
   BmsSelect,
 } from "@/components/UI";
 
+export type EditHvacForm = Omit<EditHvacRequest, "unitType"> & { unitType: EditHvacRequest["unitType"] | "" };
+
 type UpdateHvacModalProps = {
   open: boolean;
   tenantId: string;
   siteId: string;
   hvacId: string;
   hvac: HvacDto;
-  form: EditHvacRequest;
-  setForm: Dispatch<SetStateAction<EditHvacRequest>>;
+  form: EditHvacForm;
+  setForm: Dispatch<SetStateAction<EditHvacForm>>;
   onClose: () => void;
   onUpdated: () => void;
 };
@@ -42,6 +46,7 @@ const UpdateHvacModal: FC<UpdateHvacModalProps> = ({
   tenantId,
   siteId,
   hvacId,
+  hvac,
   form,
   setForm,
   onClose,
@@ -87,7 +92,7 @@ const UpdateHvacModal: FC<UpdateHvacModalProps> = ({
 
     const validationError = validate();
 
-    if (validationError) {
+    if (validationError || !form.unitType) {
       setErr(validationError);
       return;
     }
@@ -97,7 +102,11 @@ const UpdateHvacModal: FC<UpdateHvacModalProps> = ({
       setErr(null);
       setSuccess(false);
 
-      await BmsApi.updateHvac(tenantId, siteId, hvacId, form);
+      await BmsApi.updateHvac(tenantId, siteId, hvacId, {
+        ...form,
+        unitType: form.unitType,
+        visualEquipmentSubtype: canConfigureEquipment() ? form.visualEquipmentSubtype : undefined,
+      });
 
       setSuccess(true);
       onUpdated?.();
@@ -202,12 +211,15 @@ const UpdateHvacModal: FC<UpdateHvacModalProps> = ({
               }
               disabled={saving}
             >
-              <option value="AHU">AHU</option>
-              <option value="VRF">VRF</option>
-              <option value="FCU">FCU</option>
-              <option value="CHILLER">CHILLER</option>
-              <option value="OTHER">OTHER</option>
+              {form.unitType === "" && <option value="" disabled>Select the existing unit type</option>}
+              {hvacUnitTypes.map((type) => <option key={type}>{type}</option>)}
             </BmsSelect>
+            <EquipmentSubtypeSelect
+              current={equipmentSubtype(hvac)}
+              value={form.visualEquipmentSubtype}
+              onChange={(value) => setField("visualEquipmentSubtype", value)}
+              disabled={saving}
+            />
           </div>
         </div>
 

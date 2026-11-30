@@ -1,3 +1,4 @@
+import { canConfigureEquipment } from "@/utils/hvacEquipment";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
@@ -31,6 +32,8 @@ type PlacementChange = {
   itemType: FloorPlanPlacement["itemType"];
   before?: FloorPlanPlacement;
   requested?: FloorPlanPlacement;
+  recoverStale?: true;
+  confirmAlignment?: true;
 };
 
 function samePlacement(a?: FloorPlanPlacement, b?: FloorPlanPlacement) {
@@ -38,7 +41,9 @@ function samePlacement(a?: FloorPlanPlacement, b?: FloorPlanPlacement) {
   return a.itemId === b.itemId && a.itemType === b.itemType && a.itemName === b.itemName &&
     a.x === b.x && a.y === b.y && a.locked === b.locked &&
     (a.coordinateFrame ?? "LEGACY_WRAPPER_PERCENT") === (b.coordinateFrame ?? "LEGACY_WRAPPER_PERCENT") &&
-    (a.sourceRevision ?? null) === (b.sourceRevision ?? null);
+    (a.sourceRevision ?? null) === (b.sourceRevision ?? null) &&
+    (a.rotationDegrees ?? null) === (b.rotationDegrees ?? null) &&
+    (a.mountingElevationMeters ?? null) === (b.mountingElevationMeters ?? null);
 }
 
 function hasStaleSource(placement?: FloorPlanPlacement) {
@@ -102,6 +107,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     ...placements.map((placement) => drafts.find((draft) => draft.itemId === placement.itemId) ?? placement),
     ...drafts.filter((draft) => !placements.some((placement) => placement.itemId === draft.itemId)),
   ];
+  const canAlign = canConfigureEquipment();
   const placementControlsDisabled = placementBusy || failedChange !== null;
 
   function resetPlacementEdits() {
@@ -196,25 +202,37 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tenantId, siteId, preferredFloorPlanId]);
 
-  function handlePlaceItem(hvac: HvacDto, x: number, y: number) {
-    const hvacId = hvac.hvacId ?? "";
-    const hvacName = hvac.hvacName ?? hvac.name ?? "Unnamed HVAC";
+  function stagePlacement(next: FloorPlanPlacement) {
+    const before = placements.find((item) => item.itemId === next.itemId);
+    setDrafts((prev) => {
+      const otherDrafts = prev.filter((draft) => draft.itemId !== next.itemId);
+      return samePlacement(before, next) ? otherDrafts : [...otherDrafts, next];
+    });
+  }
 
-    if (!hvacId || activePlacementChange.current || failedChange) return;
-    if (visiblePlacements.some((placement) => placement.itemId === hvacId)) {
-      setSelectedItemId(null);
-      return;
-    }
+  function discardPlacementDraft(itemId: string) {
+    setDrafts((prev) => prev.filter((draft) => draft.itemId !== itemId));
+    setPlacementError(null);
+  }
 
-    setDrafts((prev) => [...prev, {
-      itemId: hvacId,
+  function handlePlaceItem(hvac: HvacDto, x: number, y: number, sourceRevision?: number) {
+    const itemId = hvac.hvacId;
+    if (!itemId || activePlacementChange.current || failedChange) return;
+    const existing = visiblePlacements.find((placement) => placement.itemId === itemId);
+    if (existing?.locked || (existing && sourceRevision == null)) return;
+    if (sourceRevision != null && !canAlign) return;
+
+    stagePlacement({
+      itemId,
       itemType: "HVAC",
-      itemName: hvacName,
+      itemName: existing?.itemName ?? hvac.hvacName ?? hvac.name ?? "Unnamed HVAC",
+      ...(existing && { rotationDegrees: existing.rotationDegrees, mountingElevationMeters: existing.mountingElevationMeters }),
       x,
       y,
       locked: false,
-      coordinateFrame: "LEGACY_WRAPPER_PERCENT",
-    }]);
+      coordinateFrame: sourceRevision == null ? "LEGACY_WRAPPER_PERCENT" : "SOURCE_IMAGE_PERCENT_V1",
+      ...(sourceRevision != null && { sourceRevision, alignmentStatus: "CURRENT_SOURCE" as const }),
+    });
     setSelectedItemId(null);
   }
 
@@ -222,17 +240,15 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     if (activePlacementChange.current || failedChange) return;
     const placement = visiblePlacements.find((item) => item.itemId === itemId);
     if (!placement || placement.locked || (placement.x === x && placement.y === y)) return;
-    if (hasStaleSource(placement)) {
-      setPlacementError(staleSourceMessage);
-      return;
-    }
+    if (hasStaleSource(placement) || (placement.coordinateFrame === "SOURCE_IMAGE_PERCENT_V1" && !canAlign)) return;
+    stagePlacement({ ...placement, x, y });
+  }
 
-    const before = placements.find((item) => item.itemId === itemId);
-    const next = { ...placement, x, y };
-    setDrafts((prev) => {
-      const otherDrafts = prev.filter((draft) => draft.itemId !== itemId);
-      return samePlacement(before, next) ? otherDrafts : [...otherDrafts, next];
-    });
+  function handleVisualChange(itemId: string, field: "rotationDegrees" | "mountingElevationMeters", value: number | null) {
+    if (!canAlign || activePlacementChange.current || failedChange) return;
+    const placement = visiblePlacements.find((item) => item.itemId === itemId);
+    if (!placement || placement.locked || hasStaleSource(placement)) return;
+    stagePlacement({ ...placement, [field]: value });
   }
 
   function applyServerPlacement(change: PlacementChange, saved?: FloorPlanPlacement) {
@@ -246,7 +262,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
 
   async function changePlacement(change: PlacementChange, mode: "submit" | "retry" | "discard") {
     if (!tenantId || !siteId || !selectedFloorPlanId || activePlacementChange.current) return;
-    if (hasStaleSource(change.requested)) {
+    if (!change.recoverStale && hasStaleSource(change.requested)) {
       setPlacementError(staleSourceMessage);
       return;
     }
@@ -262,8 +278,9 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
         if (!isCurrent()) return;
         if (!Array.isArray(latest)) throw new Error("Invalid floor plan placements response.");
         const current = latest.find((item) => item.itemId === change.itemId && item.itemType === change.itemType);
-        const alreadyApplied = samePlacement(current, change.requested);
-        const conflict = !samePlacement(current, change.before) || (change.requested && hasStaleSource(current));
+        const alreadyApplied = samePlacement(current, change.requested) &&
+          (!change.confirmAlignment || current?.alignmentStatus === "CURRENT_SOURCE");
+        const conflict = !samePlacement(current, change.before) || current?.alignmentStatus !== change.before?.alignmentStatus;
         if (mode === "discard" || alreadyApplied || conflict) {
           applyServerPlacement(change, current);
           setFailedChange(null);
@@ -274,10 +291,23 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
         }
       }
 
-      if (change.requested) {
-        const updated = await BmsApi.saveFloorPlanPlacements(tenantId, siteId, selectedFloorPlanId, [change.requested]);
+      if (change.recoverStale) {
+        const saved = await BmsApi.unlockStaleFloorPlanPlacement(tenantId, siteId, selectedFloorPlanId, change.itemId, change.itemType);
         if (!isCurrent()) return;
-        const saved = Array.isArray(updated) ? updated.find((item) => samePlacement(item, change.requested)) : undefined;
+        if (!samePlacement(saved, change.requested) || saved.alignmentStatus !== "STALE_SOURCE") {
+          throw new Error("The server did not confirm the stale placement unlock.");
+        }
+        applyServerPlacement(change, saved);
+      } else if (change.requested) {
+        const requested = { ...change.requested };
+        if ((requested.rotationDegrees ?? null) === (change.before?.rotationDegrees ?? null)) delete requested.rotationDegrees;
+        if ((requested.mountingElevationMeters ?? null) === (change.before?.mountingElevationMeters ?? null)) delete requested.mountingElevationMeters;
+        const updated = await BmsApi.saveFloorPlanPlacements(tenantId, siteId, selectedFloorPlanId, [
+          change.confirmAlignment ? { ...requested, alignmentConfirmed: true } : requested,
+        ]);
+        if (!isCurrent()) return;
+        const saved = Array.isArray(updated) ? updated.find((item) => samePlacement(item, change.requested) &&
+          (!change.confirmAlignment || item.alignmentStatus === "CURRENT_SOURCE")) : undefined;
         if (!saved) throw new Error("The server did not confirm the requested placement.");
         applyServerPlacement(change, saved);
       } else {
@@ -289,7 +319,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     } catch {
       if (!isCurrent()) return;
       setFailedChange(change);
-      const submitError = change.requested ? "Failed to save floor plan placement." : "Failed to remove floor plan placement.";
+      const submitError = change.recoverStale ? "Failed to unlock stale placement." : change.requested ? "Failed to save floor plan placement." : "Failed to remove floor plan placement.";
       setPlacementError(mode === "submit" ? submitError : "Could not resolve the placement change. Try again.");
     } finally {
       if (isCurrent()) {
@@ -301,13 +331,35 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
   }
 
   function handleToggleLock(itemId: string, locked: boolean) {
-    if (failedChange) return;
+    if (activePlacementChange.current || failedChange) return;
     const before = placements.find((item) => item.itemId === itemId);
     const placement = visiblePlacements.find((item) => item.itemId === itemId);
     if (!placement || (before?.locked && locked)) return;
+    if (hasStaleSource(before) && before?.locked) {
+      if (!locked && canAlign && before.alignmentStatus === "STALE_SOURCE") {
+        return changePlacement({ itemId, itemType: before.itemType, before, requested: { ...before, locked: false }, recoverStale: true }, "submit");
+      }
+      return;
+    }
     const requested = { ...(before?.locked ? before : placement), locked };
     if (samePlacement(before, requested)) return;
-    return changePlacement({ itemId, itemType: requested.itemType, before, requested }, "submit");
+    if (hasStaleSource(requested)) {
+      setPlacementError("This placement refers to an older floor plan image. Pick its location on the current source image before saving.");
+      return;
+    }
+
+    const { rotationDegrees, mountingElevationMeters } = requested;
+    if ((rotationDegrees != null && (!Number.isFinite(rotationDegrees) || rotationDegrees < 0 || rotationDegrees >= 360)) ||
+        (mountingElevationMeters != null && (!Number.isFinite(mountingElevationMeters) || mountingElevationMeters < 0 || mountingElevationMeters > 100))) {
+      setPlacementError("Enter rotation from 0° up to 360° and mounting elevation from 0 to 100 m.");
+      return;
+    }
+
+    const needsAlignment = requested.coordinateFrame === "SOURCE_IMAGE_PERCENT_V1" &&
+      (before?.coordinateFrame !== requested.coordinateFrame || before.sourceRevision !== requested.sourceRevision ||
+        before.x !== requested.x || before.y !== requested.y);
+    if (needsAlignment && (!canAlign || !window.confirm(`Confirm ${requested.itemName} is correctly positioned on the verified source image?`))) return;
+    return changePlacement({ itemId, itemType: requested.itemType, before, requested, confirmAlignment: needsAlignment ? true : undefined }, "submit");
   }
 
   function handleRemoveItem(itemId: string) {
@@ -572,53 +624,64 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
           audience="admin"
           scope={{ tenantId, siteId, floorPlanId: selectedFloorPlanId }}
           imageUrl={floorPlanImageUrl}
+          equipment={{ placements, hvacs: displayHvacs }}
+          equipmentPreview={drafts.length ? { placements: visiblePlacements, hvacs: displayHvacs } : undefined}
         >
-          <FloorPlanToolbar
-            floorPlanName={selectedFloorPlan.name}
-            selectedItemName={selectedItemName}
-            totalHvacs={hvacs.length}
-            placedHvacs={placements.length}
-            onClearSelection={() => setSelectedItemId(null)}
-          />
+          {(source) => <>
+            <FloorPlanToolbar
+              floorPlanName={selectedFloorPlan.name}
+              selectedItemName={selectedItemName}
+              totalHvacs={hvacs.length}
+              placedHvacs={placements.length}
+              onClearSelection={() => setSelectedItemId(null)}
+            />
 
-          {placementError && (
-            <div role="alert" className="mb-4 flex flex-wrap items-center gap-3 rounded-2xl border border-rose-500/20 bg-rose-500/10 p-4 text-rose-200">
-              <span>{placementError}</span>
-              {failedChange && (
-                <>
-                  <button type="button" className="underline" onClick={() => void changePlacement(failedChange, "retry")}>Retry</button>
-                  <button type="button" className="underline" onClick={() => void changePlacement(failedChange, "discard")}>Discard change</button>
-                </>
-              )}
-            </div>
-          )}
+            {placementError && (
+              <div role="alert" className="mb-4 flex flex-wrap items-center gap-3 rounded-2xl border border-rose-500/20 bg-rose-500/10 p-4 text-rose-200">
+                <span>{placementError}</span>
+                {failedChange && (
+                  <>
+                    <button type="button" className="underline" onClick={() => void changePlacement(failedChange, "retry")}>Retry</button>
+                    <button type="button" className="underline" onClick={() => void changePlacement(failedChange, "discard")}>Discard change</button>
+                  </>
+                )}
+              </div>
+            )}
 
-          <div className="grid grid-cols-1 gap-4 xl:grid-cols-[340px_1fr]">
-            <fieldset disabled={placementControlsDisabled} className="min-w-0">
-              <FloorPlanItemsPanel
-                hvacs={hvacs}
-                placements={placements}
+            <div className="grid grid-cols-1 gap-4 xl:grid-cols-[340px_1fr]">
+              <fieldset disabled={placementControlsDisabled} className="min-w-0">
+                <FloorPlanItemsPanel
+                  hvacs={displayHvacs}
+                  placements={placements}
+                  sourceRevision={source?.revision}
+                  onAlignItem={canAlign && source ? setSelectedItemId : undefined}
+                  canRecoverStale={canAlign}
+                  selectedItemId={selectedItemId}
+                  onSelectItem={setSelectedItemId}
+                  onToggleLock={handleToggleLock}
+                  onRemoveItem={handleRemoveItem}
+                />
+              </fieldset>
+
+              <FloorPlanCanvas
+                key={selectedFloorPlanId}
+                imageUrl={floorPlanImageUrl}
+                source={source}
+                canAlign={canAlign}
+                onVisualChange={handleVisualChange}
+                onDiscardDraft={discardPlacementDraft}
+                hvacs={displayHvacs}
+                placements={visiblePlacements}
+                drafts={drafts}
+                placementControlsDisabled={placementControlsDisabled}
                 selectedItemId={selectedItemId}
-                onSelectItem={setSelectedItemId}
+                onPlaceItem={handlePlaceItem}
+                onMoveItem={handleMoveItem}
                 onToggleLock={handleToggleLock}
                 onRemoveItem={handleRemoveItem}
               />
-            </fieldset>
-
-            <FloorPlanCanvas
-              key={selectedFloorPlanId}
-              imageUrl={floorPlanImageUrl}
-              hvacs={displayHvacs}
-              placements={visiblePlacements}
-              drafts={drafts}
-              placementControlsDisabled={placementControlsDisabled}
-              selectedItemId={selectedItemId}
-              onPlaceItem={handlePlaceItem}
-              onMoveItem={handleMoveItem}
-              onToggleLock={handleToggleLock}
-              onRemoveItem={handleRemoveItem}
-            />
-          </div>
+            </div>
+          </>}
         </FloorPlanModelPanel>
       </div>
 

@@ -35,18 +35,40 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-it("sends only ordinary placement fields in a JSON array and returns acknowledged placements", async () => {
+it("preserves omission, explicit null and verified alignment in the placement array", async () => {
   fetchMock.mockResolvedValue(Response.json([legacy, source]));
-  const legacyRequest = { ...legacy, alignmentConfirmed: null };
-  const sourceRequest = { ...source, alignmentConfirmed: true };
+  const sourceRequest = { ...source, alignmentConfirmed: true as const, rotationDegrees: 90, mountingElevationMeters: null };
 
-  await expect(BmsApi.saveFloorPlanPlacements("t", "s", "p", [legacyRequest, sourceRequest])).resolves.toEqual([legacy, source]);
+  await expect(BmsApi.saveFloorPlanPlacements("t", "s", "p", [legacy, sourceRequest])).resolves.toEqual([legacy, source]);
 
   expect(fetchMock).toHaveBeenCalledExactlyOnceWith(url, expect.objectContaining({
     method: "PUT",
     headers: expect.objectContaining({ "Content-Type": "application/json" }),
-    body: '[{"itemId":"hvac-1","itemType":"HVAC","itemName":"AHU","x":20,"y":30,"locked":true,"coordinateFrame":"LEGACY_WRAPPER_PERCENT","sourceRevision":null},{"itemId":"hvac-2","itemType":"HVAC","itemName":"AHU","x":20,"y":30,"locked":false,"coordinateFrame":"SOURCE_IMAGE_PERCENT_V1","sourceRevision":3}]',
   }));
+  const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+  expect(body[0]).toEqual({
+    itemId: "hvac-1", itemType: "HVAC", itemName: "AHU", x: 20, y: 30, locked: true,
+    coordinateFrame: "LEGACY_WRAPPER_PERCENT", sourceRevision: null,
+  });
+  expect(body[1]).toEqual({
+    ...body[0], itemId: "hvac-2", locked: false, coordinateFrame: "SOURCE_IMAGE_PERCENT_V1", sourceRevision: 3,
+    alignmentConfirmed: true, rotationDegrees: 90, mountingElevationMeters: null,
+  });
+});
+
+it.each([{ rotationDegrees: -1 }, { rotationDegrees: 360 }, { rotationDegrees: NaN },
+  { mountingElevationMeters: -1 }, { mountingElevationMeters: 101 }, { mountingElevationMeters: Infinity },
+])("does not send out-of-range placement values (%j)", async (attributes) => {
+  await expect(BmsApi.saveFloorPlanPlacements("t", "s", "p", [{ ...source, ...attributes }])).rejects.toThrow();
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it("calls scoped stale recovery with the existing placement identity", async () => {
+  const recovered = { ...source, sourceRevision: 2, alignmentStatus: "STALE_SOURCE" };
+  fetchMock.mockResolvedValue(Response.json(recovered));
+  await expect(BmsApi.unlockStaleFloorPlanPlacement("t", "s", "p", "hvac-2", "HVAC")).resolves.toEqual(recovered);
+  expect(fetchMock).toHaveBeenCalledExactlyOnceWith(`${url}/hvac-2/unlock-stale?itemType=HVAC`,
+    expect.objectContaining({ method: "POST" }));
 });
 
 it("rejects a runtime null lock value before sending a request", async () => {

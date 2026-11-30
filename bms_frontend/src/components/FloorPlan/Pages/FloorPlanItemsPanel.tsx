@@ -1,7 +1,9 @@
+import EquipmentIcon from "@/components/Equipment/EquipmentIcon";
+import { equipmentSubtype } from "@/utils/hvacEquipment";
+import { isAlignedPlacement } from "@/components/Equipment/equipmentPlacement";
 import {
   AlertTriangle,
   CheckCircle2,
-  Fan,
   Loader2,
   Lock,
   Trash2,
@@ -18,6 +20,9 @@ import type { FloorPlanPlacement } from "../types/floorplan.types";
 type Props = {
   hvacs: HvacDto[];
   placements: FloorPlanPlacement[];
+  sourceRevision?: number;
+  onAlignItem?: (itemId: string) => void;
+  canRecoverStale: boolean;
   selectedItemId: string | null;
   onSelectItem: (itemId: string | null) => void;
   onToggleLock: (itemId: string, locked: boolean) => Promise<void> | void;
@@ -26,7 +31,7 @@ type Props = {
 
 export default function FloorPlanItemsPanel({
   hvacs,
-  placements,
+  placements, sourceRevision, onAlignItem, canRecoverStale,
   selectedItemId,
   onSelectItem,
   onToggleLock,
@@ -133,7 +138,7 @@ export default function FloorPlanItemsPanel({
                           : "bg-white/10 text-slate-300"
                     }`}
                   >
-                    <Fan className="h-5 w-5" />
+                    <EquipmentIcon subtype={equipmentSubtype(hvac)} className="size-5" />
                   </div>
 
                   <div className="min-w-0 flex-1">
@@ -194,6 +199,9 @@ export default function FloorPlanItemsPanel({
               const isSaving = savingItemId === hvacId;
               const isDeleting = deletingItemId === hvacId;
               const disabled = isSaving || isDeleting;
+              const unaligned = !isAlignedPlacement(placement, sourceRevision);
+              const stale = placement.alignmentStatus === "STALE_SOURCE";
+              const legacy = !placement.coordinateFrame || placement.coordinateFrame === "LEGACY_WRAPPER_PERCENT";
 
               return (
                 <div
@@ -211,7 +219,7 @@ export default function FloorPlanItemsPanel({
                         : "bg-white/10 text-slate-300"
                     }`}
                   >
-                    <Fan className="h-5 w-5" />
+                    <EquipmentIcon subtype={equipmentSubtype(hvac)} className="size-5" />
                   </div>
 
                   <div className="min-w-0 flex-1">
@@ -236,6 +244,11 @@ export default function FloorPlanItemsPanel({
                             1
                           )}% | Y: ${placement.y.toFixed(1)}%`}
                     </p>
+                    {unaligned && <p className="text-xs text-amber-200">{stale ? "Stale source" : "Unaligned"}</p>}
+                    {unaligned && onAlignItem && !placement.locked && (legacy || stale) && (
+                      <button type="button" className="mt-1 text-xs text-cyan-200 underline" aria-pressed={selectedItemId === hvacId}
+                        onClick={() => onAlignItem(hvacId)}>Align {hvacName} on source image</button>
+                    )}
                   </div>
 
                   <BmsButton
@@ -243,8 +256,8 @@ export default function FloorPlanItemsPanel({
                     variant={placement.locked ? "warning" : "ghost"}
                     size="sm"
                     onClick={() => handleToggleLock(hvacId, placement.locked)}
-                    disabled={disabled}
-                    title={placement.locked ? "Unlock item" : "Lock item"}
+                    disabled={disabled || (stale && (!placement.locked || !canRecoverStale))}
+                    title={stale && placement.locked ? "Unlock stale placement" : placement.locked ? "Unlock item" : "Lock item"}
                     className="min-h-0 rounded-2xl px-3 py-2.5"
                   >
                     {isSaving ? (

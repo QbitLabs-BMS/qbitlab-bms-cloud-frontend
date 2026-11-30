@@ -2,19 +2,28 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
+import { projectEquipment, type EquipmentLayer } from "@/components/Equipment/equipmentPlacement";
+import type { FloorPlanPlacement } from "../types/floorplan.types";
 import UserViewFloorPlan from "@/components/Buildings/FloorPlans/UserViewFloorPlan";
 import ViewFloorPlan from "../ViewFloorPlan";
 import FloorPlanModelPanel from "./FloorPlanModelPanel";
 import { decodeFloorPlanDraft, reopenGeometryReview, type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
 import { discardDraftCorrections, type FloorPlanModelReader, type ModelAudience } from "./useFloorPlanModel";
 
+const viewedGeometry = vi.hoisted(() => vi.fn());
 vi.mock("./BuildingModelViewer", () => ({
-  default: ({ scene, onReturnToPlan }: { scene: BuildingScene; onReturnToPlan: () => void }) => (
-    <div>
-      <output aria-label="Preview wall height">{scene.walls[0]?.size[1]}</output>
-      <button type="button" onClick={onReturnToPlan}>Return to plan from viewer</button>
-    </div>
-  ),
+  default: ({ scene, equipment, onReturnToPlan }: { scene: BuildingScene; equipment?: EquipmentLayer; onReturnToPlan: () => void }) => {
+    viewedGeometry(scene);
+    return (
+      <div>
+        <output aria-label="Preview wall height">{scene.walls[0]?.size[1]}</output>
+        {projectEquipment(scene, equipment).map((item) => (
+          <output key={item.id} aria-label={item.name}>{item.subtype} {item.position.join(",")}</output>
+        ))}
+        <button type="button" onClick={onReturnToPlan}>Return to plan from viewer</button>
+      </div>
+    );
+  },
 }));
 
 vi.mock("./FloorPlanGeometryEditor", () => ({
@@ -85,6 +94,7 @@ afterEach(() => {
   cleanup();
   discardDraftCorrections({ tenantId, siteId, floorPlanId });
   transport.mockReset();
+  viewedGeometry.mockClear();
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
@@ -577,4 +587,39 @@ describe("admin geometry correction", () => {
     vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "Discard corrections" }));
   });
+});
+
+it.each(["admin", "published"] as const)("updates the %s equipment layer while retaining the loaded building scene", async (audience) => {
+  const reader = createReader();
+  const base = decodeFloorPlanDraft(modelPayload);
+  reader.getStatus.mockResolvedValue({ state: "DRAFT", sourceRevision: base.sourceRevision, recognitionEnabled: true, canGenerate: false });
+  reader.getDraft.mockResolvedValue(base);
+  reader.getPublished.mockResolvedValue(base.scene);
+
+  const current: FloorPlanPlacement = {
+    itemId: "current", itemType: "HVAC", itemName: "Cassette", x: 25, y: 30, locked: true,
+    coordinateFrame: "SOURCE_IMAGE_PERCENT_V1", sourceRevision: base.sourceRevision, alignmentStatus: "CURRENT_SOURCE",
+    mountingElevationMeters: 2.1,
+  };
+  const unaligned: FloorPlanPlacement = { ...current, itemId: "legacy", coordinateFrame: "LEGACY_WRAPPER_PERCENT" };
+  const equipment = {
+    placements: [current, unaligned],
+    hvacs: [{ hvacId: "current", visualEquipmentSubtype: "CEILING_CASSETTE" as const }],
+  };
+  function panel(layer: EquipmentLayer) {
+    return <FloorPlanModelPanel scope={scope} audience={audience} reader={reader} equipment={layer}><p>2D plan</p></FloorPlanModelPanel>;
+  }
+  const { rerender } = render(panel(equipment));
+  const preview = screen.getByRole("button", { name: audience === "admin" ? /3D Draft/i : "3D Model" });
+  await waitFor(() => expect(preview).toBeEnabled());
+  fireEvent.click(preview);
+  expect(await screen.findByLabelText("Cassette")).toHaveTextContent("CEILING_CASSETTE");
+  expect(screen.getByText("Unaligned equipment: 1")).toBeVisible();
+  const initialScene = viewedGeometry.mock.lastCall?.[0];
+  rerender(panel({ ...equipment, placements: [{ ...current, mountingElevationMeters: 1.8 }, unaligned] }));
+  expect(screen.getByLabelText("Cassette")).toHaveTextContent(/,1\.8,/);
+  expect(viewedGeometry.mock.lastCall?.[0]).toBe(initialScene);
+  expect(reader.getDraft).toHaveBeenCalledTimes(audience === "admin" ? 1 : 0);
+  expect(reader.getPublished).toHaveBeenCalledTimes(audience === "published" ? 1 : 0);
+  expect(reader.requestGeneration).not.toHaveBeenCalled();
 });

@@ -1,3 +1,4 @@
+import type { EquipmentSubtype, HvacUnitType } from "@/utils/hvacEquipment";
 import type { CanonicalHvacProtocol } from "@/utils/hvacProtocol";
 import type { Key } from "react";
 import { api }  from "./http";
@@ -31,6 +32,7 @@ export type HvacFloorPlanDetailsDto = {
   hvacName?: string;
   unitName?: string;
   unitType?: string;
+  visualEquipmentSubtype?: EquipmentSubtype | null;
   protocol?: string;
 
   externalDeviceId?: string;
@@ -115,6 +117,7 @@ export type HvacDto = {
   name?: string;
   unitName?: string;
   unitType?: string;
+  visualEquipmentSubtype?: EquipmentSubtype | null;
   zone?: string;
 
   externalDeviceId?: string;
@@ -169,7 +172,8 @@ export type CreateHvacRequest = {
     hvacName: string;
     deviceId: string;
     protocol: CanonicalHvacProtocol;
-    unitType: "AHU" | "VRF" | "FCU" | "CHILLER" | "OTHER";
+    unitType: HvacUnitType;
+    visualEquipmentSubtype?: EquipmentSubtype | null;
 };
 
 export type EditHvacRequest = Omit<CreateHvacRequest, "protocol"> & { protocol: string };
@@ -1235,9 +1239,9 @@ export const BmsApi = {
 
     // ============= Tenant / Site / HVAC Management APIs =============
 
-    getHvacSiteDetails: async (tenantId: string, siteId: string) =>
+    getHvacSiteDetails: async (tenantId: string, siteId: string, handle403Redirect = true) =>
         await api<HvacDto[]>(
-            `/api/tenants/${tenantId}/sites/${siteId}/hvacs/details`
+            `/api/tenants/${tenantId}/sites/${siteId}/hvacs/details`, { handle403Redirect }
         ),
 
     getHvacFloorPlanDetails: async (tenantId: string, siteId: string) =>
@@ -1387,9 +1391,16 @@ export const BmsApi = {
         floorPlanId: string,
         placements: UpsertFloorPlanPlacementRequest[]
     ) => {
-        const requests = placements.map(({ itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision }) => {
+        const requests = placements.map(({ itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision, alignmentConfirmed, rotationDegrees, mountingElevationMeters }) => {
             if (typeof locked !== "boolean") throw new Error("Placement lock state must be a boolean.");
-            return { itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision };
+            if (rotationDegrees != null && (!Number.isFinite(rotationDegrees) || rotationDegrees < 0 || rotationDegrees >= 360)) {
+                throw new Error("Rotation must be at least 0° and below 360°.");
+            }
+            if (mountingElevationMeters != null && (!Number.isFinite(mountingElevationMeters) || mountingElevationMeters < 0 || mountingElevationMeters > 100)) {
+                throw new Error("Mounting elevation must be between 0 and 100 m.");
+            }
+            return { itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision,
+                alignmentConfirmed: alignmentConfirmed === true ? true : undefined, rotationDegrees, mountingElevationMeters };
         });
         return await api<FloorPlanPlacement[]>(
             `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/placements`,
@@ -1404,6 +1415,12 @@ export const BmsApi = {
     },
 
     
+    unlockStaleFloorPlanPlacement: (tenantId: string, siteId: string, floorPlanId: string, itemId: string, itemType: string) =>
+        api<FloorPlanPlacement>(
+            `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/placements/${itemId}/unlock-stale?${new URLSearchParams({ itemType })}`,
+            { method: "POST", handle403Redirect: false }
+        ),
+
     deleteFloorPlanPlacement: async (
             tenantId: string,
             siteId: string,

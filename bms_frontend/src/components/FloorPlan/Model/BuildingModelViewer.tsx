@@ -1,3 +1,6 @@
+import EquipmentDetails from "@/components/Equipment/EquipmentDetails";
+import EquipmentModel from "@/components/Equipment/EquipmentModel";
+import { projectEquipment, type EquipmentLayer } from "@/components/Equipment/equipmentPlacement";
 import { OrbitControls } from "@react-three/drei";
 import { Canvas, useThree } from "@react-three/fiber";
 import { Box, Layers, Maximize, Minimize, RotateCcw, Square } from "lucide-react";
@@ -142,8 +145,9 @@ function ContextLoss({ onLoss }: { onLoss: () => void }) {
   return null;
 }
 
-export default function BuildingModelViewer({ scene, onReturnToPlan }: {
+export default function BuildingModelViewer({ scene, equipment, onReturnToPlan }: {
   scene: BuildingScene;
+  equipment?: EquipmentLayer;
   onReturnToPlan: () => void;
 }) {
   const container = useRef<HTMLDivElement>(null);
@@ -153,6 +157,9 @@ export default function BuildingModelViewer({ scene, onReturnToPlan }: {
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const fullscreen = nativeFullscreen || expanded;
+  const [selectedId, setSelectedId] = useState("");
+  const equipmentItems = useMemo(() => projectEquipment(scene, equipment), [scene, equipment]);
+  const selection = equipmentItems.find((item) => item.id === selectedId);
 
   useEffect(() => {
     const updateFullscreen = () => setNativeFullscreen(document.fullscreenElement === container.current);
@@ -222,13 +229,21 @@ export default function BuildingModelViewer({ scene, onReturnToPlan }: {
         >
           <Layers size={16} aria-hidden /> Transparent walls
         </BmsButton>
+        {equipmentItems.length > 0 && (
+          <select aria-label="Select equipment" value={selection?.id ?? ""}
+            onChange={(event) => setSelectedId(event.target.value)}
+            className="min-w-0 max-w-full rounded-lg border border-white/20 bg-slate-950 px-2 py-1 text-sm text-slate-100">
+            <option value="">Select equipment</option>
+            {equipmentItems.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select>
+        )}
         <BmsButton type="button" size="sm" variant="secondary" onClick={() => void toggleFullscreen()}>
           {fullscreen ? <Minimize size={16} aria-hidden /> : <Maximize size={16} aria-hidden />}
           {fullscreen ? "Exit full screen" : "Full screen"}
         </BmsButton>
       </div>
       <div
-        className={fullscreen ? "min-h-0 flex-1" : "h-[clamp(19rem,60dvh,46rem)]"}
+        className={fullscreen ? "relative min-h-0 flex-1" : "relative h-[clamp(19rem,60dvh,46rem)]"}
         aria-label="Interactive 3D building model"
       >
         {contextLost ? unavailable : (
@@ -249,9 +264,19 @@ export default function BuildingModelViewer({ scene, onReturnToPlan }: {
             <ModelBoxes boxes={scene.walls} color="#a5bcd0" opacity={transparent ? 0.23 : 1} renderOrder={2} />
             <ModelBoxes boxes={scene.frames} color="#64748b" />
             <ModelBoxes boxes={scene.glazing} color="#64cef5" opacity={0.42} renderOrder={1} />
+            {equipmentItems.map((item) => <EquipmentModel key={item.id} item={item}
+              selected={item.id === selectedId} onSelect={() => setSelectedId(item.id)} />)}
             <CameraNavigation bounds={scene.bounds} preset={preset} />
             <ContextLoss onLoss={() => setContextLost(true)} />
           </Canvas>
+        )}
+        {selection && !contextLost && (
+          <div role="region" aria-label="Equipment information"
+            className="absolute bottom-2 left-2 max-h-[75%] w-72 max-w-[calc(100%-1rem)] overflow-y-auto rounded-xl border border-white/20 bg-slate-950/95 p-3">
+            <button type="button" className="float-right ml-2 text-lg leading-none text-slate-200" aria-label="Close equipment information"
+              onClick={() => setSelectedId("")}>×</button>
+            <EquipmentDetails hvac={selection.hvac} name={selection.name} />
+          </div>
         )}
       </div>
       <p className="border-t border-white/10 px-3 py-2 text-xs text-slate-300">

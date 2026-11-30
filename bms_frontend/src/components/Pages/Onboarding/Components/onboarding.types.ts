@@ -1,3 +1,4 @@
+import { equipmentLabels, hvacUnitTypes, type EquipmentSubtype } from "@/utils/hvacEquipment";
 import { HVAC_PROTOCOLS } from "@/utils/hvacProtocol";
 import { z } from "zod";
 
@@ -19,6 +20,7 @@ export type HvacResponse = {
   siteId: UUID;
   hvacName: string;
   deviceId: string;
+  visualEquipmentSubtype?: EquipmentSubtype | null;
 };
 
 export const tenantSchema = z.object({
@@ -44,7 +46,8 @@ export type SiteFormValues = z.infer<typeof siteSchema>;
 export const hvacSchema = z.object({
   hvacName: z.string().min(2, "HVAC name is required"),
   deviceId: z.string().min(2, "Device ID is required"),
-  unitType: z.enum(["AHU", "SPLIT", "VRF", "FAN_COIL", "OTHER"]),
+  unitType: z.enum(hvacUnitTypes),
+  visualEquipmentSubtype: z.enum(Object.keys(equipmentLabels) as EquipmentSubtype[]).nullish(),
   protocol: z.enum(HVAC_PROTOCOLS),
   zone: z.string().optional(),
 });

@@ -1,3 +1,4 @@
+import { isAlignedPlacement, type EquipmentLayer } from "@/components/Equipment/equipmentPlacement";
 import { Box, Map, Pencil } from "lucide-react";
 import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -5,7 +6,7 @@ import { floorPlanModelApi, isSameDraftRevision, matchesSavedDraft, type FloorPl
 import { BmsButton, BmsCard } from "@/components/UI";
 import { onSessionLoss } from "@/keycloak";
 import FloorPlanGeometryEditor from "./FloorPlanGeometryEditor";
-import { buildGeometryScene, isModelReviewed, PROVISIONAL_OPENING_HEIGHTS } from "./geometry";
+import { buildGeometryScene, isModelReviewed, PROVISIONAL_OPENING_HEIGHTS, type BuildingScene } from "./geometry";
 import {
   errorStatus, readModelRevisions, useDraftCorrections, useFloorPlanModel, type FloorPlanModelReader, type ModelAudience,
 } from "./useFloorPlanModel";
@@ -38,8 +39,10 @@ type Props = {
   scope: FloorPlanModelScope;
   audience: ModelAudience;
   reader?: FloorPlanModelReader;
-  children: ReactNode;
+  children: ReactNode | ((source: BuildingScene["source"]) => ReactNode);
   imageUrl?: string;
+  equipment?: EquipmentLayer;
+  equipmentPreview?: EquipmentLayer;
 };
 
 const statusLabels = {
@@ -66,7 +69,7 @@ function validationMessage(error: unknown) {
   }
 }
 
-function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUrl, children }: Props) {
+function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUrl, children, equipment, equipmentPreview }: Props) {
   const { working, stage, setAttemptedGeometry, clear } = useDraftCorrections(scope, audience);
   const [selectedView, setSelectedView] = useState<ModelView | null>(working ? "editor" : null);
   const [editorOpened, setEditorOpened] = useState(!!working);
@@ -109,6 +112,12 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const view = selectedView ?? (model.autoPreview ? "model" : "plan");
   const scene = view === "latest" ? newestBase?.scene : view === "published" ? model.published?.scene : draftScene;
   const showModel = !!scene && (view === "model" || view === "published" || view === "latest");
+  const planSource = (currentBase?.scene ?? model.scene)?.source;
+  const displayedEquipment = audience === "admin" && view === "model" && model.draft
+    ? equipmentPreview ?? equipment : equipment;
+  const alignmentRevision = (showModel ? scene.source : planSource)?.revision;
+  const unalignedCount = equipment?.placements.filter((item) => !isAlignedPlacement(item, alignmentRevision)).length;
+
   const previewAvailable = !!draftScene;
   const saveUnconfirmed = !!working?.attemptedGeometry;
   const canSave = !!working && !saveUnconfirmed && !!workingScene && verified && !model.busy && !model.problem && !hasConflict;
@@ -334,6 +343,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           {model.busy && (model.status?.state === "QUEUED" || model.status?.state === "PROCESSING") && (
             <progress className="w-full max-w-xs accent-cyan-400" aria-label="3D generation progress" />
           )}
+          {unalignedCount !== undefined && <p>Unaligned equipment: {unalignedCount}</p>}
           {model.problem && <p className="text-amber-200">{model.problem}</p>}
           {audience === "admin" && <p>Published revision {model.published?.revisionNo ?? "—"} · Draft revision {model.draft?.revisionNo ?? "—"}</p>}
           {working && <p>Unsaved geometry corrections for model revision {working.base.revisionNo}.</p>}
@@ -342,7 +352,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
       </BmsCard>
 
       <div hidden={view !== "plan" && (canEdit || showModel)} className="space-y-6">
-        {children}
+        {typeof children === "function" ? children(planSource) : children}
       </div>
       {canEdit && editorOpened && (
         <div hidden={view !== "editor"} className="space-y-3">
@@ -404,6 +414,8 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           )}
           {view === "model" && working && <p className="text-sm text-slate-300">Preview of unsaved geometry corrections.</p>}
           <ul className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-amber-200" aria-label="Model review notes">
+            {displayedEquipment && displayedEquipment !== equipment && <li>This preview includes unsaved equipment placements.</li>}
+            {displayedEquipment?.placements.some((item) => isAlignedPlacement(item, alignmentRevision)) && <li>Equipment dimensions are estimated.</li>}
             {scene.reviewRequired && <li>Manual review required.</li>}
             <li>{scene.estimatedScale ? "Uncalibrated scale. Estimated preview proportions." : "Calibrated plan scale."}</li>
             {(scene.frames.length > 0 || scene.glazing.length > 0) && (
@@ -417,7 +429,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           </ul>
           <ViewerBoundary key={view} onReturnToPlan={() => setSelectedView(working ? "editor" : "plan")}>
             <Suspense fallback={<p role="status" className="p-4 text-slate-300">Loading 3D viewer…</p>}>
-              <BuildingModelViewer scene={scene} onReturnToPlan={() => setSelectedView(working ? "editor" : "plan")} />
+              <BuildingModelViewer scene={scene} equipment={displayedEquipment} onReturnToPlan={() => setSelectedView(working ? "editor" : "plan")} />
             </Suspense>
           </ViewerBoundary>
         </div>

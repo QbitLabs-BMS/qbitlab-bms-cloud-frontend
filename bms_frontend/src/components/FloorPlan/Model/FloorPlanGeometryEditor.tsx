@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from "react";
+import { useState, type MouseEvent } from "react";
 
 import { BmsButton } from "@/components/UI";
 import { useProtectedImageUrl } from "@/hooks/useProtectedImageUrl";
@@ -7,7 +7,8 @@ import {
   type GeometryDocument, type SourcePoint,
 } from "./geometry";
 import FloorPlanModelReviewPanel from "./FloorPlanModelReviewPanel";
-import { pointInSourceImage, verifiedSourceRaster } from "./sourcePlanImage";
+import { pointInSourceImage } from "./sourcePlanImage";
+import RegisteredPlan from "./RegisteredPlan";
 
 const layers = ["walls", "rooms", "doors", "windows"] as const;
 type Layer = typeof layers[number];
@@ -20,73 +21,6 @@ type Pick =
 const layerNames = { walls: "Wall", doors: "Door", windows: "Window", rooms: "Room", buildingBoundary: "Building boundary" };
 const fieldClass = "min-w-0 w-full rounded-lg border border-white/20 bg-slate-950 px-2 py-1.5 text-slate-100";
 const labelClass = "grid min-w-0 gap-1 text-sm text-slate-200";
-
-function readSourceImage(imageUrl: string, sha256: string, signal: AbortSignal) {
-  return fetch(imageUrl, { signal }).then(async (response) => {
-    if (!response.ok) throw new Error("Could not read the protected floor plan image.");
-    return verifiedSourceRaster(await (await response.blob()).text(), sha256);
-  });
-}
-
-function RegisteredPlan({ imageUrl, source, onReady, children }: {
-  imageUrl: string;
-  source: GeometryDocument["source"];
-  onReady: (ready: boolean) => void;
-  children: React.ReactNode;
-}) {
-  const { resolvedImageUrl, imageLoadError } = useProtectedImageUrl(imageUrl);
-  const [image, setImage] = useState<{ url?: string; error?: string }>();
-  const [dimensionError, setDimensionError] = useState(false);
-
-  useEffect(() => {
-    if (!resolvedImageUrl) return;
-    const controller = new AbortController();
-    let objectUrl: string | undefined;
-    void readSourceImage(resolvedImageUrl, source.sha256, controller.signal).then((blob) => {
-      if (controller.signal.aborted) return;
-      objectUrl = URL.createObjectURL(blob);
-      setImage({ url: objectUrl });
-    }).catch((error: unknown) => {
-      if (!controller.signal.aborted) {
-        setImage({ error: error instanceof Error ? error.message : "Could not verify the source image." });
-      }
-    });
-    return () => {
-      controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [resolvedImageUrl, source.sha256]);
-
-  const error = imageLoadError || image?.error || (dimensionError && "Image dimensions do not match this draft.");
-  return (
-    <div className="min-w-0 self-start rounded-xl border border-white/15 bg-slate-950 p-2">
-      {error && <p role="alert" className="p-2 text-sm text-amber-200">{error}</p>}
-      {!error && !image?.url && <p role="status" className="p-2 text-sm text-slate-300">Verifying original floor plan image…</p>}
-      {!error && image?.url && (
-        <div className="relative mx-auto" style={{ width: `min(100%, calc(70dvh * ${source.width / source.height}))` }}>
-          <img
-            src={image.url}
-            alt="Original floor plan"
-            className="block w-full select-none"
-            width={source.width}
-            height={source.height}
-            draggable={false}
-            onLoad={({ currentTarget }) => {
-              const matched = currentTarget.naturalWidth === source.width && currentTarget.naturalHeight === source.height;
-              setDimensionError(!matched);
-              onReady(matched);
-            }}
-            onError={() => {
-              setDimensionError(true);
-              onReady(false);
-            }}
-          />
-          {children}
-        </div>
-      )}
-    </div>
-  );
-}
 
 function elementName(selection: Selection, item: { id?: string }) {
   return selection.layer === "buildingBoundary" ? layerNames.buildingBoundary :
@@ -108,6 +42,7 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
   onChange: (geometry: GeometryDocument) => void;
   onVerification: (verified: boolean) => void;
 }) {
+  const { resolvedImageUrl, imageLoadError } = useProtectedImageUrl(imageUrl);
   const [verified, setVerified] = useState(false);
   const [selection, setSelection] = useState<Selection>({ layer: "buildingBoundary", index: 0 });
   const [reviewSelection, setReviewSelection] = useState<Set<string>>(() => new Set());
@@ -284,7 +219,8 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
       </div>
       <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(16rem,21rem)]">
         <RegisteredPlan
-          imageUrl={imageUrl}
+          resolvedImageUrl={resolvedImageUrl}
+          imageLoadError={imageLoadError}
           source={source}
           onReady={(ready) => { setVerified(ready); onVerification(ready); }}
         >

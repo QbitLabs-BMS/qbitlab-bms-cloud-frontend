@@ -25,9 +25,12 @@ export type UpsertFloorPlanPlacementRequest = {
     locked: boolean;
     coordinateFrame?: "LEGACY_WRAPPER_PERCENT" | "SOURCE_IMAGE_PERCENT_V1";
     sourceRevision?: number | null;
+    rotationDegrees?: number | null;
+    mountingElevationMeters?: number | null;
+    alignmentConfirmed?: true;
 };
 
-export type FloorPlanPlacement = UpsertFloorPlanPlacementRequest & {
+export type FloorPlanPlacement = Omit<UpsertFloorPlanPlacementRequest, "alignmentConfirmed"> & {
     alignmentStatus?: "UNVERIFIED_LEGACY" | "CURRENT_SOURCE" | "STALE_SOURCE";
 };
 

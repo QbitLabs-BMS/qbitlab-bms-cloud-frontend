@@ -2,16 +2,37 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import ViewFloorPlan from "./ViewFloorPlan";
+import type { ComponentProps, ReactNode } from "react";
+import type RegisteredPlan from "./Model/RegisteredPlan";
+import type { BuildingScene } from "./Model/geometry";
 import type { FloorPlanPlacement } from "./types/floorplan.types";
 
 const api = vi.hoisted(() => ({
   getFloorPlansByTenantSite: vi.fn(), getHvacsByTenantSite: vi.fn(),
   getHvacFloorPlanDetails: vi.fn(), getFloorPlanPlacements: vi.fn(),
   getFloorPlanFileUrl: vi.fn(() => "image"), saveFloorPlanPlacements: vi.fn(),
-  deleteFloorPlanPlacement: vi.fn(),
+  deleteFloorPlanPlacement: vi.fn(), unlockStaleFloorPlanPlacement: vi.fn(),
 }));
 vi.mock("@/api/bms", () => ({ BmsApi: api }));
 vi.mock("@/hooks/useProtectedImageUrl", () => ({ useProtectedImageUrl: () => ({ resolvedImageUrl: "image", imageLoadError: null, imageLoading: false }) }));
+
+const fixture = vi.hoisted(() => ({ source: false, role: "ADMIN", verified: true }));
+const source = { revision: 3, width: 400, height: 300, sha256: "a".repeat(64),
+  coordinateFrame: { origin: "top-left", positiveX: "right", positiveY: "down", unit: "source-pixel" } as const,
+};
+vi.mock("@/utils/siteNavigation", () => ({ hasNavigationRole: (...roles: string[]) => roles.includes(fixture.role) }));
+vi.mock("./Model/FloorPlanModelPanel", () => ({
+  default: ({ children }: { children: (source: BuildingScene["source"]) => ReactNode }) =>
+    children(fixture.source ? source : undefined),
+}));
+vi.mock("./Model/RegisteredPlan", () => ({
+  default: ({ imageRef, onPick, children }: ComponentProps<typeof RegisteredPlan>) => (
+    <div>
+      <img src="/raster.png" alt="Original floor plan" ref={imageRef} onClick={fixture.verified ? onPick : undefined} />
+      {typeof children === "function" ? children(fixture.verified) : children}
+    </div>
+  ),
+}));
 
 const placement: FloorPlanPlacement = { itemId: "h1", itemType: "HVAC", itemName: "HVAC-MSR", x: 20, y: 30, locked: false };
 const sourcePlacement: FloorPlanPlacement = {
@@ -22,6 +43,10 @@ const sourcePlacement: FloorPlanPlacement = {
 };
 beforeEach(() => {
   vi.resetAllMocks();
+  fixture.source = false;
+  fixture.verified = true;
+  fixture.role = "ADMIN";
+  vi.spyOn(window, "confirm").mockReturnValue(true);
   api.getFloorPlanFileUrl.mockReturnValue("image");
   api.getFloorPlansByTenantSite.mockResolvedValue([{ floorPlanId: "p", name: "Plan" }]);
   api.getHvacsByTenantSite.mockResolvedValue([{ hvacId: "h1", hvacName: "HVAC-MSR", protocol: "SIMULATOR" }, { hvacId: "h2", hvacName: "Other" }]);
@@ -30,7 +55,7 @@ beforeEach(() => {
   api.saveFloorPlanPlacements.mockImplementation(async (_tenant, _site, _plan, requested) => requested);
   api.deleteFloorPlanPlacement.mockResolvedValue(undefined);
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 function open() {
   render(<MemoryRouter initialEntries={["/floor/t/s"]}><Link to="/floor/t/new">Change site</Link><Routes><Route path="/floor/:tenantId/:siteId" element={<ViewFloorPlan />} /></Routes></MemoryRouter>);
@@ -115,30 +140,128 @@ it("places, saves, locks, unlocks, repositions and relocks in wrapper percentage
   expect(api.saveFloorPlanPlacements).toHaveBeenNthCalledWith(4, "t", "s", "p", [{ ...legacy, x: 50, y: 50, locked: true }]);
 });
 
-it("uses the image bounds to render and reposition source-image placements", async () => {
+async function sourceImage() {
+  const image = await screen.findByAltText("Original floor plan");
+  vi.spyOn(image, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 20, 400, 300));
+  return image;
+}
+
+it("repositions a current placement in raster coordinates and confirms before locking", async () => {
+  fixture.source = true;
   api.getFloorPlanPlacements.mockResolvedValue([sourcePlacement]);
   open();
-  const image = await screen.findByAltText("Floor plan");
+  const image = await sourceImage();
   const imageBounds = image.parentElement!;
-  const wrapper = imageBounds.parentElement!;
-  vi.spyOn(wrapper, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 600));
-  vi.spyOn(image, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 300));
   const marker = canvasMarker(screen.getAllByTitle("Lock item")[1]);
   expect(marker.parentElement).toBe(imageBounds);
-  expect(marker).toHaveStyle({ left: "20%", top: "30%" });
-  drag(marker, wrapper, 200, 150);
+  drag(marker, imageBounds, 210, 170);
   expect(marker).toHaveStyle({ left: "50%", top: "50%" });
+  vi.mocked(window.confirm).mockReturnValueOnce(false);
+  fireEvent.click(within(marker).getByTitle("Lock item"));
+  expect(api.saveFloorPlanPlacements).not.toHaveBeenCalled();
+  await waitFor(() => expect(within(marker).getByTitle("Lock item")).toBeEnabled());
   fireEvent.click(within(marker).getByTitle("Lock item"));
   await within(marker).findByTitle("Unlock item");
-  expect(api.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith("t", "s", "p", [{ ...sourcePlacement, x: 50, y: 50, locked: true }]);
+  expect(api.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith("t", "s", "p", [{
+    ...sourcePlacement, x: 50, y: 50, locked: true, alignmentConfirmed: true,
+  }]);
 });
 
-it("reports a stale source revision inline without editing or changing frames", async () => {
-  api.getFloorPlanPlacements.mockResolvedValue([{ ...sourcePlacement, alignmentStatus: "STALE_SOURCE" }]);
+it("picks a new item on the verified source and persists visual settings before locking", async () => {
+  fixture.source = true;
+  api.getFloorPlanPlacements.mockResolvedValue([]);
   open();
-  fireEvent.click((await screen.findAllByTitle("Lock item"))[1]);
-  expect(await screen.findByRole("alert")).toHaveTextContent("older floor plan image");
-  expect(screen.getByAltText("Floor plan")).toBeVisible();
+  const image = await sourceImage();
+  fireEvent.click(screen.getByRole("button", { name: /HVAC-MSR/ }));
+  fireEvent.click(image, { clientX: 130, clientY: 80 });
+  fireEvent.click(screen.getByRole("button", { name: "Placement settings for HVAC-MSR" }));
+  fireEvent.change(screen.getByLabelText("Rotation (°)"), { target: { value: "360" } });
+  fireEvent.click(screen.getByTitle("Lock item"));
+  expect(screen.getByRole("alert")).toHaveTextContent("Enter rotation");
+  expect(api.saveFloorPlanPlacements).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText("Rotation (°)"), { target: { value: "90" } });
+  fireEvent.change(screen.getByLabelText("Mounting elevation (m)"), { target: { value: "2.25" } });
+  await waitFor(() => expect(screen.getByTitle("Lock item")).toBeEnabled());
+  fireEvent.click(screen.getByTitle("Lock item"));
+  await waitFor(() => expect(api.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith("t", "s", "p", [{
+    ...sourcePlacement, x: 30, y: 20, locked: true, alignmentConfirmed: true, rotationDegrees: 90, mountingElevationMeters: 2.25,
+  }]));
+  await waitFor(() => expect(screen.queryByLabelText("Rotation (°)")).not.toBeInTheDocument());
+});
+
+it("unlocks legacy coordinates unchanged and requires a fresh raster pick for migration", async () => {
+  const legacy = { ...placement, locked: true, coordinateFrame: "LEGACY_WRAPPER_PERCENT" as const };
+  fixture.source = true;
+  api.getFloorPlanPlacements.mockResolvedValue([legacy]);
+  open();
+  const image = await sourceImage();
+  expect(screen.queryByRole("button", { name: /Align HVAC-MSR/ })).toBeNull();
+  fireEvent.click(screen.getAllByTitle("Unlock item")[0]);
+  const align = await screen.findByRole("button", { name: /Align HVAC-MSR/ });
+  expect(api.saveFloorPlanPlacements).toHaveBeenLastCalledWith("t", "s", "p", [{ ...legacy, locked: false }]);
+  fireEvent.click(align);
+  expect(api.saveFloorPlanPlacements).toHaveBeenCalledTimes(1);
+  fireEvent.click(image, { clientX: 210, clientY: 170 });
+  fireEvent.click(screen.getByRole("button", { name: "Save position" }));
+  await waitFor(() => expect(api.saveFloorPlanPlacements).toHaveBeenLastCalledWith("t", "s", "p", [{
+    ...sourcePlacement, x: 50, y: 50, alignmentConfirmed: true,
+  }]));
+});
+
+it("reconciles a lost stale unlock response and realigns under the same identity", async () => {
+  fixture.source = true;
+  const stale = { ...sourcePlacement, locked: true, sourceRevision: 2, alignmentStatus: "STALE_SOURCE" as const };
+  api.getFloorPlanPlacements.mockResolvedValueOnce([stale]).mockResolvedValueOnce([{ ...stale, locked: false }]);
+  api.unlockStaleFloorPlanPlacement.mockRejectedValueOnce(new Error("Lost response"));
+  open();
+  const image = await sourceImage();
+  expect(screen.queryByRole("button", { name: /Placement settings/ })).toBeNull();
+  fireEvent.click(screen.getByTitle("Unlock stale placement"));
+  const alert = await screen.findByRole("alert");
+  fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+  const align = await screen.findByRole("button", { name: /Align HVAC-MSR/ });
+  expect(api.unlockStaleFloorPlanPlacement).toHaveBeenCalledExactlyOnceWith("t", "s", "p", "h1", "HVAC");
+  expect(api.saveFloorPlanPlacements).not.toHaveBeenCalled();
+  fireEvent.click(align);
+  fireEvent.click(image, { clientX: 210, clientY: 170 });
+  fireEvent.click(screen.getByRole("button", { name: "Save position" }));
+  await waitFor(() => expect(api.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith("t", "s", "p", [{
+    ...sourcePlacement, x: 50, y: 50, alignmentConfirmed: true,
+  }]));
+});
+
+it("writes an explicit clear and preserves an omitted attribute after refresh", async () => {
+  fixture.source = true;
+  const saved = { ...sourcePlacement, rotationDegrees: 135, mountingElevationMeters: 2.5 };
+  const cleared = { ...saved, rotationDegrees: null };
+  api.getFloorPlanPlacements.mockResolvedValueOnce([saved]).mockResolvedValueOnce([cleared]);
+  api.saveFloorPlanPlacements.mockResolvedValueOnce([cleared]);
+  open();
+  await sourceImage();
+  fireEvent.click(screen.getByRole("button", { name: "Placement settings for HVAC-MSR" }));
+  expect(screen.getByLabelText("Rotation (°)")).toHaveValue(135);
+  fireEvent.change(screen.getByLabelText("Rotation (°)"), { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save position" }));
+  await waitFor(() => expect(screen.queryByText("Unsaved position")).not.toBeInTheDocument());
+  expect(api.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith("t", "s", "p", [{ ...sourcePlacement, rotationDegrees: null }]);
+  cleanup();
+  open();
+  await sourceImage();
+  fireEvent.click(screen.getByRole("button", { name: "Placement settings for HVAC-MSR" }));
+  expect(screen.getByLabelText("Rotation (°)")).toHaveValue(null);
+  expect(screen.getByLabelText("Mounting elevation (m)")).toHaveValue(2.5);
+});
+
+it.each(["unverified image", "technician"])("blocks source picks (%s)", async (reason) => {
+  fixture.source = true;
+  fixture.role = reason === "technician" ? "TECHNICIAN" : "ADMIN";
+  fixture.verified = reason === "technician";
+  api.getFloorPlanPlacements.mockResolvedValueOnce([]);
+  open();
+  const image = await sourceImage();
+  fireEvent.click(screen.getByRole("button", { name: /HVAC-MSR/ }));
+  fireEvent.click(image, { clientX: 210, clientY: 170 });
+  expect(screen.queryByText("Unsaved position")).not.toBeInTheDocument();
   expect(api.saveFloorPlanPlacements).not.toHaveBeenCalled();
 });
 

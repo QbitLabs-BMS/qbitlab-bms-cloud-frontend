@@ -1,3 +1,4 @@
+import { hvacUnitTypes } from "@/utils/hvacEquipment";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { BmsApi, type EditHvacRequest, type HvacDto } from "@/api/bms";
 import { useCallback, useEffect, useRef, useState, type FC } from "react";
@@ -12,7 +13,7 @@ import {
 
 import { BmsConfirmDeleteModal, BmsEntityCard } from "@/components/UI";
 
-import UpdateHvacModal from "./UpdateHvacModal";
+import UpdateHvacModal, { type EditHvacForm } from "./UpdateHvacModal";
 import ConfirmDeleteHvacModal from "./ConfirmDeleteHvacModal";
 import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
 import BackButton from "@/components/common/BackButton";
@@ -60,14 +61,9 @@ async function resolveLifecycle(hvac: HvacDto, tenantId: string, siteId: string)
   }
 }
 
-const isUnitType = (value: any): value is UnitType =>
-  value === "AHU" ||
-  value === "VRF" ||
-  value === "FCU" ||
-  value === "CHILLER" ||
-  value === "OTHER";
+const isUnitType = (value: unknown): value is UnitType => hvacUnitTypes.some((type) => type === value);
 
-const EMPTY_HVAC_FORM: EditHvacRequest = {
+const EMPTY_HVAC_FORM: EditHvacForm = {
   hvacName: "",
   deviceId: "",
   protocol: "BACNET",
@@ -96,7 +92,7 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
   const [openUpdateHvac, setOpenUpdateHvac] = useState(false);
   const [selectedHvac, setSelectedHvac] = useState<HvacDto | null>(null);
   const [hvacForm, setHvacForm] =
-    useState<EditHvacRequest>(EMPTY_HVAC_FORM);
+    useState<EditHvacForm>(EMPTY_HVAC_FORM);
 
   const [openDeleteHvac, setOpenDeleteHvac] = useState(false);
   const [hvacToDelete, setHvacToDelete] = useState<HvacDto | null>(null);
@@ -111,6 +107,7 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
   const [notice, setNotice] = useState<string | null>(null);
   const mounted = useRef(false);
   const loadVersion = useRef(0);
+  const editRequest = useRef(0);
   const mutation = useRef(false);
   const historical = filter === "DECOMMISSIONED";
   const historyView = useRef(historical);
@@ -184,18 +181,29 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
     }
   }
 
-  const onEditHvac = (hvac: HvacDto) => {
-    const hvacId = (hvac as any).hvacId ?? (hvac as any).id;
+  const onEditHvac = async (hvac: HvacDto) => {
+    const hvacId = getHvacId(hvac);
+    const request = ++editRequest.current;
+    let unit = hvac;
+    if (!isUnitType(hvac.unitType) || !(hvac.externalDeviceId || hvac.deviceId)) {
+      try {
+        const details = await BmsApi.getHvacSiteDetails(tenantId, siteId, false);
+        const match = details.find((item) => item.hvacId === hvacId &&
+          (!item.tenantId || item.tenantId === tenantId) && (!item.siteId || item.siteId === siteId));
+        if (match) unit = { ...hvac, ...match };
+      } catch {
+        // The listing can omit functional fields for unmapped units. Ask for the existing values.
+      }
+    }
+    if (!mounted.current || editRequest.current !== request) return;
 
-    setSelectedHvac({ ...(hvac as any), hvacId });
+    setSelectedHvac({ ...unit, hvacId });
 
     setHvacForm({
-      hvacName: (hvac as any).hvacName ?? "",
-      deviceId: (hvac as any).deviceId ?? "",
-      protocol: (hvac as any).protocol ?? "",
-      unitType: isUnitType((hvac as any).unitType)
-        ? (hvac as any).unitType
-        : "AHU",
+      hvacName: hvac.hvacName ?? hvac.name ?? unit.hvacName ?? "",
+      deviceId: unit.externalDeviceId ?? unit.deviceId ?? "",
+      protocol: unit.protocol ?? "",
+      unitType: isUnitType(unit.unitType) ? unit.unitType : "",
     });
 
     setOpenUpdateHvac(true);

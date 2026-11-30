@@ -1,3 +1,5 @@
+import EquipmentSubtypeSelect from "@/components/Equipment/EquipmentSubtypeSelect";
+import { canSetSubtypeOnCreate, hvacUnitTypes } from "@/utils/hvacEquipment";
 import { useViewportDialogDrag } from "@/components/UI/BmsFormModal";
 import HvacProtocolOptions from "@/components/Forms/HvacProtocolOptions";
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -111,15 +113,10 @@ const AddHvacModal: FC<AddHvacModalProps> = ({
       setErr(null);
       setSuccess(false);
 
-      console.log("ADD HVAC MODAL SUBMIT", {
-        tenantId,
-        siteId,
-        tenantTitle,
-        siteTitle,
-        form,
+      await BmsApi.addHvacToExistingSite(tenantId, siteId, {
+        ...form,
+        visualEquipmentSubtype: canSetSubtypeOnCreate() ? form.visualEquipmentSubtype : undefined,
       });
-
-      await BmsApi.addHvacToExistingSite(tenantId, siteId, form);
 
       setSuccess(true);
 
@@ -297,12 +294,13 @@ const AddHvacModal: FC<AddHvacModalProps> = ({
                       }
                       disabled={saving}
                     >
-                      <option value="AHU">AHU</option>
-                      <option value="VRF">VRF</option>
-                      <option value="FCU">FCU</option>
-                      <option value="CHILLER">CHILLER</option>
-                      <option value="OTHER">OTHER</option>
+                      {hvacUnitTypes.map((type) => <option key={type}>{type}</option>)}
                     </BmsSelect>
+                    <EquipmentSubtypeSelect
+                      value={form.visualEquipmentSubtype}
+                      onChange={(value) => setField("visualEquipmentSubtype", value)}
+                      disabled={saving}
+                    />
                   </div>
                 </div>
 

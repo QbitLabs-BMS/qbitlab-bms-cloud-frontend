@@ -1,5 +1,12 @@
+import EquipmentIcon from "@/components/Equipment/EquipmentIcon";
+import EquipmentDetails from "@/components/Equipment/EquipmentDetails";
+import { equipmentSubtype } from "@/utils/hvacEquipment";
+import { equipmentDimensions, isAlignedPlacement } from "@/components/Equipment/equipmentPlacement";
+import RegisteredPlan from "../Model/RegisteredPlan";
+import type { BuildingScene } from "../Model/geometry";
+import { pointInSourceImage } from "../Model/sourcePlanImage";
 import { useMemo, useRef, useState } from "react";
-import { Fan, Lock, Unlock, Trash2, Loader2, ImageIcon, AlertCircle, Save } from "lucide-react";
+import { Lock, Unlock, Trash2, Loader2, ImageIcon, AlertCircle, Save, Settings2 } from "lucide-react";
 import type { HvacDto } from "@/api/bms";
 import type { FloorPlanPlacement } from "../types/floorplan.types";
 import { isFailedHvac } from "@/utils/hvac.utils";
@@ -7,12 +14,16 @@ import { useProtectedImageUrl } from "@/hooks/useProtectedImageUrl";
 
 type Props = {
   imageUrl: string;
+  source?: BuildingScene["source"];
+  canAlign: boolean;
+  onVisualChange: (itemId: string, field: "rotationDegrees" | "mountingElevationMeters", value: number | null) => void;
+  onDiscardDraft: (itemId: string) => void;
   hvacs: HvacDto[];
   placements: FloorPlanPlacement[];
   drafts: FloorPlanPlacement[];
   placementControlsDisabled: boolean;
   selectedItemId: string | null;
-  onPlaceItem: (hvac: HvacDto, x: number, y: number) => void;
+  onPlaceItem: (hvac: HvacDto, x: number, y: number, sourceRevision?: number) => void;
   onMoveItem: (itemId: string, x: number, y: number) => void;
   onToggleLock: (itemId: string, locked: boolean) => Promise<void> | void;
   onRemoveItem: (itemId: string) => Promise<void> | void;
@@ -23,7 +34,7 @@ type DragState = {
 } | null;
 
 export default function FloorPlanCanvas({
-  imageUrl,
+  imageUrl, source, canAlign, onVisualChange, onDiscardDraft,
   hvacs,
   placements,
   drafts,
@@ -37,7 +48,9 @@ export default function FloorPlanCanvas({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
 
+  const [settingsItemId, setSettingsItemId] = useState<string>();
   const [dragState, setDragState] = useState<DragState>(null);
+  const [infoItemId, setInfoItemId] = useState<string>();
   const [hoveredItemId, setHoveredItemId] = useState<string | null>(null);
   const [savingItemId, setSavingItemId] = useState<string | null>(null);
   const [deletingItemId, setDeletingItemId] = useState<string | null>(null);
@@ -71,7 +84,7 @@ export default function FloorPlanCanvas({
   }
 
   function handleCanvasClick(e: React.MouseEvent<HTMLDivElement>) {
-    if (!selectedHvac || !resolvedImageUrl || placementControlsDisabled) return;
+    if (source || !selectedHvac || !resolvedImageUrl || placementControlsDisabled) return;
 
     const point = clientToPercent(e.clientX, e.clientY);
     if (!point) return;
@@ -83,7 +96,8 @@ export default function FloorPlanCanvas({
     e: React.PointerEvent<HTMLDivElement>,
     placement: FloorPlanPlacement
   ) {
-    if (placement.locked || !resolvedImageUrl || placementControlsDisabled || savingItemId === placement.itemId) {
+    if (placement.locked || placementControlsDisabled || savingItemId === placement.itemId ||
+        (placement.coordinateFrame === "SOURCE_IMAGE_PERCENT_V1" && !canAlign)) {
       return;
     }
 
@@ -93,7 +107,7 @@ export default function FloorPlanCanvas({
   }
 
   function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
-    if (!dragState || !resolvedImageUrl) return;
+    if (!dragState || placementControlsDisabled) return;
 
     const activePlacement = placements.find((p) => p.itemId === dragState.itemId);
     if (!activePlacement || activePlacement.locked) return;
@@ -145,18 +159,6 @@ export default function FloorPlanCanvas({
     }
   }
 
-  function formatTemp(value?: number | null) {
-    if (value == null) return "-";
-    return `${value.toFixed(1)}°C`;
-  }
-
-  function formatLastSeen(value?: string) {
-    if (!value) return "-";
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return value;
-    return date.toLocaleString();
-  }
-
   function getStatusDotClass(status?: string) {
     switch ((status ?? "").toUpperCase()) {
       case "ONLINE":
@@ -193,6 +195,7 @@ export default function FloorPlanCanvas({
           transform: "translate(-50%, -50%)",
           touchAction: "none",
         }}
+        onClick={(e) => e.stopPropagation()}
         onPointerDown={(e) => handlePointerDown(e, placement)}
         onMouseEnter={() => setHoveredItemId(placement.itemId)}
         onMouseLeave={() =>
@@ -218,10 +221,7 @@ export default function FloorPlanCanvas({
                   : "bg-cyan-500/10 text-cyan-300"
               }`}
             >
-              <Fan
-                className="h-4 w-4 animate-spin"
-                style={{ animationDuration: "2s" }}
-              />
+              <EquipmentIcon subtype={equipmentSubtype(hvac)} rotation={placement.rotationDegrees ?? 0} className="size-5" />
             </div>
 
             <div className="min-w-0 flex-1">
@@ -229,7 +229,10 @@ export default function FloorPlanCanvas({
                 <span
                   className={`h-2.5 w-2.5 rounded-full ${getStatusDotClass(hvac?.status)}`}
                 />
-                <p className="truncate text-xs font-semibold">{hvacName}</p>
+                <button type="button" className="truncate text-xs font-semibold"
+                  aria-expanded={infoItemId === placement.itemId || hoveredItemId === placement.itemId}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={() => setInfoItemId((id) => id === placement.itemId ? undefined : placement.itemId)}>{hvacName}</button>
               </div>
 
               <p
@@ -248,6 +251,14 @@ export default function FloorPlanCanvas({
               {isDraft && <p className="text-[11px] text-amber-200">Unsaved position</p>}
             </div>
 
+            {canAlign && !placement.locked && (
+              <button type="button" title="Placement settings" aria-label={`Placement settings for ${hvacName}`}
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={() => setSettingsItemId((id) => id === placement.itemId ? undefined : placement.itemId)}
+                disabled={disabled} className="rounded-full bg-white/10 p-1.5 hover:bg-white/15 disabled:opacity-60">
+                <Settings2 className="size-3.5" />
+              </button>
+            )}
             {isDraft && (
               <button
                 type="button"
@@ -298,74 +309,9 @@ export default function FloorPlanCanvas({
             </button>
           </div>
 
-          {hoveredItemId === placement.itemId && hvac && (
-            <div className="absolute left-1/2 top-[calc(100%+10px)] z-20 w-72 -translate-x-1/2 rounded-3xl border border-white/10 bg-slate-950/95 p-4 text-white shadow-[0_24px_80px_rgba(0,0,0,0.45)] backdrop-blur-2xl">
-              <div className="mb-3 flex items-center gap-3">
-                <div
-                  className={`flex h-10 w-10 items-center justify-center rounded-2xl ${
-                    failed
-                      ? "bg-rose-500/10 text-rose-300"
-                      : "bg-cyan-500/10 text-cyan-300"
-                  }`}
-                >
-                  <Fan
-                    className="h-5 w-5 animate-spin"
-                    style={{ animationDuration: "2s" }}
-                  />
-                </div>
-
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-semibold">
-                    {hvac.hvacName ?? hvac.name ?? "Unnamed HVAC"}
-                  </p>
-                  <p className="truncate text-xs text-slate-400">
-                    {hvac.externalDeviceId || hvac.deviceId || "No device ID"}
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3 text-sm">
-                <div>
-                  <p className="text-xs uppercase tracking-wide text-slate-500">
-                    Protocol
-                  </p>
-                  <p className="font-medium text-slate-200">{hvac?.protocol || "-"}</p>
-                </div>
-
-                <div>
-                  <p className="text-xs uppercase tracking-wide text-slate-500">
-                    Unit Type
-                  </p>
-                  <p className="font-medium text-slate-200">{hvac?.unitType || "-"}</p>
-                </div>
-
-                <div>
-                  <p className="text-xs uppercase tracking-wide text-slate-500">
-                    Status
-                  </p>
-                  <p className={`font-medium ${failed ? "text-rose-300" : "text-slate-200"}`}>
-                    {hvac?.status || "-"}
-                  </p>
-                </div>
-
-                <div>
-                  <p className="text-xs uppercase tracking-wide text-slate-500">
-                    Temperature
-                  </p>
-                  <p className="font-medium text-slate-200">
-                    {formatTemp(hvac?.temperature)}
-                  </p>
-                </div>
-
-                <div className="col-span-2">
-                  <p className="text-xs uppercase tracking-wide text-slate-500">
-                    Last Seen
-                  </p>
-                  <p className="font-medium text-slate-200">
-                    {formatLastSeen(hvac?.lastSeenAt)}
-                  </p>
-                </div>
-              </div>
+          {(infoItemId === placement.itemId || (!infoItemId && hoveredItemId === placement.itemId)) && (
+            <div className={`absolute z-20 w-64 rounded-2xl border border-white/10 bg-slate-950/95 p-3 text-white shadow-xl ${placement.y > 50 ? "bottom-full mb-2" : "top-full mt-2"} ${placement.x > 50 ? "right-0" : "left-0"}`}>
+              <EquipmentDetails hvac={hvac} name={hvacName} />
             </div>
           )}
         </div>
@@ -373,52 +319,82 @@ export default function FloorPlanCanvas({
     );
   }
 
-  const sourcePlacements = placements.filter((item) => item.coordinateFrame === "SOURCE_IMAGE_PERCENT_V1");
-  const wrapperPlacements = placements.filter((item) => item.coordinateFrame !== "SOURCE_IMAGE_PERCENT_V1");
+  const sourcePlacements = placements.filter((item) => isAlignedPlacement(item, source?.revision));
+  const wrapperPlacements = placements.filter((item) => !item.coordinateFrame || item.coordinateFrame === "LEGACY_WRAPPER_PERCENT");
+  const settings = [...sourcePlacements, ...wrapperPlacements].find((item) => item.itemId === settingsItemId && !item.locked);
+  const settingsDefaults = equipmentDimensions[equipmentSubtype(hvacMap.get(settingsItemId ?? ""))];
 
   return (
-    <div className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-[0_12px_40px_rgba(0,0,0,0.28)] backdrop-blur-xl">
-      <div
-        ref={containerRef}
-        className="relative overflow-hidden rounded-3xl border border-white/10 bg-slate-950/40"
-        style={{ minHeight: 600 }}
-        onClick={handleCanvasClick}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerLeave={handlePointerUp}
-      >
-        {imageLoadError ? (
-          <div className="flex min-h-[600px] items-center justify-center p-6 text-center text-rose-300">
-            <div className="flex items-center gap-3 rounded-2xl border border-rose-500/20 bg-rose-500/10 px-4 py-3">
-              <AlertCircle className="h-5 w-5" />
-              {imageLoadError}
-            </div>
-          </div>
-        ) : resolvedImageUrl ? (
-          <div className="relative">
-            <img
-              ref={imageRef}
-              src={resolvedImageUrl}
-              alt="Floor plan"
-              className="block h-auto w-full select-none object-contain"
-              draggable={false}
-            />
-            {sourcePlacements.map(renderPlacement)}
-          </div>
-        ) : (
-          <div className="flex min-h-[600px] items-center justify-center p-6 text-slate-400">
-            <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-white/5 px-4 py-3">
-              <ImageIcon className="h-5 w-5 text-blue-300" />
-              {imageLoading ? "Loading floor plan..." : "No floor plan image"}
-            </div>
-          </div>
+    <div className="min-w-0 space-y-3 rounded-3xl border border-white/10 bg-white/5 p-4 shadow-[0_12px_40px_rgba(0,0,0,0.28)]">
+      {canAlign && settings && (
+        <fieldset disabled={placementControlsDisabled} className="flex flex-wrap items-end gap-3 rounded-xl border border-white/15 p-3 text-sm text-slate-200">
+          <legend className="px-1">{settings.itemName} placement</legend>
+          <label className="grid gap-1">Rotation (°)
+            <input type="number" min={0} max={359.999} step="any" placeholder="0"
+              className="w-28 rounded-lg border border-white/20 bg-slate-950 p-2"
+              value={settings.rotationDegrees ?? ""}
+              onChange={(event) => onVisualChange(settings.itemId, "rotationDegrees", event.target.value === "" ? null : event.target.valueAsNumber)} />
+          </label>
+          <label className="grid gap-1">Mounting elevation (m)
+            <input type="number" min={0} max={100} step="any" placeholder={String(settingsDefaults.elevation)}
+              className="w-28 rounded-lg border border-white/20 bg-slate-950 p-2"
+              value={settings.mountingElevationMeters ?? ""}
+              onChange={(event) => onVisualChange(settings.itemId, "mountingElevationMeters", event.target.value === "" ? null : event.target.valueAsNumber)} />
+          </label>
+          <p className="w-full text-xs text-slate-400">Clear a field to use the model default. Mounting elevation is measured from the floor to the equipment base.</p>
+        </fieldset>
+      )}
+      {drafts.length > 0 && <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-amber-200">
+        {drafts.map((item) => <button type="button" key={item.itemId} className="underline disabled:opacity-60"
+          disabled={placementControlsDisabled} onClick={() => onDiscardDraft(item.itemId)}>
+          Discard unsaved placement for {item.itemName}
+        </button>)}
+      </div>}
+      <div onPointerMove={handlePointerMove} onPointerUp={handlePointerUp} onPointerCancel={handlePointerUp}>
+        {source && (
+          <>
+            {canAlign && selectedHvac && <p className="mb-2 text-sm text-cyan-200">
+              Pick the position for {selectedHvac.hvacName ?? selectedHvac.name} on the verified source image.
+            </p>}
+            <RegisteredPlan key={JSON.stringify([imageUrl, source.revision, source.sha256, source.width, source.height])}
+              resolvedImageUrl={resolvedImageUrl} imageLoadError={imageLoadError} source={source} imageRef={imageRef}
+              fallback={wrapperPlacements.length === 0 && resolvedImageUrl && (
+                <img src={resolvedImageUrl} alt="Floor plan" className="block h-auto w-full" />
+              )}
+              onPick={canAlign && selectedHvac && !placementControlsDisabled ? (event) => {
+                const point = pointInSourceImage(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect(), 100, 100);
+                if (point) onPlaceItem(selectedHvac, ...point, source.revision);
+              } : undefined}>
+              {(ready) => ready && sourcePlacements.map(renderPlacement)}
+            </RegisteredPlan>
+          </>
         )}
-        {resolvedImageUrl && wrapperPlacements.map(renderPlacement)}
-
-        {resolvedImageUrl && selectedHvac && (
-          <div className="pointer-events-none absolute bottom-4 left-4 rounded-2xl bg-gradient-to-r from-blue-500 to-purple-500 px-4 py-2.5 text-sm font-medium text-white shadow-2xl">
-            Click on the plan to place: {selectedHvac.hvacName ?? selectedHvac.name ?? "Unnamed HVAC"}
-          </div>
+        {(!source || wrapperPlacements.length > 0) && (
+          <>
+            {source && <p className="mb-2 mt-4 text-sm text-slate-400">Legacy placements on the original wrapper</p>}
+            <div ref={containerRef} className="relative overflow-hidden rounded-3xl border border-white/10 bg-slate-950/40"
+              style={{ minHeight: 600 }} onClick={handleCanvasClick}>
+              {imageLoadError ? (
+                <div className="flex min-h-[600px] items-center justify-center p-6 text-center text-rose-300">
+                  <AlertCircle className="mr-2 size-5" />{imageLoadError}
+                </div>
+              ) : resolvedImageUrl ? (
+                <div className="relative">
+                  <img src={resolvedImageUrl} alt="Floor plan" className="block h-auto w-full select-none object-contain" draggable={false} />
+                </div>
+              ) : (
+                <div className="flex min-h-[600px] items-center justify-center gap-2 p-6 text-slate-400">
+                  <ImageIcon className="size-5 text-blue-300" />{imageLoading ? "Loading floor plan..." : "No floor plan image"}
+                </div>
+              )}
+              {resolvedImageUrl && wrapperPlacements.map(renderPlacement)}
+              {!source && resolvedImageUrl && selectedHvac && (
+                <p className="pointer-events-none absolute bottom-4 left-4 rounded-xl bg-slate-950/90 px-4 py-2 text-sm text-white">
+                  Click on the plan to place {selectedHvac.hvacName ?? selectedHvac.name}.
+                </p>
+              )}
+            </div>
+          </>
         )}
       </div>
     </div>
