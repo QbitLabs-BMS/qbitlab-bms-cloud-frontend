@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 
 import type { FloorPlanModelScope, GenerationStatus } from "@/api/floorPlanModel";
-import { InvalidModelGeometryError, type BuildingScene } from "./geometry";
+import { onSessionLoss } from "@/keycloak";
+import { InvalidModelGeometryError, type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
 
 export type ModelAudience = "admin" | "published";
 
@@ -9,13 +10,15 @@ export type ModelAudience = "admin" | "published";
 export type FloorPlanModelReader = {
   requestGeneration(scope: FloorPlanModelScope, signal: AbortSignal): Promise<GenerationStatus>;
   getStatus(scope: FloorPlanModelScope, signal: AbortSignal): Promise<GenerationStatus>;
-  getDraft(scope: FloorPlanModelScope, signal: AbortSignal, sourceRevision: number): Promise<BuildingScene>;
+  getDraft(scope: FloorPlanModelScope, signal: AbortSignal, sourceRevision: number): Promise<FloorPlanDraft>;
+  correctDraft?(scope: FloorPlanModelScope, signal: AbortSignal, base: FloorPlanDraft, geometry: GeometryDocument): Promise<FloorPlanDraft>;
   getPublished(scope: FloorPlanModelScope, signal: AbortSignal): Promise<BuildingScene>;
 };
 
 type ModelState = {
   status?: GenerationStatus;
   scene?: BuildingScene;
+  draft?: FloorPlanDraft;
   busy?: boolean;
   problem?: string;
   canCheckAgain?: boolean;
@@ -26,7 +29,7 @@ const POLL_INTERVAL_MS = 2_000;
 const POLL_TIMEOUT_MS = 120_000;
 const REQUEST_TIMEOUT_MS = 12_000;
 
-function errorStatus(error: unknown) {
+export function errorStatus(error: unknown) {
   if (typeof error === "object" && error !== null && "status" in error) return error.status;
 }
 
@@ -94,8 +97,8 @@ export function useFloorPlanModel(
 
         if (status.state === "DRAFT") {
           update({ status, busy: true });
-          const scene = await reader.getDraft(scope, requestSignal(), status.sourceRevision);
-          update({ status, scene, autoPreview: sawActiveJob });
+          const draft = await reader.getDraft(scope, requestSignal(), status.sourceRevision);
+          update({ status, draft, scene: draft.scene, autoPreview: sawActiveJob });
           return;
         }
 
@@ -131,11 +134,65 @@ export function useFloorPlanModel(
   const model = result?.count === command.count ? result.model : { busy: true };
   return {
     ...model,
+    adoptDraft: (draft: FloorPlanDraft) => setResult({
+      count: command.count,
+      model: { status: model.status, draft, scene: draft.scene },
+    }),
     checkAgain: () => setCommand(({ count }) => ({ action: "read", count: count + 1 })),
     generate: () => {
       if (audience === "admin" && model.status?.canGenerate && !model.busy) {
         setCommand(({ count }) => ({ action: "generate", count: count + 1 }));
       }
+    },
+  };
+}
+
+type WorkingDraft = { base: FloorPlanDraft; geometry: GeometryDocument };
+const workingCopies = new Map<string, WorkingDraft>();
+
+function warnBeforeUnload(event: BeforeUnloadEvent) {
+  event.preventDefault();
+  event.returnValue = "";
+}
+
+function clearWorkingCopies() {
+  workingCopies.clear();
+  window.removeEventListener("beforeunload", warnBeforeUnload);
+}
+
+onSessionLoss(clearWorkingCopies);
+
+function workspaceKey({ tenantId, siteId, floorPlanId }: FloorPlanModelScope) {
+  return JSON.stringify([tenantId, siteId, floorPlanId]);
+}
+
+export function hasDraftCorrections(scope: FloorPlanModelScope) {
+  return workingCopies.has(workspaceKey(scope));
+}
+
+export function discardDraftCorrections(scope: FloorPlanModelScope) {
+  workingCopies.delete(workspaceKey(scope));
+  if (workingCopies.size === 0) window.removeEventListener("beforeunload", warnBeforeUnload);
+}
+
+// Keep corrections in memory when navigating within the app and resume only in their original scope.
+export function useDraftCorrections(scope: FloorPlanModelScope, audience: ModelAudience) {
+  const key = workspaceKey(scope);
+  const [working, setWorking] = useState(() => audience === "admin" ? workingCopies.get(key) : undefined);
+
+  useEffect(() => onSessionLoss(() => setWorking(undefined)), []);
+
+  return {
+    working,
+    stage: (base: FloorPlanDraft, geometry: GeometryDocument) => {
+      const draft = { base, geometry };
+      workingCopies.set(key, draft);
+      window.addEventListener("beforeunload", warnBeforeUnload);
+      setWorking(draft);
+    },
+    clear: () => {
+      discardDraftCorrections(scope);
+      setWorking(undefined);
     },
   };
 }

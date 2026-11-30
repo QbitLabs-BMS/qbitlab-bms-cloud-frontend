@@ -1,0 +1,175 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+import FloorPlanGeometryEditor from "./FloorPlanGeometryEditor";
+import type { GeometryDocument, SourcePoint } from "./geometry";
+
+const verifyRaster = vi.hoisted(() => vi.fn());
+vi.mock("./sourcePlanImage", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./sourcePlanImage")>(),
+  verifiedSourceRaster: verifyRaster,
+}));
+vi.mock("@/hooks/useProtectedImageUrl", () => ({
+  useProtectedImageUrl: () => ({ resolvedImageUrl: "blob:wrapper", imageLoadError: null, imageLoading: false }),
+}));
+
+const geometry: GeometryDocument = {
+  schemaVersion: "1.0",
+  source: {
+    revision: 1, sha256: "a".repeat(64), width: 100, height: 80,
+    coordinateFrame: { origin: "top-left", positiveX: "right", positiveY: "down", unit: "source-pixel" },
+  },
+  scale: { calibrated: false, metersPerPixel: null },
+  wallHeightMeters: 3,
+  buildingBoundary: { polygon: [[0, 0], [100, 0], [100, 80], [0, 80]], uncertain: true },
+  rooms: [{ id: "Room", polygon: [[10, 10], [90, 10], [90, 70], [10, 70]], manualReview: true }],
+  walls: [
+    { id: "left", start: [0, 10], end: [30, 10], thicknessPx: 4 },
+    { id: "right", start: [50, 10], end: [100, 10], thicknessPx: 4 },
+  ],
+  doors: [{ id: "Door", start: [30, 10], end: [50, 10], wallRefs: ["left", "right"], widthPx: 20, uncertain: true }],
+  windows: [{ id: "Window", start: [30, 10], end: [50, 10], wallRefs: ["left", "right"], widthPx: 20, manualReview: true }],
+  reviewConfirmed: true,
+};
+
+function open() {
+  const verification = vi.fn();
+  const changed = vi.fn<(document: GeometryDocument) => void>();
+  function Harness() {
+    const [document, setDocument] = useState(geometry);
+    return <FloorPlanGeometryEditor imageUrl="/plan/file" geometry={document} busy={false}
+      onChange={(next) => { changed(next); setDocument(next); }} onVerification={verification} />;
+  }
+  render(<Harness />);
+  return { verification, changed, current: () => changed.mock.lastCall?.[0] };
+}
+
+async function loadPlan(width = 100, height = 80) {
+  const photo = await screen.findByRole("img", { name: "Original floor plan" });
+  Object.defineProperties(photo, { naturalWidth: { value: width }, naturalHeight: { value: height } });
+  fireEvent.load(photo);
+}
+
+function planClick([x, y]: SourcePoint) {
+  const overlay = screen.getByLabelText("Geometry overlay");
+  overlay.getBoundingClientRect = () => new DOMRect(20, 40, 500, 400);
+  fireEvent.click(overlay, { clientX: 20 + x * 5, clientY: 40 + y * 5 });
+}
+
+function button(name: string) {
+  return screen.getByRole("button", { name });
+}
+
+function select(value: string) {
+  fireEvent.change(screen.getByLabelText("Element"), { target: { value } });
+}
+
+beforeEach(() => {
+  verifyRaster.mockResolvedValue(new Blob());
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => ({ text: async () => "wrapper" }) }));
+  Object.defineProperties(URL, {
+    createObjectURL: { configurable: true, value: vi.fn(() => "blob:raster") },
+    revokeObjectURL: { configurable: true, value: vi.fn() },
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  verifyRaster.mockReset();
+});
+
+it("registers source coordinates and creates, edits and removes a wall", async () => {
+  const { current, verification } = open();
+  expect(button("Add wall")).toBeDisabled();
+  await loadPlan();
+  expect(verification).toHaveBeenCalledWith(true);
+  expect(screen.getByLabelText("Geometry overlay")).toHaveAttribute("viewBox", "0 0 100 80");
+  expect(screen.getByLabelText("Geometry overlay").querySelector('polygon[stroke-dasharray="6 3"]')).toBeTruthy();
+  fireEvent.click(button("Add wall"));
+  planClick([10, 20]);
+  planClick([60, 20]);
+  expect(current()?.walls[2]).toMatchObject({ start: [10, 20], end: [60, 20], uncertain: true, manualReview: true });
+  expect(current()?.reviewConfirmed).toBe(false);
+  fireEvent.click(button("Move End"));
+  planClick([60, 30]);
+  fireEvent.change(screen.getByLabelText("Wall thickness (px)"), { target: { value: "8" } });
+  expect(current()?.walls[2]).toMatchObject({ end: [60, 30], thicknessPx: 8 });
+  fireEvent.click(button("Remove wall"));
+  expect(current()?.walls).toHaveLength(2);
+  select("walls:0");
+  expect(button("Remove wall")).toBeDisabled();
+});
+
+it("corrects openings and polygons without clearing review flags or creating orphan references", async () => {
+  const { current } = open();
+  await loadPlan();
+  select("doors:0");
+  fireEvent.click(button("Move Start"));
+  planClick([31, 10]);
+  expect(current()?.doors[0]).toMatchObject({ start: [31, 10], widthPx: 19, uncertain: true, wallRefs: ["left", "right"] });
+  select("windows:0");
+  fireEvent.click(button("Move End"));
+  planClick([51, 10]);
+  expect(current()?.windows[0]).toMatchObject({ end: [51, 10], manualReview: true });
+  fireEvent.click(button("Add wall"));
+  planClick([50, 10]);
+  planClick([50, 30]);
+  const addedId = current()!.walls[2].id;
+  select("windows:0");
+  fireEvent.change(screen.getByLabelText("End wall"), { target: { value: addedId } });
+  expect(current()?.windows[0].wallRefs).toEqual(["left", addedId]);
+  select("walls:2");
+  expect(button("Remove wall")).toBeDisabled();
+  select("rooms:0");
+  fireEvent.click(button("Move Vertex 2"));
+  planClick([10, 10]);
+  expect(screen.getByRole("alert")).toHaveTextContent(/outline must enclose/);
+  planClick([95, 10]);
+  expect(current()?.rooms[0]).toMatchObject({ polygon: [[10, 10], [95, 10], [90, 70], [10, 70]], manualReview: true });
+  select("buildingBoundary:0");
+  fireEvent.click(button("Insert after Vertex 1"));
+  planClick([50, 0]);
+  expect(current()?.buildingBoundary.polygon[1]).toEqual([50, 0]);
+  fireEvent.click(button("Remove Vertex 2"));
+  expect(current()?.buildingBoundary).toEqual(geometry.buildingBoundary);
+});
+
+it("calibrates from two original pixels and allows global wall-height edits", async () => {
+  const { current } = open();
+  await loadPlan();
+  fireEvent.click(button("Pick calibration points"));
+  planClick([10, 10]);
+  planClick([10, 10]);
+  expect(screen.getByRole("alert")).toHaveTextContent(/at least one source pixel/);
+  planClick([40, 50]);
+  const distance = screen.getByLabelText(/Known distance/);
+  fireEvent.change(distance, { target: { value: "0" } });
+  fireEvent.click(button("Apply calibration"));
+  expect(current()).toBeUndefined();
+  fireEvent.change(distance, { target: { value: "5" } });
+  fireEvent.click(button("Apply calibration"));
+  expect(current()?.scale).toEqual({ calibrated: true, metersPerPixel: 0.1 });
+  fireEvent.change(screen.getByLabelText("Global wall height (m)"), { target: { value: "4.5" } });
+  expect(current()?.wallHeightMeters).toBe(4.5);
+});
+
+it("keeps editing and calibration disabled on source dimension mismatch", async () => {
+  const { verification, changed } = open();
+  await loadPlan(100, 81);
+  expect(screen.getByRole("alert")).toHaveTextContent(/dimensions do not match/);
+  expect(verification).toHaveBeenCalledWith(false);
+  expect(button("Add wall")).toBeDisabled();
+  expect(button("Pick calibration points")).toBeDisabled();
+  expect(changed).not.toHaveBeenCalled();
+});
+
+it("keeps editing disabled when the raster verification fails", async () => {
+  verifyRaster.mockRejectedValueOnce(new Error("The original image does not match this draft."));
+  open();
+  expect(await screen.findByRole("alert")).toHaveTextContent(/does not match/);
+  expect(button("Add wall")).toBeDisabled();
+  expect(screen.queryByLabelText("Geometry overlay")).toBeNull();
+});

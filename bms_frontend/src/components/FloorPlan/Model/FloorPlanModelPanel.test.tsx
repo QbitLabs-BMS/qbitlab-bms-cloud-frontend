@@ -5,12 +5,31 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import UserViewFloorPlan from "@/components/Buildings/FloorPlans/UserViewFloorPlan";
 import ViewFloorPlan from "../ViewFloorPlan";
 import FloorPlanModelPanel from "./FloorPlanModelPanel";
-import type { BuildingScene } from "./geometry";
+import { decodeFloorPlanDraft, type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
 import type { FloorPlanModelReader, ModelAudience } from "./useFloorPlanModel";
 
 vi.mock("./BuildingModelViewer", () => ({
-  default: ({ onReturnToPlan }: { onReturnToPlan: () => void }) => (
-    <button type="button" onClick={onReturnToPlan}>Return to plan from viewer</button>
+  default: ({ scene, onReturnToPlan }: { scene: BuildingScene; onReturnToPlan: () => void }) => (
+    <div>
+      <output aria-label="Preview wall height">{scene.walls[0]?.size[1]}</output>
+      <button type="button" onClick={onReturnToPlan}>Return to plan from viewer</button>
+    </div>
+  ),
+}));
+
+vi.mock("./FloorPlanGeometryEditor", () => ({
+  default: ({ geometry, onChange, onVerification }: {
+    geometry: GeometryDocument;
+    onChange: (geometry: GeometryDocument) => void;
+    onVerification: (ready: boolean) => void;
+  }) => (
+    <div>
+      <output aria-label="Editor wall height">{geometry.wallHeightMeters}</output>
+      <button type="button" onClick={() => onVerification(true)}>Verify source in test</button>
+      <button type="button" onClick={() => onChange({ ...geometry, wallHeightMeters: geometry.wallHeightMeters + 1 })}>
+        Make test correction
+      </button>
+    </div>
   ),
 }));
 
@@ -46,7 +65,7 @@ function createReader() {
   return {
     requestGeneration: vi.fn<FloorPlanModelReader["requestGeneration"]>(),
     getStatus: vi.fn<FloorPlanModelReader["getStatus"]>(),
-    getDraft: vi.fn<FloorPlanModelReader["getDraft"]>().mockResolvedValue(scene),
+    getDraft: vi.fn<FloorPlanModelReader["getDraft"]>().mockResolvedValue(testDraft),
     getPublished: vi.fn<FloorPlanModelReader["getPublished"]>().mockResolvedValue(scene),
   };
 }
@@ -62,6 +81,7 @@ function view(reader: FloorPlanModelReader, audience: ModelAudience, floorPlanId
 afterEach(() => {
   cleanup();
   transport.mockReset();
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -122,7 +142,7 @@ describe("floor plan model workflow", () => {
 
   it("aborts an earlier draft when the scope changes and ignores its late response", async () => {
     const reader = createReader();
-    let completeOld!: (result: BuildingScene) => void;
+    let completeOld!: (result: FloorPlanDraft) => void;
     reader.getStatus
       .mockResolvedValueOnce({ state: "DRAFT", sourceRevision: 1, recognitionEnabled: true, canGenerate: false })
       .mockResolvedValueOnce({ state: "FAILED", sourceRevision: 1, recognitionEnabled: true, canGenerate: true });
@@ -134,7 +154,7 @@ describe("floor plan model workflow", () => {
     rerender(view(reader, "admin", "plan-b"));
     expect(await screen.findByRole("button", { name: "Retry 3D Generation" })).toBeEnabled();
     expect(signal.aborted).toBe(true);
-    await act(async () => { completeOld(scene); });
+    await act(async () => { completeOld(testDraft); });
     expect(screen.getByRole("button", { name: "3D Draft" })).toBeDisabled();
   });
 
@@ -198,12 +218,15 @@ const modelPayload = {
     scale: { calibrated: false, metersPerPixel: null },
     wallHeightMeters: 3,
     buildingBoundary: { polygon: square },
-    walls: [{ id: "w1", start: [0, 0], end: [100, 0], thicknessPx: 2 }],
+    walls: [{ id: "w1", start: [0, 0], end: [100, 0], thicknessPx: 2, uncertain: true, detectorEvidence: { support: 0.75 } }],
+    suitability: { manualReview: true, classification: "architectural_candidate" },
     rooms: [{ id: "office", polygon: square }],
     doors: [],
     windows: [],
   },
 };
+
+const testDraft = { ...decodeFloorPlanDraft(modelPayload), scene };
 
 function openFloorPlan(audience: ModelAudience) {
   render(
@@ -263,5 +286,94 @@ describe("floor-plan page model requests", () => {
     expect(await screen.findByText(/recognition is disabled/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Generate 3D Model" })).toBeNull();
     expect(transport.mock.calls.map(([path]) => path)).toEqual([modelPath + "/status"]);
+  });
+});
+
+
+describe("admin geometry correction", () => {
+  const status = { floorPlanId, sourceRevision: 1, recognitionEnabled: true, state: "DRAFT" };
+  function changeDraft() {
+    fireEvent.click(screen.getByRole("button", { name: "Verify source in test" }));
+    fireEvent.click(screen.getByRole("button", { name: "Make test correction" }));
+  }
+
+  it("sends the complete document, previews local edits and adopts the returned revision", async () => {
+    const revisionId = "00000000-0000-4000-8000-000000000004";
+    const geometry = { ...modelPayload.geometry, wallHeightMeters: 4 };
+    transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload)
+      .mockResolvedValueOnce({ ...modelPayload, revisionId, revisionNo: 2, geometry })
+      .mockResolvedValueOnce({ ...modelPayload, revisionId: "00000000-0000-4000-8000-000000000005",
+        revisionNo: 3, geometry: { ...geometry, wallHeightMeters: 5 } });
+    openFloorPlan("admin");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Edit geometry" }));
+    changeDraft();
+    fireEvent.click(screen.getByRole("button", { name: "Preview in 3D" }));
+    expect(await screen.findByLabelText("Preview wall height")).toHaveTextContent("4");
+    expect(transport).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button", { name: "Edit geometry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save corrected draft" }));
+    expect(await screen.findByText(/Draft revision 2 saved/)).toBeVisible();
+    const [path, options] = transport.mock.calls[2];
+    expect(path).toBe(`${modelPath}/drafts/${modelPayload.revisionId}`);
+    expect(options.method).toBe("PUT");
+    expect(JSON.parse(options.body)).toEqual({ expectedRevisionNo: 1, geometry });
+
+    changeDraft();
+    fireEvent.click(screen.getByRole("button", { name: "Save corrected draft" }));
+    expect(await screen.findByText(/Draft revision 3 saved/)).toBeVisible();
+    expect(transport.mock.calls[3][0]).toBe(`${modelPath}/drafts/${revisionId}`);
+    expect(JSON.parse(transport.mock.calls[3][1].body).expectedRevisionNo).toBe(2);
+  });
+
+  it("retains edits after validation and conflict and confirms before restarting from the latest draft", async () => {
+    const latest = { ...modelPayload, revisionId: "00000000-0000-4000-8000-000000000008", revisionNo: 8 };
+    transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload)
+      .mockRejectedValueOnce({ status: 422, message: "Invalid opening width" })
+      .mockRejectedValueOnce({ status: 409 }).mockResolvedValueOnce(status).mockResolvedValueOnce(latest);
+    openFloorPlan("admin");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Edit geometry" }));
+    changeDraft();
+    fireEvent.click(screen.getByRole("button", { name: "Save corrected draft" }));
+    expect(await screen.findByText(/Invalid opening width/)).toBeVisible();
+    expect(screen.getByLabelText("Editor wall height")).toHaveTextContent("4");
+    fireEvent.click(screen.getByRole("button", { name: "Save corrected draft" }));
+    expect(await screen.findByText(/draft or source changed/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save corrected draft" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Inspect latest draft" }));
+    expect(await screen.findByText(/Server draft revision 8/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Edit geometry" }));
+    expect(screen.getByLabelText("Editor wall height")).toHaveTextContent("4");
+
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const discard = screen.getByRole("button", { name: "Discard edits and use latest draft" });
+    fireEvent.click(discard);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("Editor wall height")).toHaveTextContent("4");
+    fireEvent.click(discard);
+    expect(screen.getByLabelText("Editor wall height")).toHaveTextContent("3");
+    expect(screen.queryByText(/Unsaved geometry corrections/)).toBeNull();
+  });
+
+  it("keeps unsaved corrections in their original scope across navigation", async () => {
+    const reader = createReader();
+    reader.getStatus.mockResolvedValue({ state: "DRAFT", sourceRevision: 1, recognitionEnabled: true, canGenerate: false });
+    const editableReader = { ...reader, correctDraft: vi.fn() };
+    const panel = (site: string) => (
+      <FloorPlanModelPanel scope={{ ...scope, siteId: site }} audience="admin" imageUrl="/office.svg" reader={editableReader}>
+        <p>Existing floor plan</p>
+      </FloorPlanModelPanel>
+    );
+    const { rerender } = render(panel("geometry-site-a"));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit geometry" }));
+    changeDraft();
+    rerender(panel("geometry-site-b"));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit geometry" }));
+    expect(screen.getByLabelText("Editor wall height")).toHaveTextContent("3");
+    rerender(panel("geometry-site-a"));
+    expect(await screen.findByLabelText("Editor wall height")).toHaveTextContent("4");
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "Discard corrections" }));
   });
 });

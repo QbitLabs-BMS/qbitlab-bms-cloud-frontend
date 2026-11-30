@@ -13,6 +13,7 @@ import {
 import { BmsApi, type FloorPlanDto, type HvacDto, type HvacFloorPlanDetailsDto } from "@/api/bms";
 import type { FloorPlanPlacement } from "./types/floorplan.types";
 import FloorPlanModelPanel from "./Model/FloorPlanModelPanel";
+import { discardDraftCorrections, hasDraftCorrections } from "./Model/useFloorPlanModel";
 import FloorPlanCanvas from "./Pages/FloorPlanCanvas";
 import FloorPlanItemsPanel from "./Pages/FloorPlanItemsPanel";
 import FloorPlanToolbar from "./Pages/FloorPlanToolbar";
@@ -396,6 +397,8 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
 
   async function handleConfirmDeleteFloorPlan() {
     if (!tenantId || !siteId || !selectedFloorPlanId) return;
+    const scope = { tenantId, siteId, floorPlanId: selectedFloorPlanId };
+    if (hasDraftCorrections(scope) && !window.confirm("Discard the unsaved geometry corrections and delete this floor plan?")) return;
 
     try {
       setDeletingFloorPlan(true);
@@ -412,6 +415,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
           : null;
 
       await BmsApi.deleteFloorPlan(tenantId, siteId, deletingId);
+      discardDraftCorrections(scope);
 
       setOpenDeleteModal(false);
       setSelectedItemId(null);
@@ -564,7 +568,11 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
           </div>
         </div>
 
-        <FloorPlanModelPanel audience="admin" scope={{ tenantId, siteId, floorPlanId: selectedFloorPlanId }}>
+        <FloorPlanModelPanel
+          audience="admin"
+          scope={{ tenantId, siteId, floorPlanId: selectedFloorPlanId }}
+          imageUrl={floorPlanImageUrl}
+        >
           <FloorPlanToolbar
             floorPlanName={selectedFloorPlan.name}
             selectedItemName={selectedItemName}

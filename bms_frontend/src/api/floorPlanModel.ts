@@ -1,6 +1,12 @@
 import { z } from "zod";
 
-import { decodeBuildingModel } from "@/components/FloorPlan/Model/geometry";
+import {
+  decodeBuildingModel,
+  decodeFloorPlanDraft,
+  InvalidModelGeometryError,
+  type FloorPlanDraft,
+  type GeometryDocument,
+} from "@/components/FloorPlan/Model/geometry";
 import { api } from "./http";
 
 export type FloorPlanModelScope = {
@@ -69,7 +75,25 @@ export const floorPlanModelApi = {
   },
   async getDraft(scope: FloorPlanModelScope, signal: AbortSignal, sourceRevision: number) {
     const payload = await api<unknown>(`${modelBase(scope)}/draft`, { signal, handle403Redirect: false });
-    return decodeBuildingModel(payload, sourceRevision);
+    return decodeFloorPlanDraft(payload, sourceRevision);
+  },
+  async correctDraft(scope: FloorPlanModelScope, signal: AbortSignal, base: FloorPlanDraft, geometry: GeometryDocument) {
+    const revisionId = uuid.parse(base.revisionId);
+    const payload = await api<unknown>(`${modelBase(scope)}/drafts/${revisionId}`, {
+      method: "PUT",
+      body: JSON.stringify({ expectedRevisionNo: base.revisionNo, geometry }),
+      signal,
+      handle403Redirect: false,
+    });
+    const saved = decodeFloorPlanDraft(payload, base.sourceRevision);
+    if (saved.sourceSha256.toLowerCase() !== base.sourceSha256.toLowerCase() ||
+        saved.geometry.source.width !== base.geometry.source.width ||
+        saved.geometry.source.height !== base.geometry.source.height ||
+        saved.revisionId.toLowerCase() === base.revisionId.toLowerCase() ||
+        saved.revisionNo !== base.revisionNo + 1) {
+      throw new InvalidModelGeometryError("The server returned an unexpected draft revision.");
+    }
+    return saved;
   },
   async getPublished(scope: FloorPlanModelScope, signal: AbortSignal) {
     const payload = await api<unknown>(`${modelBase(scope)}/published`, { signal, handle403Redirect: false });

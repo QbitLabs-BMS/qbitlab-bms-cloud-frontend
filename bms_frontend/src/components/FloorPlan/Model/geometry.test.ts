@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { buildScene, decodeBuildingModel, sourceToWorld, type BuildingPlan, type PlanPoint } from "./geometry";
+import { buildScene, calibrateScale, decodeBuildingModel, decodeFloorPlanDraft, isSimpleSourcePolygon, sourceToWorld, type BuildingPlan, type PlanPoint } from "./geometry";
 
 const plan: BuildingPlan = {
   widthPixels: 1000,
@@ -203,4 +203,29 @@ describe("schema 1.0 model envelope", () => {
   it("rejects a draft from a different source revision than the generation status", () => {
     expect(() => decodeBuildingModel(envelope, 2)).toThrow(/invalid/);
   });
+});
+
+
+it("retains complete schema 1.0 metadata and derives the same source transform", () => {
+  const document = {
+    ...geometry,
+    source: { ...geometry.source, coordinateFrame: { ...geometry.source.coordinateFrame, originMetadata: "source" } },
+    suitability: { ...geometry.suitability, classification: "architectural_candidate" },
+    windows: [{ ...geometry.windows[0], confidence: 0.95 }],
+  };
+  const draft = decodeFloorPlanDraft({ ...envelope, geometry: document });
+  expect(draft.geometry).toEqual(document);
+  expect(draft.revisionNo).toBe(envelope.revisionNo);
+  expect(sourceToWorld([40, 20], 2, draft.scene.worldUnitsPerSourcePixel)).toEqual([1.6, 2, 0.8]);
+});
+
+it("rejects unusable calibration and degenerate or self-intersecting edited polygons", () => {
+  expect(calibrateScale([0, 0], [30, 40], 5)).toBe(0.1);
+  for (const value of [0, -1, 501, Infinity, NaN]) {
+    expect(calibrateScale([0, 0], [30, 40], value)).toBeNull();
+  }
+  expect(calibrateScale([1, 1], [1, 1], 2)).toBeNull();
+  expect(isSimpleSourcePolygon([[0, 0], [10, 0], [10, 10], [0, 10]])).toBe(true);
+  expect(isSimpleSourcePolygon([[0, 0], [10, 10], [10, 0], [0, 10]])).toBe(false);
+  expect(isSimpleSourcePolygon([[0, 0], [0, 0], [10, 10], [0, 10]])).toBe(false);
 });

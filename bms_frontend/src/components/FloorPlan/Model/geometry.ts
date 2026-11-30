@@ -71,68 +71,85 @@ const flags = {
   uncertain: z.boolean().optional(),
   manualReview: z.boolean().optional(),
 };
-const surfaceSchema = z.object({
+const surfaceSchema = z.looseObject({
   polygon: z.array(pointSchema).min(3).max(1000),
   ...flags,
 });
-const wallSchema = z.object({
+const wallSchema = z.looseObject({
   id: idSchema,
   start: pointSchema,
   end: pointSchema,
   thicknessPx: z.number().min(1).max(200),
   ...flags,
 });
-const openingSchema = z.object({
+const openingSchema = z.looseObject({
+  id: idSchema,
   start: pointSchema,
   end: pointSchema,
   wallRefs: z.tuple([idSchema, idSchema]),
   widthPx: z.number().positive(),
   ...flags,
 });
+const geometrySchema = z.looseObject({
+  schemaVersion: z.literal("1.0"),
+  source: z.looseObject({
+    revision: revisionSchema,
+    sha256: sha256Schema,
+    width: z.int().min(1).max(5000),
+    height: z.int().min(1).max(5000),
+    coordinateFrame: z.looseObject({
+      origin: z.literal("top-left"),
+      positiveX: z.literal("right"),
+      positiveY: z.literal("down"),
+      unit: z.literal("source-pixel"),
+    }),
+  }),
+  scale: z.looseObject({
+    calibrated: z.boolean().optional(),
+    metersPerPixel: z.number().positive().max(10).nullable(),
+  }),
+  wallHeightMeters: z.number().min(1).max(10),
+  buildingBoundary: surfaceSchema,
+  suitability: z.looseObject(flags).optional(),
+  walls: z.array(wallSchema).min(1).max(2000),
+  rooms: z.array(surfaceSchema.extend({ id: idSchema })).min(1).max(500),
+  doors: z.array(openingSchema).max(1000),
+  windows: z.array(openingSchema).max(1000),
+  reviewConfirmed: z.boolean().optional(),
+});
 const envelopeSchema = z.object({
   revisionId: z.guid(),
   revisionNo: revisionSchema,
   sourceRevision: revisionSchema,
   sourceSha256: sha256Schema,
-  geometry: z.object({
-    schemaVersion: z.literal("1.0"),
-    source: z.object({
-      revision: revisionSchema,
-      sha256: sha256Schema,
-      width: z.int().min(1).max(5000),
-      height: z.int().min(1).max(5000),
-      coordinateFrame: z.object({
-        origin: z.literal("top-left"),
-        positiveX: z.literal("right"),
-        positiveY: z.literal("down"),
-        unit: z.literal("source-pixel"),
-      }),
-    }),
-    scale: z.object({
-      calibrated: z.boolean().default(false),
-      metersPerPixel: z.number().positive().max(10).nullable(),
-    }),
-    wallHeightMeters: z.number().min(1).max(10),
-    buildingBoundary: surfaceSchema,
-    suitability: z.object(flags).optional(),
-    walls: z.array(wallSchema).min(1).max(2000),
-    rooms: z.array(surfaceSchema.extend({ id: idSchema })).min(1).max(500),
-    doors: z.array(openingSchema).max(1000),
-    windows: z.array(openingSchema).max(1000),
-    reviewConfirmed: z.boolean().optional(),
-  }),
+  geometry: geometrySchema,
 });
+
+export type GeometryDocument = z.infer<typeof geometrySchema>;
+export type FloorPlanDraft = z.infer<typeof envelopeSchema> & { scene: BuildingScene };
+export type SourcePoint = z.infer<typeof pointSchema>;
 
 export class InvalidModelGeometryError extends Error {}
 
-export function decodeBuildingModel(payload: unknown, expectedSourceRevision?: number): BuildingScene {
+export function decodeFloorPlanDraft(payload: unknown, expectedSourceRevision?: number): FloorPlanDraft {
   const parsed = envelopeSchema.safeParse(payload);
   if (!parsed.success) fail();
   const { geometry, sourceRevision, sourceSha256 } = parsed.data;
+  if (geometry.source.revision !== sourceRevision || geometry.source.sha256.toLowerCase() !== sourceSha256.toLowerCase() ||
+      (expectedSourceRevision !== undefined && expectedSourceRevision !== sourceRevision)) fail();
+  return { ...parsed.data, scene: buildGeometryScene(geometry) };
+}
+
+export function decodeBuildingModel(payload: unknown, expectedSourceRevision?: number): BuildingScene {
+  return decodeFloorPlanDraft(payload, expectedSourceRevision).scene;
+}
+
+export function buildGeometryScene(document: GeometryDocument): BuildingScene {
+  const parsed = geometrySchema.safeParse(document);
+  if (!parsed.success) fail();
+  const geometry = parsed.data;
   const { source, scale, buildingBoundary, walls, rooms, doors, windows, suitability } = geometry;
-  if (source.revision !== sourceRevision || source.sha256.toLowerCase() !== sourceSha256.toLowerCase() ||
-      (expectedSourceRevision !== undefined && expectedSourceRevision !== sourceRevision) ||
-      scale.calibrated !== (scale.metersPerPixel !== null)) fail();
+  if ((scale.calibrated === true) !== (scale.metersPerPixel !== null)) fail();
 
   const segmentKeys = new Set<string>();
   const wallIds = new Set<string>();
@@ -148,7 +165,7 @@ export function decodeBuildingModel(payload: unknown, expectedSourceRevision?: n
     ...windows.map((window) => ({ ...window, kind: "window" as const })),
   ];
   for (const opening of openings) {
-    if (Math.abs(opening.widthPx - lengthOf(opening)) > OPENING_TOLERANCE_PX) fail();
+    if (lengthOf(opening) < 1 || Math.abs(opening.widthPx - lengthOf(opening)) > OPENING_TOLERANCE_PX) fail();
   }
 
   return buildScene({
@@ -168,10 +185,20 @@ export function decodeBuildingModel(payload: unknown, expectedSourceRevision?: n
   });
 }
 
+export function sourceDistance(start: PlanPoint, end: PlanPoint): number {
+  return Math.hypot(end[0] - start[0], end[1] - start[1]);
+}
+
+export function calibrateScale(start: PlanPoint, end: PlanPoint, metres: number): number | null {
+  const pixels = sourceDistance(start, end);
+  const scale = metres / pixels;
+  return Number.isFinite(scale) && scale > 0 && scale <= 10 && pixels >= 1 ? scale : null;
+}
+
 type Interval = readonly [from: number, to: number];
 
 function lengthOf({ start, end }: Segment) {
-  return Math.hypot(end[0] - start[0], end[1] - start[1]);
+  return sourceDistance(start, end);
 }
 
 export function sourceToWorld(point: PlanPoint, elevation: number, worldUnitsPerSourcePixel: number): ModelBox["position"] {
@@ -424,4 +451,37 @@ export function buildScene(plan: BuildingPlan): BuildingScene {
     estimatedScale: plan.metersPerPixel === null,
     reviewRequired: plan.reviewRequired !== false,
   };
+}
+
+// Edits must keep a simple outline even when the draft service accepts any in-bounds polygon.
+export function isSimpleSourcePolygon(polygon: SourcePoint[]) {
+  const cross = (a: SourcePoint, b: SourcePoint, c: SourcePoint) =>
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  const onSegment = (a: SourcePoint, b: SourcePoint, p: SourcePoint) =>
+    p[0] >= Math.min(a[0], b[0]) && p[0] <= Math.max(a[0], b[0]) &&
+    p[1] >= Math.min(a[1], b[1]) && p[1] <= Math.max(a[1], b[1]);
+  const intersects = (a: SourcePoint, b: SourcePoint, c: SourcePoint, d: SourcePoint) => {
+    const abC = cross(a, b, c);
+    const abD = cross(a, b, d);
+    const cdA = cross(c, d, a);
+    const cdB = cross(c, d, b);
+    return (abC === 0 && onSegment(a, b, c)) || (abD === 0 && onSegment(a, b, d)) ||
+      (cdA === 0 && onSegment(c, d, a)) || (cdB === 0 && onSegment(c, d, b)) ||
+      (abC * abD < 0 && cdA * cdB < 0);
+  };
+
+  let area = 0;
+  for (let index = 0; index < polygon.length; index++) {
+    const a = polygon[index];
+    const b = polygon[(index + 1) % polygon.length];
+    const c = polygon[(index + 2) % polygon.length];
+    if (sourceDistance(a, b) <= EPSILON ||
+        (Math.abs(cross(a, b, c)) <= EPSILON && (onSegment(a, b, c) || onSegment(b, c, a)))) return false;
+    area += a[0] * b[1] - a[1] * b[0];
+    for (let other = index + 2; other < polygon.length; other++) {
+      if (index === 0 && other === polygon.length - 1) continue;
+      if (intersects(a, b, polygon[other], polygon[(other + 1) % polygon.length])) return false;
+    }
+  }
+  return Math.abs(area) > EPSILON;
 }
