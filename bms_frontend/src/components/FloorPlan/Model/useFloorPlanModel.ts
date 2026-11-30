@@ -12,13 +12,19 @@ export type FloorPlanModelReader = {
   getStatus(scope: FloorPlanModelScope, signal: AbortSignal): Promise<GenerationStatus>;
   getDraft(scope: FloorPlanModelScope, signal: AbortSignal, sourceRevision: number): Promise<FloorPlanDraft>;
   correctDraft?(scope: FloorPlanModelScope, signal: AbortSignal, base: FloorPlanDraft, geometry: GeometryDocument): Promise<FloorPlanDraft>;
+  publishDraft?(scope: FloorPlanModelScope, signal: AbortSignal, draft: FloorPlanDraft): Promise<FloorPlanDraft>;
+  getPublishedRevision?(scope: FloorPlanModelScope, signal: AbortSignal, sourceRevision: number): Promise<FloorPlanDraft>;
   getPublished(scope: FloorPlanModelScope, signal: AbortSignal): Promise<BuildingScene>;
 };
 
-type ModelState = {
+type ModelRevisions = {
+  draft?: FloorPlanDraft;
+  published?: FloorPlanDraft;
+};
+
+type ModelState = ModelRevisions & {
   status?: GenerationStatus;
   scene?: BuildingScene;
-  draft?: FloorPlanDraft;
   busy?: boolean;
   problem?: string;
   canCheckAgain?: boolean;
@@ -31,6 +37,27 @@ const REQUEST_TIMEOUT_MS = 12_000;
 
 export function errorStatus(error: unknown) {
   if (typeof error === "object" && error !== null && "status" in error) return error.status;
+}
+
+async function optionalRevision(read: Promise<FloorPlanDraft>) {
+  try {
+    return await read;
+  } catch (error) {
+    if (errorStatus(error) !== 404) throw error;
+  }
+}
+
+export async function readModelRevisions(
+  scope: FloorPlanModelScope, status: GenerationStatus, reader: FloorPlanModelReader, signal: AbortSignal,
+): Promise<ModelRevisions> {
+  const [draft, published] = await Promise.all([
+    reader.getPublishedRevision || status.state === "DRAFT"
+      ? optionalRevision(reader.getDraft(scope, signal, status.sourceRevision))
+      : undefined,
+    reader.getPublishedRevision && optionalRevision(reader.getPublishedRevision(scope, signal, status.sourceRevision)),
+  ]);
+  // The draft endpoint can still return an older draft after a newer revision is published.
+  return { published, draft: draft && draft.revisionNo > (published?.revisionNo ?? 0) ? draft : undefined };
 }
 
 function readError(error: unknown, audience: ModelAudience): ModelState {
@@ -95,10 +122,10 @@ export function useFloorPlanModel(
           return;
         }
 
-        if (status.state === "DRAFT") {
+        if (status.state === "DRAFT" || reader.getPublishedRevision) {
           update({ status, busy: true });
-          const draft = await reader.getDraft(scope, requestSignal(), status.sourceRevision);
-          update({ status, draft, scene: draft.scene, autoPreview: sawActiveJob });
+          const revisions = await readModelRevisions(scope, status, reader, requestSignal());
+          update({ status, ...revisions, autoPreview: sawActiveJob && !!revisions.draft });
           return;
         }
 
@@ -134,9 +161,9 @@ export function useFloorPlanModel(
   const model = result?.count === command.count ? result.model : { busy: true };
   return {
     ...model,
-    adoptDraft: (draft: FloorPlanDraft) => setResult({
+    adoptRevisions: (revisions: ModelRevisions, status = model.status) => setResult({
       count: command.count,
-      model: { status: model.status, draft, scene: draft.scene },
+      model: { status, ...revisions },
     }),
     checkAgain: () => setCommand(({ count }) => ({ action: "read", count: count + 1 })),
     generate: () => {

@@ -128,6 +128,51 @@ const envelopeSchema = z.object({
 export type GeometryDocument = z.infer<typeof geometrySchema>;
 export type FloorPlanDraft = z.infer<typeof envelopeSchema> & { scene: BuildingScene };
 export type SourcePoint = z.infer<typeof pointSchema>;
+type ReviewFlags = z.infer<z.ZodObject<typeof flags>>;
+
+export function elementNeedsReview({ uncertain, manualReview }: ReviewFlags) {
+  return uncertain !== false || manualReview !== false;
+}
+
+export function unresolvedElementCount({ buildingBoundary, walls, rooms, doors, windows }: GeometryDocument) {
+  return [buildingBoundary, ...walls, ...rooms, ...doors, ...windows].filter(elementNeedsReview).length;
+}
+
+export function suitabilityNeedsReview(suitability: GeometryDocument["suitability"]) {
+  return suitability?.classification !== "architectural_candidate" ||
+    suitability.manualReview !== false || suitability.uncertain === true;
+}
+
+export function isModelReviewed(geometry: GeometryDocument) {
+  return geometry.reviewConfirmed === true && !suitabilityNeedsReview(geometry.suitability) &&
+    unresolvedElementCount(geometry) === 0;
+}
+
+// Geometry editor operations replace the elements they modify and retain the others.
+export function reopenGeometryReview(previous: GeometryDocument, next: GeometryDocument): GeometryDocument {
+  const scaleChanged = previous.scale.calibrated !== next.scale.calibrated ||
+    previous.scale.metersPerPixel !== next.scale.metersPerPixel;
+  const heightChanged = previous.wallHeightMeters !== next.wallHeightMeters;
+  const oldWalls = new Set(previous.walls);
+  const affectedWallIds = new Set(next.walls.filter((wall) => !oldWalls.has(wall)).map(({ id }) => id));
+  const reopen = <T extends ReviewFlags>(item: T, affected: boolean): T =>
+    affected ? { ...item, uncertain: true, manualReview: true } : item;
+  const reopenOpenings = (layer: "doors" | "windows") => {
+    const oldOpenings = new Set(previous[layer]);
+    return next[layer].map((opening) => reopen(opening, scaleChanged || heightChanged ||
+      !oldOpenings.has(opening) || opening.wallRefs.some((id) => affectedWallIds.has(id))));
+  };
+  const oldRooms = new Set(previous.rooms);
+  return {
+    ...next,
+    reviewConfirmed: false,
+    buildingBoundary: reopen(next.buildingBoundary, scaleChanged || previous.buildingBoundary !== next.buildingBoundary),
+    walls: next.walls.map((wall) => reopen(wall, scaleChanged || heightChanged || affectedWallIds.has(wall.id))),
+    rooms: next.rooms.map((room) => reopen(room, scaleChanged || !oldRooms.has(room))),
+    doors: reopenOpenings("doors"),
+    windows: reopenOpenings("windows"),
+  };
+}
 
 export class InvalidModelGeometryError extends Error {}
 
@@ -148,7 +193,7 @@ export function buildGeometryScene(document: GeometryDocument): BuildingScene {
   const parsed = geometrySchema.safeParse(document);
   if (!parsed.success) fail();
   const geometry = parsed.data;
-  const { source, scale, buildingBoundary, walls, rooms, doors, windows, suitability } = geometry;
+  const { source, scale, buildingBoundary, walls, rooms, doors, windows } = geometry;
   if ((scale.calibrated === true) !== (scale.metersPerPixel !== null)) fail();
 
   const segmentKeys = new Set<string>();
@@ -177,11 +222,7 @@ export function buildGeometryScene(document: GeometryDocument): BuildingScene {
     rooms: rooms.map(({ id, polygon }) => ({ id, outline: polygon })),
     walls: walls.map(({ id, start, end, thicknessPx }) => ({ id, start, end, thicknessPixels: thicknessPx })),
     openings: openings.map(({ kind, start, end, wallRefs }) => ({ kind, start, end, wallIds: wallRefs })),
-    reviewRequired: geometry.reviewConfirmed !== true || suitability?.manualReview !== false ||
-      suitability?.uncertain === true ||
-      [buildingBoundary, ...walls, ...rooms, ...openings].some(
-        ({ uncertain, manualReview }) => uncertain !== false || manualReview !== false,
-      ),
+    reviewRequired: !isModelReviewed(geometry),
   });
 }
 

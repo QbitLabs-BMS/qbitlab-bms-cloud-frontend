@@ -21,6 +21,7 @@ const geometry: GeometryDocument = {
     coordinateFrame: { origin: "top-left", positiveX: "right", positiveY: "down", unit: "source-pixel" },
   },
   scale: { calibrated: false, metersPerPixel: null },
+  suitability: { classification: "architectural_candidate", manualReview: true },
   wallHeightMeters: 3,
   buildingBoundary: { polygon: [[0, 0], [100, 0], [100, 80], [0, 80]], uncertain: true },
   rooms: [{ id: "Room", polygon: [[10, 10], [90, 10], [90, 70], [10, 70]], manualReview: true }],
@@ -134,7 +135,36 @@ it("corrects openings and polygons without clearing review flags or creating orp
   planClick([50, 0]);
   expect(current()?.buildingBoundary.polygon[1]).toEqual([50, 0]);
   fireEvent.click(button("Remove Vertex 2"));
-  expect(current()?.buildingBoundary).toEqual(geometry.buildingBoundary);
+  expect(current()?.buildingBoundary).toEqual({ ...geometry.buildingBoundary, manualReview: true });
+});
+
+it("confirms each selected element and suitability before overall review, then reopens corrected geometry", async () => {
+  const { current } = open();
+  await loadPlan();
+  const overall = screen.getByRole("checkbox", { name: "Confirm overall model review" });
+  expect(overall).toBeDisabled();
+  for (const value of ["buildingBoundary:0", "rooms:0", "walls:0", "walls:1", "doors:0", "windows:0"]) {
+    select(value);
+    fireEvent.click(button("Confirm selected element"));
+    expect(screen.getByText("Selected element reviewed.")).toBeVisible();
+  }
+  expect(screen.getByText("0 elements require review.")).toBeVisible();
+  expect(overall).toBeDisabled();
+  fireEvent.click(button("Confirm architectural suitability"));
+  expect(overall).toBeEnabled();
+  expect(overall).not.toBeChecked();
+  fireEvent.click(overall);
+  expect(current()?.reviewConfirmed).toBe(true);
+  expect(screen.getByLabelText("Geometry overlay").querySelector("[stroke-dasharray]")).toBeNull();
+
+  select("doors:0");
+  fireEvent.click(button("Move Start"));
+  planClick([31, 10]);
+  expect(current()?.doors[0]).toMatchObject({ uncertain: true, manualReview: true });
+  expect(current()?.windows[0]).toMatchObject({ uncertain: false, manualReview: false });
+  expect(current()?.reviewConfirmed).toBe(false);
+  expect(overall).toBeDisabled();
+  expect(screen.getByText("1 element requires review.")).toBeVisible();
 });
 
 it("calibrates from two original pixels and allows global wall-height edits", async () => {

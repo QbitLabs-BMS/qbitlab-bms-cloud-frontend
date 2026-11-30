@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { buildScene, calibrateScale, decodeBuildingModel, decodeFloorPlanDraft, isSimpleSourcePolygon, sourceToWorld, type BuildingPlan, type PlanPoint } from "./geometry";
+import { buildGeometryScene, buildScene, calibrateScale, decodeBuildingModel, decodeFloorPlanDraft, isModelReviewed, isSimpleSourcePolygon, reopenGeometryReview, sourceToWorld, unresolvedElementCount, type BuildingPlan, type PlanPoint } from "./geometry";
 
 const plan: BuildingPlan = {
   widthPixels: 1000,
@@ -135,7 +135,7 @@ const geometry = {
   scale: { calibrated: true, metersPerPixel: 0.04 },
   wallHeightMeters: 3.5,
   buildingBoundary: { polygon, ...reviewed },
-  suitability: { manualReview: false },
+  suitability: { classification: "architectural_candidate", manualReview: false },
   walls: [
     { id: "w1", start: [0, 0], end: [40, 0], thicknessPx: 4, ...reviewed },
     { id: "w2", start: [60, 0], end: [100, 0], thicknessPx: 4, ...reviewed },
@@ -217,6 +217,36 @@ it("retains complete schema 1.0 metadata and derives the same source transform",
   expect(draft.geometry).toEqual(document);
   expect(draft.revisionNo).toBe(envelope.revisionNo);
   expect(sourceToWorld([40, 20], 2, draft.scene.worldUnitsPerSourcePixel)).toEqual([1.6, 2, 0.8]);
+});
+
+it("requires explicit review of every element, suitability and the whole document", () => {
+  const { geometry: document } = decodeFloorPlanDraft(envelope);
+  expect(isModelReviewed(document)).toBe(true);
+  expect(isModelReviewed({ ...document, reviewConfirmed: undefined })).toBe(false);
+  expect(isModelReviewed({ ...document, suitability: { ...document.suitability, manualReview: true } })).toBe(false);
+  expect(isModelReviewed({ ...document, suitability: { manualReview: false } })).toBe(false);
+  expect(isModelReviewed({ ...document, walls: [{ ...document.walls[0], uncertain: undefined }] })).toBe(false);
+});
+
+it("reopens a changed wall and its linked opening while preserving other reviews and preview proportions", () => {
+  const { geometry: document, scene } = decodeFloorPlanDraft(envelope);
+  const edited = reopenGeometryReview(document, {
+    ...document, walls: [{ ...document.walls[0], thicknessPx: 5 }, document.walls[1]],
+  });
+  expect(edited.reviewConfirmed).toBe(false);
+  expect(unresolvedElementCount(edited)).toBe(2);
+  expect(edited.walls[0]).toMatchObject({ uncertain: true, manualReview: true });
+  expect(edited.windows[0]).toMatchObject({ uncertain: true, manualReview: true });
+  expect(edited.rooms[0]).toBe(document.rooms[0]);
+  expect(edited.buildingBoundary).toBe(document.buildingBoundary);
+  expect(isModelReviewed(document)).toBe(true);
+  const editedScene = buildGeometryScene(edited);
+  expect(editedScene.reviewRequired).toBe(true);
+  expect(editedScene.floor).toEqual(scene.floor);
+  expect(editedScene.worldUnitsPerSourcePixel).toBe(scene.worldUnitsPerSourcePixel);
+  const rescaled = reopenGeometryReview(document, { ...document, scale: { calibrated: false, metersPerPixel: null } });
+  expect(unresolvedElementCount(rescaled)).toBe(5);
+  expect(buildGeometryScene(rescaled).estimatedScale).toBe(true);
 });
 
 it("rejects unusable calibration and degenerate or self-intersecting edited polygons", () => {

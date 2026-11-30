@@ -5,9 +5,9 @@ import { floorPlanModelApi, type FloorPlanModelScope } from "@/api/floorPlanMode
 import { BmsButton, BmsCard } from "@/components/UI";
 import { onSessionLoss } from "@/keycloak";
 import FloorPlanGeometryEditor from "./FloorPlanGeometryEditor";
-import { buildGeometryScene, PROVISIONAL_OPENING_HEIGHTS, type FloorPlanDraft } from "./geometry";
+import { buildGeometryScene, isModelReviewed, PROVISIONAL_OPENING_HEIGHTS } from "./geometry";
 import {
-  errorStatus, useDraftCorrections, useFloorPlanModel, type FloorPlanModelReader, type ModelAudience,
+  errorStatus, readModelRevisions, useDraftCorrections, useFloorPlanModel, type FloorPlanModelReader, type ModelAudience,
 } from "./useFloorPlanModel";
 
 const BuildingModelViewer = lazy(() => import("./BuildingModelViewer"));
@@ -56,15 +56,14 @@ export default function FloorPlanModelPanel(props: Props) {
   return <ScopedModelPanel key={JSON.stringify([props.audience, tenantId, siteId, floorPlanId])} {...props} />;
 }
 
-type ModelView = "plan" | "model" | "editor" | "latest";
+type ModelView = "plan" | "model" | "published" | "editor" | "latest";
 
-function correctionMessage(error: unknown) {
+function validationMessage(error: unknown) {
   if (errorStatus(error) === 422) {
     const message = typeof error === "object" && error !== null && "message" in error ? error.message : undefined;
     const detail = typeof message === "string" && message !== "Request failed (422)" ? message.slice(0, 240) : undefined;
     return detail ? `The server rejected the geometry. ${detail}` : "The server rejected the geometry. Check the geometry and try again.";
   }
-  return "Could not confirm the draft save. Your corrections are still available.";
 }
 
 function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUrl, children }: Props) {
@@ -76,18 +75,24 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState("");
   const [conflict, setConflict] = useState(false);
+  const [publicationConflict, setPublicationConflict] = useState(false);
   const [checkedLatest, setCheckedLatest] = useState(false);
-  const [latest, setLatest] = useState<FloorPlanDraft>();
+  const [latest, setLatest] = useState<{
+    revisions: Awaited<ReturnType<typeof readModelRevisions>>;
+    status: Awaited<ReturnType<FloorPlanModelReader["getStatus"]>>;
+  }>();
   const pending = useRef<AbortController | null>(null);
   const model = useFloorPlanModel(scope, audience, reader);
-  const base = working?.base ?? model.draft;
-  const differentDraft = working && model.draft && model.draft.revisionId !== working.base.revisionId
-    ? model.draft
+  const currentBase = model.draft ?? model.published;
+  const base = working?.base ?? currentBase;
+  const differentBase = working && currentBase && currentBase.revisionId !== working.base.revisionId
+    ? currentBase
     : undefined;
-  const newestDraft = latest ?? differentDraft;
-  const latestSourceChanged = newestDraft && base && (newestDraft.sourceRevision !== base.sourceRevision ||
-    newestDraft.sourceSha256.toLowerCase() !== base.sourceSha256.toLowerCase());
-  const hasConflict = conflict || !!differentDraft;
+  const newestBase = latest?.revisions.draft ?? latest?.revisions.published ?? differentBase;
+  const latestSourceChanged = newestBase && base && (newestBase.sourceRevision !== base.sourceRevision ||
+    newestBase.sourceSha256.toLowerCase() !== base.sourceSha256.toLowerCase());
+  const hasConflict = conflict || !!differentBase ||
+    !!(working && model.status && working.base.sourceRevision !== model.status.sourceRevision);
   const source = base?.geometry.source;
   const sourceKey = source ? JSON.stringify([imageUrl, source.revision, source.sha256, source.width, source.height, editorCycle]) : undefined;
   const verified = !!sourceKey && verifiedSource === sourceKey;
@@ -100,11 +105,14 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
       return undefined;
     }
   }, [working]);
-  const draftScene = working ? workingScene : model.scene;
+  const draftScene = working ? workingScene : model.draft?.scene ?? model.scene;
   const view = selectedView ?? (model.autoPreview ? "model" : "plan");
-  const scene = view === "latest" ? newestDraft?.scene : draftScene;
-  const showModel = !!scene && (view === "model" || view === "latest");
+  const scene = view === "latest" ? newestBase?.scene : view === "published" ? model.published?.scene : draftScene;
+  const showModel = !!scene && (view === "model" || view === "published" || view === "latest");
   const previewAvailable = !!draftScene;
+  const canSave = !!working && !!workingScene && verified && !model.busy && !model.problem && !hasConflict;
+  const canPublish = !!model.draft && isModelReviewed(model.draft.geometry) && !working &&
+    !model.busy && !model.problem && !publicationConflict;
 
   useEffect(() => {
     const abort = () => pending.current?.abort();
@@ -130,7 +138,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   }
 
   async function save() {
-    if (!working || !workingScene || !verified || model.busy || hasConflict || pending.current || !reader.correctDraft) return;
+    if (!working || !canSave || pending.current || !reader.correctDraft) return;
     const controller = new AbortController();
     pending.current = controller;
     setSaving(true);
@@ -138,15 +146,45 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     try {
       const saved = await reader.correctDraft(scope, requestSignal(controller), working.base, working.geometry);
       if (controller.signal.aborted) return;
-      model.adoptDraft(saved);
+      model.adoptRevisions({ draft: saved, published: model.published });
       clear();
-      setSaveMessage(`Draft revision ${saved.revisionNo} saved. Administrator review is still required.`);
+      setPublicationConflict(false);
+      setSaveMessage(`Draft revision ${saved.revisionNo} saved. ${isModelReviewed(saved.geometry)
+        ? "Ready to publish." : "Administrator review is still required."}`);
     } catch (error) {
       if (controller.signal.aborted) return;
       if (errorStatus(error) === 409 || errorStatus(error) === 404) {
         setConflict(true);
       } else {
-        setSaveMessage(correctionMessage(error));
+        setSaveMessage(validationMessage(error) ?? "Could not confirm the draft save. Your corrections are still available.");
+      }
+    } finally {
+      finishRequest(controller);
+    }
+  }
+
+  async function publish() {
+    const draft = model.draft;
+    if (!draft || !canPublish || pending.current || !reader.publishDraft) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setSaving(true);
+    setSaveMessage("");
+    try {
+      const published = await reader.publishDraft(scope, requestSignal(controller), draft);
+      if (controller.signal.aborted) return;
+      model.adoptRevisions({ published });
+      setSelectedView("published");
+      setSaveMessage(`Model revision ${published.revisionNo} published.`);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (errorStatus(error) === 422) {
+        setSaveMessage(validationMessage(error) ?? "Check the geometry and review before publishing again.");
+      } else {
+        setPublicationConflict(true);
+        setSaveMessage(errorStatus(error) === 409 || errorStatus(error) === 404
+          ? "The draft or source changed on the server. Reload model revisions before publishing."
+          : "Could not confirm publication. Reload model revisions to check the outcome.");
       }
     } finally {
       finishRequest(controller);
@@ -161,15 +199,15 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     setSaveMessage("");
     try {
       const status = await reader.getStatus(scope, requestSignal(controller));
-      const draft = await reader.getDraft(scope, requestSignal(controller), status.sourceRevision);
+      const revisions = await readModelRevisions(scope, status, reader, requestSignal(controller));
       if (controller.signal.aborted) return;
-      setLatest(draft);
+      setLatest({ revisions, status });
       setCheckedLatest(true);
-      setSelectedView("latest");
+      if (revisions.draft || revisions.published) setSelectedView("latest");
     } catch {
       if (controller.signal.aborted) return;
       setCheckedLatest(true);
-      setSaveMessage("The latest draft is unavailable. Your unsaved corrections are still available.");
+      setSaveMessage("The latest model revisions are unavailable. Your unsaved corrections are still available.");
     } finally {
       finishRequest(controller);
     }
@@ -183,8 +221,8 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     setCheckedLatest(false);
     setLatest(undefined);
     setSaveMessage("");
-    if (newestDraft) model.adoptDraft(newestDraft);
-    else if (hasConflict) {
+    if (latest) model.adoptRevisions(latest.revisions, latest.status);
+    if (hasConflict && !newestBase) {
       setSelectedView("plan");
       model.checkAgain();
     }
@@ -203,6 +241,12 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           >
             <Map size={16} aria-hidden /> 2D Plan
           </BmsButton>
+          {model.published && (
+            <BmsButton type="button" size="sm" variant={view === "published" ? "primary" : "secondary"}
+              aria-pressed={view === "published"} onClick={() => setSelectedView("published")}>
+              Published 3D model
+            </BmsButton>
+          )}
           <BmsButton
             type="button"
             size="sm"
@@ -230,9 +274,21 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           {model.canCheckAgain && (
             <BmsButton type="button" size="sm" variant="secondary" disabled={saving} onClick={model.checkAgain}>Check again</BmsButton>
           )}
+          {audience === "admin" && reader.publishDraft && model.draft && (
+            <BmsButton type="button" size="sm" disabled={saving || !canPublish} onClick={() => void publish()}>
+              Publish model
+            </BmsButton>
+          )}
+          {publicationConflict && (
+            <BmsButton type="button" size="sm" variant="secondary" disabled={saving || model.busy} onClick={() => {
+              setPublicationConflict(false);
+              setSaveMessage("");
+              model.checkAgain();
+            }}>Reload model revisions</BmsButton>
+          )}
         </div>
         <div role="status" className="space-y-1 text-sm text-slate-300">
-          {model.status && <p>{statusLabels[model.status.state]}</p>}
+          {model.status && (model.status.state !== "DRAFT" || model.draft || model.busy) && <p>{statusLabels[model.status.state]}</p>}
           {model.status?.detail && <p>{model.status.detail}</p>}
           {model.status?.attempts !== undefined && model.status.attempts > 0 && (
             <p>Generation attempts {model.status.attempts}</p>
@@ -243,7 +299,8 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             <progress className="w-full max-w-xs accent-cyan-400" aria-label="3D generation progress" />
           )}
           {model.problem && <p className="text-amber-200">{model.problem}</p>}
-          {working && <p>Unsaved geometry corrections for draft revision {working.base.revisionNo}.</p>}
+          {audience === "admin" && <p>Published revision {model.published?.revisionNo ?? "—"} · Draft revision {model.draft?.revisionNo ?? "—"}</p>}
+          {working && <p>Unsaved geometry corrections for model revision {working.base.revisionNo}.</p>}
           {saveMessage && <p className="text-amber-200">{saveMessage}</p>}
         </div>
       </BmsCard>
@@ -272,24 +329,24 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             </p>
           )}
           <div className="flex flex-wrap gap-2">
-            <BmsButton type="button" size="sm" variant="secondary" disabled={!previewAvailable}
-              onClick={() => setSelectedView("model")}>Preview in 3D</BmsButton>
-            <BmsButton type="button" size="sm" disabled={!working || !verified || !workingScene || saving || model.busy || hasConflict}
-              onClick={() => void save()}>{saving ? "Working…" : "Save corrected draft"}</BmsButton>
+            <BmsButton type="button" size="sm" variant="secondary" disabled={!previewAvailable && !model.published}
+              onClick={() => setSelectedView(previewAvailable ? "model" : "published")}>Preview in 3D</BmsButton>
+            <BmsButton type="button" size="sm" disabled={!canSave || saving}
+              onClick={() => void save()}>{saving ? "Working…" : working && isModelReviewed(working.geometry) ? "Save reviewed draft" : "Save corrected draft"}</BmsButton>
             {hasConflict && (
               <BmsButton type="button" size="sm" variant="secondary" disabled={saving}
                 onClick={() => {
-                  if (newestDraft) setSelectedView("latest");
+                  if (newestBase) setSelectedView("latest");
                   else void reviewLatest();
                 }}>Inspect latest draft</BmsButton>
             )}
             {working && (
               <BmsButton type="button" size="sm" variant="secondary" disabled={saving} onClick={discard}>
-                {newestDraft ? "Discard edits and use latest draft" : "Discard corrections"}
+                {newestBase ? "Discard edits and use latest draft" : "Discard corrections"}
               </BmsButton>
             )}
           </div>
-          {hasConflict && checkedLatest && !newestDraft && (
+          {hasConflict && checkedLatest && !newestBase && (
             <p className="text-sm text-slate-300">You can keep editing this local copy or discard it and reload the current model.</p>
           )}
         </div>
@@ -298,7 +355,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
         <div className="space-y-2">
           {view === "latest" && (
             <p className="text-sm text-slate-300">
-              Server draft revision {newestDraft?.revisionNo}, source revision {newestDraft?.sourceRevision}.
+              Server {newestBase?.revisionId === (latest?.revisions.published ?? model.published)?.revisionId ? "published" : "draft"} revision {newestBase?.revisionNo}, source revision {newestBase?.sourceRevision}.
               {latestSourceChanged && " The source image changed."}
             </p>
           )}

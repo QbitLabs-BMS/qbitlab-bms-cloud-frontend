@@ -3,9 +3,10 @@ import { useEffect, useState, type MouseEvent } from "react";
 import { BmsButton } from "@/components/UI";
 import { useProtectedImageUrl } from "@/hooks/useProtectedImageUrl";
 import {
-  calibrateScale, isSimpleSourcePolygon, sourceDistance,
+  calibrateScale, elementNeedsReview, isSimpleSourcePolygon, reopenGeometryReview, sourceDistance,
   type GeometryDocument, type SourcePoint,
 } from "./geometry";
+import FloorPlanModelReviewPanel from "./FloorPlanModelReviewPanel";
 import { pointInSourceImage, verifiedSourceRaster } from "./sourcePlanImage";
 
 type Layer = "walls" | "doors" | "windows" | "rooms";
@@ -91,10 +92,6 @@ function elementName(selection: Selection, item: { id?: string }) {
     `${layerNames[selection.layer]} ${selection.index + 1}${item.id ? ` (${item.id})` : ""}`;
 }
 
-function reviewPending(item: { uncertain?: boolean; manualReview?: boolean }) {
-  return item.uncertain !== false || item.manualReview !== false;
-}
-
 function pointList(points: SourcePoint[]) {
   return points.map(([x, y]) => `${x},${y}`).join(" ");
 }
@@ -132,7 +129,17 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
 
   function change(next: GeometryDocument) {
     setProblem("");
-    onChange(next.reviewConfirmed === true ? { ...next, reviewConfirmed: false } : next);
+    onChange(reopenGeometryReview(geometry, next));
+  }
+
+  function confirmElement() {
+    if (!selected || !elementNeedsReview(selected)) return;
+    const { layer, index } = selection;
+    const confirm = <T extends object>(item: T) => ({ ...item, uncertain: false, manualReview: false });
+    const reviewed = layer === "buildingBoundary"
+      ? { ...geometry, buildingBoundary: confirm(buildingBoundary) }
+      : { ...geometry, [layer]: geometry[layer].map((item, position) => position === index ? confirm(item) : item) };
+    onChange({ ...reviewed, reviewConfirmed: false });
   }
 
   function editOpening(next: GeometryDocument["doors"][number]) {
@@ -221,7 +228,7 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
 
   function shapeProps(layer: Selection["layer"], index: number, item: { uncertain?: boolean; manualReview?: boolean }) {
     const active = layer === selection.layer && index === selection.index;
-    const pending = reviewPending(item);
+    const pending = elementNeedsReview(item);
     return {
       stroke: pending ? "#fbbf24" : active ? "#22d3ee" : "#2563eb",
       strokeWidth: active ? 4 : 2,
@@ -307,16 +314,19 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
                 const [layer, index] = event.target.value.split(":");
                 select({ layer: layer as Selection["layer"], index: Number(index) });
               }}>
-              <option value="buildingBoundary:0">Building boundary</option>
+              <option value="buildingBoundary:0">Building boundary{elementNeedsReview(buildingBoundary) ? " — review required" : ""}</option>
               {layers.map((layer) => (
                 <optgroup key={layer} label={layer}>
                   {geometry[layer].map((item, index) =>
-                    <option key={index} value={`${layer}:${index}`}>{elementName({ layer, index }, item)}</option>)}
+                    <option key={index} value={`${layer}:${index}`}>
+                      {elementName({ layer, index }, item)}{elementNeedsReview(item) ? " — review required" : ""}
+                    </option>)}
                 </optgroup>
               ))}
             </select>
           </label>
-          {selected && reviewPending(selected) && <p className="text-amber-200">Selected element requires review.</p>}
+          <FloorPlanModelReviewPanel geometry={geometry} selected={selected} onConfirmElement={confirmElement}
+            onChange={onChange} picking={!!pick} />
           <div className="max-h-44 space-y-1 overflow-y-auto" aria-label="Element points">
             {points.map(([x, y], index) => (
               <div key={index} className="flex flex-wrap items-center gap-1.5">

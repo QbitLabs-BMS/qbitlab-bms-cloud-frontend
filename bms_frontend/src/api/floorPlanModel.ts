@@ -4,6 +4,7 @@ import {
   decodeBuildingModel,
   decodeFloorPlanDraft,
   InvalidModelGeometryError,
+  isModelReviewed,
   type FloorPlanDraft,
   type GeometryDocument,
 } from "@/components/FloorPlan/Model/geometry";
@@ -41,6 +42,16 @@ function modelBase({ tenantId, siteId, floorPlanId }: FloorPlanModelScope) {
     throw new Error("Invalid floor plan scope");
   }
   return `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/model`;
+}
+
+function readPublished(scope: FloorPlanModelScope, signal: AbortSignal) {
+  return api<unknown>(`${modelBase(scope)}/published`, { signal, handle403Redirect: false });
+}
+
+function sameSource(saved: FloorPlanDraft, base: FloorPlanDraft) {
+  return saved.sourceSha256.toLowerCase() === base.sourceSha256.toLowerCase() &&
+    saved.geometry.source.width === base.geometry.source.width &&
+    saved.geometry.source.height === base.geometry.source.height;
 }
 
 async function readGeneration(scope: FloorPlanModelScope, signal: AbortSignal, request = false): Promise<GenerationStatus> {
@@ -86,17 +97,32 @@ export const floorPlanModelApi = {
       handle403Redirect: false,
     });
     const saved = decodeFloorPlanDraft(payload, base.sourceRevision);
-    if (saved.sourceSha256.toLowerCase() !== base.sourceSha256.toLowerCase() ||
-        saved.geometry.source.width !== base.geometry.source.width ||
-        saved.geometry.source.height !== base.geometry.source.height ||
+    if (!sameSource(saved, base) ||
         saved.revisionId.toLowerCase() === base.revisionId.toLowerCase() ||
         saved.revisionNo !== base.revisionNo + 1) {
       throw new InvalidModelGeometryError("The server returned an unexpected draft revision.");
     }
     return saved;
   },
+  async publishDraft(scope: FloorPlanModelScope, signal: AbortSignal, draft: FloorPlanDraft) {
+    const revisionId = uuid.parse(draft.revisionId);
+    const payload = await api<unknown>(`${modelBase(scope)}/drafts/${revisionId}/publish`, {
+      method: "POST",
+      body: JSON.stringify({ expectedRevisionNo: draft.revisionNo }),
+      signal,
+      handle403Redirect: false,
+    });
+    const published = decodeFloorPlanDraft(payload, draft.sourceRevision);
+    if (!sameSource(published, draft) || published.revisionId.toLowerCase() !== revisionId.toLowerCase() ||
+        published.revisionNo !== draft.revisionNo || !isModelReviewed(published.geometry)) {
+      throw new InvalidModelGeometryError("The server returned an unexpected published revision.");
+    }
+    return published;
+  },
+  async getPublishedRevision(scope: FloorPlanModelScope, signal: AbortSignal, sourceRevision: number) {
+    return decodeFloorPlanDraft(await readPublished(scope, signal), sourceRevision);
+  },
   async getPublished(scope: FloorPlanModelScope, signal: AbortSignal) {
-    const payload = await api<unknown>(`${modelBase(scope)}/published`, { signal, handle403Redirect: false });
-    return decodeBuildingModel(payload);
+    return decodeBuildingModel(await readPublished(scope, signal));
   },
 };

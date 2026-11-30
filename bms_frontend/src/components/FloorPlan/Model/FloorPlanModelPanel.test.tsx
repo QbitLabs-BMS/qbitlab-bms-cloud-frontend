@@ -5,7 +5,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import UserViewFloorPlan from "@/components/Buildings/FloorPlans/UserViewFloorPlan";
 import ViewFloorPlan from "../ViewFloorPlan";
 import FloorPlanModelPanel from "./FloorPlanModelPanel";
-import { decodeFloorPlanDraft, type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
+import { decodeFloorPlanDraft, reopenGeometryReview, type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
 import type { FloorPlanModelReader, ModelAudience } from "./useFloorPlanModel";
 
 vi.mock("./BuildingModelViewer", () => ({
@@ -26,9 +26,12 @@ vi.mock("./FloorPlanGeometryEditor", () => ({
     <div>
       <output aria-label="Editor wall height">{geometry.wallHeightMeters}</output>
       <button type="button" onClick={() => onVerification(true)}>Verify source in test</button>
-      <button type="button" onClick={() => onChange({ ...geometry, wallHeightMeters: geometry.wallHeightMeters + 1 })}>
+      <button type="button" onClick={() => onChange(reopenGeometryReview(geometry, {
+        ...geometry, wallHeightMeters: geometry.wallHeightMeters + 1,
+      }))}>
         Make test correction
       </button>
+      <button type="button" onClick={() => onChange(reviewedGeometry(geometry))}>Complete review in test</button>
     </div>
   ),
 }));
@@ -227,9 +230,24 @@ const modelPayload = {
 };
 
 const testDraft = { ...decodeFloorPlanDraft(modelPayload), scene };
+const missing = { status: 404 };
+
+function reviewedGeometry(geometry: GeometryDocument): GeometryDocument {
+  const confirm = <T extends object>(item: T) => ({ ...item, uncertain: false, manualReview: false });
+  return {
+    ...geometry,
+    buildingBoundary: confirm(geometry.buildingBoundary),
+    walls: geometry.walls.map(confirm),
+    rooms: geometry.rooms.map(confirm),
+    doors: geometry.doors.map(confirm),
+    windows: geometry.windows.map(confirm),
+    suitability: confirm(geometry.suitability ?? {}),
+    reviewConfirmed: true,
+  };
+}
 
 function openFloorPlan(audience: ModelAudience) {
-  render(
+  return render(
     <MemoryRouter initialEntries={[`/floor/${tenantId}/${siteId}`]}>
       <Routes>
         <Route path="/floor/:tenantId/:siteId" element={audience === "admin" ? <ViewFloorPlan /> : <UserViewFloorPlan />} />
@@ -243,22 +261,23 @@ describe("floor-plan page model requests", () => {
     const status = { floorPlanId, sourceRevision: 1, recognitionEnabled: true };
     transport
       .mockResolvedValueOnce({ ...status, state: "NOT_REQUESTED" })
+      .mockRejectedValueOnce(missing).mockRejectedValueOnce(missing)
       .mockResolvedValueOnce({ ...status, state: "DRAFT", jobSourceRevision: 1, attempts: 1, error: null })
-      .mockResolvedValueOnce(modelPayload);
+      .mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing);
     openFloorPlan("admin");
 
     await screen.findByText("3D generation has not been requested.", undefined, { timeout: 3000 });
     fireEvent.click(screen.getByRole("button", { name: "Generate 3D Model" }));
     expect(await screen.findByText("Manual review required.")).toBeVisible();
     expect(transport.mock.calls.map(([path]) => path)).toEqual(
-      ["/status", "/generations", "/draft"].map((suffix) => modelPath + suffix),
+      ["/status", "/draft", "/published", "/generations", "/draft", "/published"].map((suffix) => modelPath + suffix),
     );
-    expect(transport.mock.calls[1][1]).toMatchObject({ method: "POST", handle403Redirect: false });
-    expect(transport.mock.calls[1][1]).not.toHaveProperty("body");
+    expect(transport.mock.calls[3][1]).toMatchObject({ method: "POST", handle403Redirect: false });
+    expect(transport.mock.calls[3][1]).not.toHaveProperty("body");
   });
 
   it("only loads published geometry from the user floor-plan page", async () => {
-    transport.mockResolvedValueOnce(modelPayload);
+    transport.mockResolvedValueOnce({ ...modelPayload, geometry: reviewedGeometry(testDraft.geometry) });
     openFloorPlan("published");
 
     expect(await screen.findByRole("img", { name: "Floor plan" })).toBeVisible();
@@ -280,12 +299,13 @@ describe("floor-plan page model requests", () => {
   });
 
   it("shows disabled recognition without offering generation", async () => {
-    transport.mockResolvedValueOnce({ floorPlanId, sourceRevision: 1, recognitionEnabled: false, state: "NOT_REQUESTED" });
+    transport.mockResolvedValueOnce({ floorPlanId, sourceRevision: 1, recognitionEnabled: false, state: "NOT_REQUESTED" })
+      .mockRejectedValueOnce(missing).mockRejectedValueOnce(missing);
     openFloorPlan("admin");
 
     expect(await screen.findByText(/recognition is disabled/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Generate 3D Model" })).toBeNull();
-    expect(transport.mock.calls.map(([path]) => path)).toEqual([modelPath + "/status"]);
+    expect(transport.mock.calls.map(([path]) => path)).toEqual(["/status", "/draft", "/published"].map((suffix) => modelPath + suffix));
   });
 });
 
@@ -297,10 +317,111 @@ describe("admin geometry correction", () => {
     fireEvent.click(screen.getByRole("button", { name: "Make test correction" }));
   }
 
+  it("saves review separately, publishes, and corrects from the publication when the remaining draft is older", async () => {
+    let draft = testDraft;
+    let published: FloorPlanDraft | undefined;
+    const writes: [string, string, number][] = [];
+    transport.mockImplementation(async (path: string, options: { method?: string; body?: string }) => {
+      const suffix = path.slice(modelPath.length);
+      if (suffix === "/status") return status;
+      if (suffix === "/draft") return draft;
+      if (suffix === "/published") {
+        if (published) return published;
+        throw missing;
+      }
+      const input = JSON.parse(options.body!);
+      writes.push([suffix, options.method!, input.expectedRevisionNo]);
+      if (options.method === "PUT") {
+        const revisionNo = input.expectedRevisionNo + 1;
+        draft = decodeFloorPlanDraft({
+          ...modelPayload, revisionNo, geometry: input.geometry,
+          revisionId: `00000000-0000-4000-8000-00000000000${revisionNo + 3}`,
+        });
+        return draft;
+      }
+      if (suffix.endsWith("/publish")) {
+        published = draft;
+        draft = testDraft;
+        return published;
+      }
+      throw new Error("Unexpected request");
+    });
+
+    const firstAdmin = openFloorPlan("admin");
+    const publish = () => screen.getByRole("button", { name: "Publish model" });
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit geometry" }));
+    click("Verify source in test");
+    expect(publish()).toBeDisabled();
+    click("Complete review in test");
+    expect(publish()).toBeDisabled();
+    click("Save reviewed draft");
+    expect(await screen.findByText("Draft revision 2 saved. Ready to publish.")).toBeVisible();
+    expect(published).toBeUndefined();
+    const firstId = draft.revisionId;
+    click("Publish model");
+    expect(await screen.findByText("Model revision 2 published.")).toBeVisible();
+    firstAdmin.unmount();
+
+    const secondAdmin = openFloorPlan("admin");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit geometry" }));
+    expect(screen.getByText("Published revision 2 · Draft revision —")).toBeVisible();
+    changeDraft();
+    click("Complete review in test");
+    click("Save reviewed draft");
+    expect(await screen.findByText("Published revision 2 · Draft revision 3")).toBeVisible();
+    const secondId = draft.revisionId;
+    expect(published?.revisionId).toBe(firstId);
+    click("Publish model");
+    expect(await screen.findByText("Model revision 3 published.")).toBeVisible();
+    expect(writes).toEqual([
+      [`/drafts/${testDraft.revisionId}`, "PUT", 1],
+      [`/drafts/${firstId}/publish`, "POST", 2],
+      [`/drafts/${firstId}`, "PUT", 2],
+      [`/drafts/${secondId}/publish`, "POST", 3],
+    ]);
+    secondAdmin.unmount();
+
+    transport.mockClear();
+    openFloorPlan("published");
+    const model = await screen.findByRole("button", { name: "3D Model" });
+    await waitFor(() => expect(model).toBeEnabled());
+    fireEvent.click(model);
+    expect(await screen.findByLabelText("Preview wall height")).toHaveTextContent("4");
+    expect(transport.mock.calls.map(([path]) => path)).toEqual([modelPath + "/published"]);
+  });
+
+  it("keeps a previous publication available across 422 and 409 and reloads after a publication conflict", async () => {
+    const published = { ...modelPayload, geometry: reviewedGeometry(testDraft.geometry) };
+    const draft = {
+      ...published, revisionNo: 2, revisionId: "00000000-0000-4000-8000-000000000004",
+      geometry: { ...published.geometry, wallHeightMeters: 4 },
+    };
+    transport.mockResolvedValueOnce(status).mockResolvedValueOnce(draft).mockResolvedValueOnce(published)
+      .mockRejectedValueOnce({ status: 422, message: "Review geometry again" })
+      .mockRejectedValueOnce({ status: 409 })
+      .mockResolvedValueOnce(status).mockResolvedValueOnce(draft).mockResolvedValueOnce(published)
+      .mockResolvedValueOnce(draft);
+    openFloorPlan("admin");
+    const publish = await screen.findByRole("button", { name: "Publish model" });
+    fireEvent.click(publish);
+    expect(await screen.findByText(/Review geometry again/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Published 3D model" }));
+    expect(await screen.findByLabelText("Preview wall height")).toHaveTextContent("3");
+    fireEvent.click(publish);
+    expect(await screen.findByText(/draft or source changed/)).toBeVisible();
+    expect(publish).toBeDisabled();
+    expect(screen.getByLabelText("Preview wall height")).toHaveTextContent("3");
+    fireEvent.click(screen.getByRole("button", { name: "Reload model revisions" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Publish model" }));
+    expect(await screen.findByText("Model revision 2 published.")).toBeVisible();
+    expect(screen.getByLabelText("Preview wall height")).toHaveTextContent("4");
+  });
+
   it("sends the complete document, previews local edits and adopts the returned revision", async () => {
     const revisionId = "00000000-0000-4000-8000-000000000004";
-    const geometry = { ...modelPayload.geometry, wallHeightMeters: 4 };
-    transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload)
+    const geometry = reopenGeometryReview(testDraft.geometry, { ...testDraft.geometry, wallHeightMeters: 4 });
+    transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing)
       .mockResolvedValueOnce({ ...modelPayload, revisionId, revisionNo: 2, geometry })
       .mockResolvedValueOnce({ ...modelPayload, revisionId: "00000000-0000-4000-8000-000000000005",
         revisionNo: 3, geometry: { ...geometry, wallHeightMeters: 5 } });
@@ -310,11 +431,11 @@ describe("admin geometry correction", () => {
     changeDraft();
     fireEvent.click(screen.getByRole("button", { name: "Preview in 3D" }));
     expect(await screen.findByLabelText("Preview wall height")).toHaveTextContent("4");
-    expect(transport).toHaveBeenCalledTimes(2);
+    expect(transport).toHaveBeenCalledTimes(3);
     fireEvent.click(screen.getByRole("button", { name: "Edit geometry" }));
     fireEvent.click(screen.getByRole("button", { name: "Save corrected draft" }));
     expect(await screen.findByText(/Draft revision 2 saved/)).toBeVisible();
-    const [path, options] = transport.mock.calls[2];
+    const [path, options] = transport.mock.calls[3];
     expect(path).toBe(`${modelPath}/drafts/${modelPayload.revisionId}`);
     expect(options.method).toBe("PUT");
     expect(JSON.parse(options.body)).toEqual({ expectedRevisionNo: 1, geometry });
@@ -322,15 +443,15 @@ describe("admin geometry correction", () => {
     changeDraft();
     fireEvent.click(screen.getByRole("button", { name: "Save corrected draft" }));
     expect(await screen.findByText(/Draft revision 3 saved/)).toBeVisible();
-    expect(transport.mock.calls[3][0]).toBe(`${modelPath}/drafts/${revisionId}`);
-    expect(JSON.parse(transport.mock.calls[3][1].body).expectedRevisionNo).toBe(2);
+    expect(transport.mock.calls[4][0]).toBe(`${modelPath}/drafts/${revisionId}`);
+    expect(JSON.parse(transport.mock.calls[4][1].body).expectedRevisionNo).toBe(2);
   });
 
   it("retains edits after validation and conflict and confirms before restarting from the latest draft", async () => {
     const latest = { ...modelPayload, revisionId: "00000000-0000-4000-8000-000000000008", revisionNo: 8 };
-    transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload)
+    transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing)
       .mockRejectedValueOnce({ status: 422, message: "Invalid opening width" })
-      .mockRejectedValueOnce({ status: 409 }).mockResolvedValueOnce(status).mockResolvedValueOnce(latest);
+      .mockRejectedValueOnce({ status: 409 }).mockResolvedValueOnce(status).mockResolvedValueOnce(latest).mockRejectedValueOnce(missing);
     openFloorPlan("admin");
 
     fireEvent.click(await screen.findByRole("button", { name: "Edit geometry" }));
