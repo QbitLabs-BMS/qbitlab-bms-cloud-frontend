@@ -16,22 +16,19 @@ export type HvacResponse = {
     protocol?: string;
 }
 
-export type FloorPlanPlacement = {
+export type UpsertFloorPlanPlacementRequest = {
     itemId: string;
     itemType: "HVAC";
     itemName: string;
-    x: number; //percent
-    y: number; //percent
+    x: number;
+    y: number;
     locked: boolean;
-}
+    coordinateFrame?: "LEGACY_WRAPPER_PERCENT" | "SOURCE_IMAGE_PERCENT_V1";
+    sourceRevision?: number | null;
+};
 
-export type UpsertFloorPlanPlacementRequest = {
-  itemId: string;
-  itemType: string;
-  itemName: string;
-  x: number;
-  y: number;
-  locked: boolean;
+export type FloorPlanPlacement = UpsertFloorPlanPlacementRequest & {
+    alignmentStatus?: "UNVERIFIED_LEGACY" | "CURRENT_SOURCE" | "STALE_SOURCE";
 };
 
 export type UploadFloorPlanRequest = {

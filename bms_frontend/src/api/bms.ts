@@ -5,6 +5,7 @@ import { BACKEND_URL as API_BASE_URL } from "@/utils/config";
 import type { BmsUserResponse, CreateBmsUserRequest } from "@/types/userManagement";
 import { keycloak } from "@/keycloak";
 import type { HvacLifecycleAction, HvacLifecycleResponse, HvacLifecycleStatus } from "@/types/hvac";
+import type { FloorPlanPlacement, UpsertFloorPlanPlacementRequest } from "@/components/FloorPlan/types/floorplan.types";
 
 export type TenantDto = {
     tenantName?: string;
@@ -60,15 +61,6 @@ export type SiteDto = {
     timezone?: string;
 
 };
-
-export type FloorPlanPlacementDto = {
-    itemId: string;
-    itemType: "HVAC",
-    itemName: string;
-    x: number;
-    y: number;
-    locked: boolean;
-}
 
 export type DiscoveredHvacDeviceDto = {
   discoveredDeviceId?: string;
@@ -217,15 +209,6 @@ export type FloorPlanUploadResponse = {
 
 export type UpdateFloorPlanRequest = {
     name: string;
-};
-
-export type UpsertFloorPlanPlacementRequest = {
-  itemId: string;
-  itemType: "HVAC";
-  itemName: string;
-  x: number;
-  y: number;
-  locked: boolean;
 };
 
 export type CreateTechnicianRequest = {
@@ -1389,42 +1372,32 @@ export const BmsApi = {
     getFloorPlanPlacements: async (
         tenantId: string,
         siteId: string,
-        floorPlanId: string
-
+        floorPlanId: string,
+        fresh = false
     ) => {
-        return await api<FloorPlanPlacementDto[]>(
-            `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/placements`
+        return await api<FloorPlanPlacement[]>(
+            `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/placements`,
+            fresh ? { headers: { "Cache-Control": "no-cache" }, handle403Redirect: false } : undefined
         );
     },
 
-    // saveFloorPlanPlacements: async (
-    //         tenantId: string,
-    //         siteId: string,
-    //         floorPlanId: string,
-    //         placements: FloorPlanPlacementDto[]
-    //     ) => {
-    //         return await api<FloorPlanPlacementDto[]>(
-    //             `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/placements`,
-    //             {
-    //                 method: "PUT",
-    //                 body: JSON.stringify(placements),
-    //                 headers: { "Content-Type": "application/json" },
-    //             }
-    //         );
-    //     },
-    
-   saveFloorPlanPlacements: async (
+    saveFloorPlanPlacements: async (
         tenantId: string,
         siteId: string,
         floorPlanId: string,
-        placement: FloorPlanPlacementDto[]
+        placements: UpsertFloorPlanPlacementRequest[]
     ) => {
-        return await api<FloorPlanPlacementDto>(
+        const requests = placements.map(({ itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision }) => {
+            if (typeof locked !== "boolean") throw new Error("Placement lock state must be a boolean.");
+            return { itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision };
+        });
+        return await api<FloorPlanPlacement[]>(
             `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/placements`,
             {
                 method: "PUT",
-                body: JSON.stringify(placement),
+                body: JSON.stringify(requests),
                 headers: { "Content-Type": "application/json" },
+                handle403Redirect: false,
             }
 
         );
@@ -1444,6 +1417,7 @@ export const BmsApi = {
         `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/placements/${itemId}?${query}`,
         {
             method: "DELETE",
+            handle403Redirect: false,
         }
         );
     },

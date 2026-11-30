@@ -23,6 +23,29 @@ const glassCard =
 const inputClass =
   "w-full rounded-2xl border border-white/10 bg-white/5 px-4 py-3 text-white placeholder:text-slate-400 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-500/30";
 
+const staleSourceMessage = "This placement refers to an older floor plan image. Reload the floor plan before editing it.";
+
+type PlacementChange = {
+  itemId: string;
+  itemType: FloorPlanPlacement["itemType"];
+  before?: FloorPlanPlacement;
+  requested?: FloorPlanPlacement;
+};
+
+function samePlacement(a?: FloorPlanPlacement, b?: FloorPlanPlacement) {
+  if (!a || !b) return a === b;
+  return a.itemId === b.itemId && a.itemType === b.itemType && a.itemName === b.itemName &&
+    a.x === b.x && a.y === b.y && a.locked === b.locked &&
+    (a.coordinateFrame ?? "LEGACY_WRAPPER_PERCENT") === (b.coordinateFrame ?? "LEGACY_WRAPPER_PERCENT") &&
+    (a.sourceRevision ?? null) === (b.sourceRevision ?? null);
+}
+
+function hasStaleSource(placement?: FloorPlanPlacement) {
+  return placement?.coordinateFrame === "SOURCE_IMAGE_PERCENT_V1" &&
+    (placement.alignmentStatus === "STALE_SOURCE" ||
+      placement.sourceRevision == null || !Number.isSafeInteger(placement.sourceRevision) || placement.sourceRevision < 1);
+}
+
 export default function ViewFloorPlan() {
   const { tenantId, siteId } = useParams<{ tenantId: string; siteId: string }>();
   return <AdminFloorPlan key={JSON.stringify([tenantId, siteId])} tenantId={tenantId} siteId={siteId} />;
@@ -44,6 +67,11 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
   const [hvacDetails, setHvacDetails] = useState<HvacFloorPlanDetailsDto[]>([]);
   const loadGeneration = useRef(0);
   const [placements, setPlacements] = useState<FloorPlanPlacement[]>([]);
+  const [drafts, setDrafts] = useState<FloorPlanPlacement[]>([]);
+  const activePlacementChange = useRef<PlacementChange | null>(null);
+  const [placementBusy, setPlacementBusy] = useState(false);
+  const [placementError, setPlacementError] = useState<string | null>(null);
+  const [failedChange, setFailedChange] = useState<PlacementChange | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
 
   const [openUpdateModal, setOpenUpdateModal] = useState(false);
@@ -69,8 +97,23 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     });
   }, [hvacs, hvacDetails]);
 
+  const visiblePlacements = [
+    ...placements.map((placement) => drafts.find((draft) => draft.itemId === placement.itemId) ?? placement),
+    ...drafts.filter((draft) => !placements.some((placement) => placement.itemId === draft.itemId)),
+  ];
+  const placementControlsDisabled = placementBusy || failedChange !== null;
+
+  function resetPlacementEdits() {
+    activePlacementChange.current = null;
+    setPlacementBusy(false);
+    setPlacementError(null);
+    setFailedChange(null);
+    setDrafts([]);
+  }
+
   async function loadData(preferredFloorPlanId?: string | null) {
     const generation = ++loadGeneration.current;
+    resetPlacementEdits();
     if (!tenantId || !siteId) {
       setErrorMessage("Tenant ID or Site ID is missing in the route.");
       setLoading(false);
@@ -156,105 +199,136 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     const hvacId = hvac.hvacId ?? "";
     const hvacName = hvac.hvacName ?? hvac.name ?? "Unnamed HVAC";
 
-    if (!hvacId) return;
+    if (!hvacId || activePlacementChange.current || failedChange) return;
+    if (visiblePlacements.some((placement) => placement.itemId === hvacId)) {
+      setSelectedItemId(null);
+      return;
+    }
 
-    setPlacements((prev) => {
-      const existing = prev.find((p) => p.itemId === hvacId);
-
-      if (existing) {
-        return prev.map((p) =>
-          p.itemId === hvacId
-            ? { ...p, x, y, locked: false, itemName: hvacName, itemType: "HVAC" }
-            : p
-        );
-      }
-
-      return [
-        ...prev,
-        {
-          itemId: hvacId,
-          itemType: "HVAC",
-          itemName: hvacName,
-          x,
-          y,
-          locked: false,
-        },
-      ];
-    });
-
+    setDrafts((prev) => [...prev, {
+      itemId: hvacId,
+      itemType: "HVAC",
+      itemName: hvacName,
+      x,
+      y,
+      locked: false,
+      coordinateFrame: "LEGACY_WRAPPER_PERCENT",
+    }]);
     setSelectedItemId(null);
   }
 
   function handleMoveItem(itemId: string, x: number, y: number) {
-    setPlacements((prev) =>
-      prev.map((placement) =>
-        placement.itemId === itemId && !placement.locked
-          ? { ...placement, x, y }
-          : placement
-      )
-    );
+    if (activePlacementChange.current || failedChange) return;
+    const placement = visiblePlacements.find((item) => item.itemId === itemId);
+    if (!placement || placement.locked || (placement.x === x && placement.y === y)) return;
+    if (hasStaleSource(placement)) {
+      setPlacementError(staleSourceMessage);
+      return;
+    }
+
+    const before = placements.find((item) => item.itemId === itemId);
+    const next = { ...placement, x, y };
+    setDrafts((prev) => {
+      const otherDrafts = prev.filter((draft) => draft.itemId !== itemId);
+      return samePlacement(before, next) ? otherDrafts : [...otherDrafts, next];
+    });
   }
 
-  const handleToggleLock = async (itemId: string) => {
-    if (!tenantId || !siteId || !selectedFloorPlanId) return;
+  function applyServerPlacement(change: PlacementChange, saved?: FloorPlanPlacement) {
+    setPlacements((prev) => {
+      const matches = (item: FloorPlanPlacement) => item.itemId === change.itemId && item.itemType === change.itemType;
+      if (!saved) return prev.filter((item) => !matches(item));
+      if (!prev.some(matches)) return [...prev, saved];
+      return prev.map((item) => matches(item) ? saved : item);
+    });
+  }
 
-    try {
-      const updatedPlacement = placements.find((placement) => placement.itemId === itemId);
-      if (!updatedPlacement) return;
-
-      const toggledPlacement = { ...updatedPlacement, locked: !updatedPlacement.locked };
-
-      const updatedPlacements = placements.map((placement) =>
-        placement.itemId === itemId ? toggledPlacement : placement
-      );
-
-      setPlacements(updatedPlacements);
-
-      await BmsApi.saveFloorPlanPlacements(
-        tenantId,
-        siteId,
-        selectedFloorPlanId,
-        [toggledPlacement]
-      );
-
-      setErrorMessage(null);
-    } catch (error) {
-      console.error("Failed to toggle lock", error);
-      setErrorMessage("Failed to save floor plan placement.");
+  async function changePlacement(change: PlacementChange, mode: "submit" | "retry" | "discard") {
+    if (!tenantId || !siteId || !selectedFloorPlanId || activePlacementChange.current) return;
+    if (hasStaleSource(change.requested)) {
+      setPlacementError(staleSourceMessage);
+      return;
     }
-  };
-
-  async function handleRemoveItem(itemId: string) {
-    if (!tenantId || !siteId || !selectedFloorPlanId) return;
-
-    const placement = placements.find((p) => p.itemId === itemId);
-    if (!placement) return;
+    const generation = loadGeneration.current;
+    const isCurrent = () => generation === loadGeneration.current && activePlacementChange.current === change;
+    activePlacementChange.current = change;
+    setPlacementBusy(true);
+    setPlacementError(null);
 
     try {
-      setErrorMessage(null);
-
-      await BmsApi.deleteFloorPlanPlacement(
-        tenantId,
-        siteId,
-        selectedFloorPlanId,
-        placement.itemId,
-        placement.itemType
-      );
-
-      setPlacements((prev) => prev.filter((p) => p.itemId !== itemId));
-
-      if (selectedItemId === itemId) {
-        setSelectedItemId(null);
+      if (mode !== "submit") {
+        const latest = await BmsApi.getFloorPlanPlacements(tenantId, siteId, selectedFloorPlanId, true);
+        if (!isCurrent()) return;
+        if (!Array.isArray(latest)) throw new Error("Invalid floor plan placements response.");
+        const current = latest.find((item) => item.itemId === change.itemId && item.itemType === change.itemType);
+        const alreadyApplied = samePlacement(current, change.requested);
+        const conflict = !samePlacement(current, change.before) || (change.requested && hasStaleSource(current));
+        if (mode === "discard" || alreadyApplied || conflict) {
+          applyServerPlacement(change, current);
+          setFailedChange(null);
+          if (mode === "retry" && !alreadyApplied && conflict) {
+            setPlacementError("The saved placement changed on the server. The latest version is shown. Review it before editing again.");
+          }
+          return;
+        }
       }
-    } catch (error) {
-      console.error(error);
-      setErrorMessage("Failed to remove floor plan placement.");
+
+      if (change.requested) {
+        const updated = await BmsApi.saveFloorPlanPlacements(tenantId, siteId, selectedFloorPlanId, [change.requested]);
+        if (!isCurrent()) return;
+        const saved = Array.isArray(updated) ? updated.find((item) => samePlacement(item, change.requested)) : undefined;
+        if (!saved) throw new Error("The server did not confirm the requested placement.");
+        applyServerPlacement(change, saved);
+      } else {
+        await BmsApi.deleteFloorPlanPlacement(tenantId, siteId, selectedFloorPlanId, change.itemId, change.itemType);
+        if (!isCurrent()) return;
+        applyServerPlacement(change);
+      }
+      setFailedChange(null);
+    } catch {
+      if (!isCurrent()) return;
+      setFailedChange(change);
+      const submitError = change.requested ? "Failed to save floor plan placement." : "Failed to remove floor plan placement.";
+      setPlacementError(mode === "submit" ? submitError : "Could not resolve the placement change. Try again.");
+    } finally {
+      if (isCurrent()) {
+        setDrafts((prev) => prev.filter((draft) => draft.itemId !== change.itemId));
+        activePlacementChange.current = null;
+        setPlacementBusy(false);
+      }
     }
+  }
+
+  function handleToggleLock(itemId: string, locked: boolean) {
+    if (failedChange) return;
+    const before = placements.find((item) => item.itemId === itemId);
+    const placement = visiblePlacements.find((item) => item.itemId === itemId);
+    if (!placement || (before?.locked && locked)) return;
+    const requested = { ...(before?.locked ? before : placement), locked };
+    if (samePlacement(before, requested)) return;
+    return changePlacement({ itemId, itemType: requested.itemType, before, requested }, "submit");
+  }
+
+  function handleRemoveItem(itemId: string) {
+    if (activePlacementChange.current || failedChange) return;
+    const before = placements.find((item) => item.itemId === itemId);
+    if (before?.locked) {
+      setPlacementError("Unlock the placement before removing it.");
+      return;
+    }
+    if (!before) {
+      setDrafts((prev) => prev.filter((draft) => draft.itemId !== itemId));
+      return;
+    }
+    return changePlacement({ itemId, itemType: before.itemType, before }, "submit");
   }
 
   async function handleFloorPlanChange(floorPlanId: string) {
     if (!tenantId || !siteId) return;
     const generation = ++loadGeneration.current;
+    resetPlacementEdits();
+    setLoading(true);
+    setErrorMessage(null);
 
     setSelectedFloorPlanId(floorPlanId);
     setFloorPlanImageUrl(BmsApi.getFloorPlanFileUrl(tenantId, siteId, floorPlanId));
@@ -275,6 +349,8 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
       console.error(error);
       setPlacements([]);
       setErrorMessage("Failed to load floor plan placements.");
+    } finally {
+      if (generation === loadGeneration.current) setLoading(false);
     }
   }
 
@@ -497,20 +573,37 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
             onClearSelection={() => setSelectedItemId(null)}
           />
 
+          {placementError && (
+            <div role="alert" className="mb-4 flex flex-wrap items-center gap-3 rounded-2xl border border-rose-500/20 bg-rose-500/10 p-4 text-rose-200">
+              <span>{placementError}</span>
+              {failedChange && (
+                <>
+                  <button type="button" className="underline" onClick={() => void changePlacement(failedChange, "retry")}>Retry</button>
+                  <button type="button" className="underline" onClick={() => void changePlacement(failedChange, "discard")}>Discard change</button>
+                </>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-[340px_1fr]">
-            <FloorPlanItemsPanel
-              hvacs={hvacs}
-              placements={placements}
-              selectedItemId={selectedItemId}
-              onSelectItem={setSelectedItemId}
-              onToggleLock={handleToggleLock}
-              onRemoveItem={handleRemoveItem}
-            />
+            <fieldset disabled={placementControlsDisabled} className="min-w-0">
+              <FloorPlanItemsPanel
+                hvacs={hvacs}
+                placements={placements}
+                selectedItemId={selectedItemId}
+                onSelectItem={setSelectedItemId}
+                onToggleLock={handleToggleLock}
+                onRemoveItem={handleRemoveItem}
+              />
+            </fieldset>
 
             <FloorPlanCanvas
+              key={selectedFloorPlanId}
               imageUrl={floorPlanImageUrl}
               hvacs={displayHvacs}
-              placements={placements}
+              placements={visiblePlacements}
+              drafts={drafts}
+              placementControlsDisabled={placementControlsDisabled}
               selectedItemId={selectedItemId}
               onPlaceItem={handlePlaceItem}
               onMoveItem={handleMoveItem}
