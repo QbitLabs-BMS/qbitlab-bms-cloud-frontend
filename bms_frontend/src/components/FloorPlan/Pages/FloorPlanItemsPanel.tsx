@@ -245,9 +245,12 @@ export default function FloorPlanItemsPanel({
                           )}% | Y: ${placement.y.toFixed(1)}%`}
                     </p>
                     {unaligned && <p className="text-xs text-amber-200">{stale ? "Stale source" : "Unaligned"}</p>}
-                    {unaligned && onAlignItem && !placement.locked && (legacy || stale) && (
-                      <button type="button" className="mt-1 text-xs text-cyan-200 underline" aria-pressed={selectedItemId === hvacId}
-                        onClick={() => onAlignItem(hvacId)}>Align {hvacName} on source image</button>
+                    {onAlignItem && (legacy || stale) && (
+                      <BmsButton type="button" variant="primary" size="sm" className="mt-2"
+                        aria-label={`Align equipment: ${hvacName}`} aria-pressed={selectedItemId === hvacId}
+                        disabled={disabled} onClick={() => onAlignItem(hvacId)}>
+                        Align equipment
+                      </BmsButton>
                     )}
                   </div>
 

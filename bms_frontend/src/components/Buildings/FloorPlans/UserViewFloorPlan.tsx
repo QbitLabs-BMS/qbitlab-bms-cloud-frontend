@@ -44,6 +44,7 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
   const [placements, setPlacements] = useState<FloorPlanPlacement[]>([]);
   const [hoveredItemId, setHoveredItemId] = useState<string | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [verifiedPlanKey, setVerifiedPlanKey] = useState<string>();
 
   const { resolvedImageUrl, imageLoadError, imageLoading } =
     useProtectedImageUrl(floorPlanImageUrl);
@@ -331,36 +332,41 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
       <FloorPlanModelPanel audience="published" scope={{ tenantId, siteId, floorPlanId: selectedFloorPlanId }}
         equipment={{ placements, hvacs }}>
         {(source) => {
+          const sourceKey = source && JSON.stringify([floorPlanImageUrl, resolvedImageUrl, source.revision, source.sha256, source.width, source.height]);
+          const sourceReady = sourceKey !== undefined && sourceKey === verifiedPlanKey && !imageLoadError;
           const legacy = placements.filter((item) => !item.coordinateFrame || item.coordinateFrame === "LEGACY_WRAPPER_PERCENT");
+          const wrapper = (
+            <div className="relative overflow-clip rounded-3xl border border-white/10 bg-slate-950/40" style={{ minHeight: 600 }}>
+              {imageLoadError ? (
+                <div className="flex min-h-150 items-center justify-center gap-2 p-6 text-rose-300">
+                  <AlertCircle className="size-5" />{imageLoadError}
+                </div>
+              ) : resolvedImageUrl ? (
+                <>
+                  <img src={resolvedImageUrl} alt="Floor plan" className="block h-auto w-full select-none object-contain" draggable={false} />
+                  {legacy.map(renderMarker)}
+                </>
+              ) : (
+                <div className="flex min-h-150 items-center justify-center p-6 text-slate-400">
+                  {imageLoading ? "Loading floor plan..." : "No floor plan image"}
+                </div>
+              )}
+            </div>
+          );
           return (
             <BmsCard variant="section" className="space-y-4 p-4">
-              {source && <RegisteredPlan key={JSON.stringify([floorPlanImageUrl, source.revision, source.sha256, source.width, source.height])}
+              {source && <RegisteredPlan key={sourceKey}
                 resolvedImageUrl={resolvedImageUrl} imageLoadError={imageLoadError} source={source}
-                fallback={legacy.length === 0 && resolvedImageUrl && (
-                  <img src={resolvedImageUrl} alt="Floor plan" className="block h-auto w-full" />
-                )}>
+                onReady={(ready) => setVerifiedPlanKey(ready ? sourceKey : undefined)}
+                fallback={resolvedImageUrl && wrapper}>
                 {(ready) => ready && placements.filter((item) => isAlignedPlacement(item, source.revision)).map(renderMarker)}
               </RegisteredPlan>}
-              {(!source || legacy.length > 0) && (
-                <>
-                  {source && <p className="text-sm text-slate-400">Legacy placements on the original wrapper</p>}
-                  <div className="relative overflow-clip rounded-3xl border border-white/10 bg-slate-950/40" style={{ minHeight: 600 }}>
-                    {imageLoadError ? (
-                      <div className="flex min-h-150 items-center justify-center gap-2 p-6 text-rose-300">
-                        <AlertCircle className="size-5" />{imageLoadError}
-                      </div>
-                    ) : resolvedImageUrl ? (
-                      <>
-                        <img src={resolvedImageUrl} alt="Floor plan" className="block h-auto w-full select-none object-contain" draggable={false} />
-                        {legacy.map(renderMarker)}
-                      </>
-                    ) : (
-                      <div className="flex min-h-150 items-center justify-center p-6 text-slate-400">
-                        {imageLoading ? "Loading floor plan..." : "No floor plan image"}
-                      </div>
-                    )}
-                  </div>
-                </>
+              {!source && wrapper}
+              {sourceReady && legacy.length > 0 && (
+                <details className="rounded-xl border border-white/15 p-2">
+                  <summary className="cursor-pointer px-2 py-1 text-sm font-medium text-slate-200">Legacy placement reference</summary>
+                  <div className="mt-2">{wrapper}</div>
+                </details>
               )}
             </BmsCard>
           );

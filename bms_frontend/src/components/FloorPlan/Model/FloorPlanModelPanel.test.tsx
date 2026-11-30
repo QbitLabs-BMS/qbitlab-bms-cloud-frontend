@@ -1,5 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useEffect, type ComponentProps } from "react";
+import { BmsApi } from "@/api/bms";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { projectEquipment, type EquipmentLayer } from "@/components/Equipment/equipmentPlacement";
@@ -7,6 +9,7 @@ import type { FloorPlanPlacement } from "../types/floorplan.types";
 import UserViewFloorPlan from "@/components/Buildings/FloorPlans/UserViewFloorPlan";
 import ViewFloorPlan from "../ViewFloorPlan";
 import FloorPlanModelPanel from "./FloorPlanModelPanel";
+import type RegisteredPlan from "./RegisteredPlan";
 import { decodeFloorPlanDraft, reopenGeometryReview, type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
 import { discardDraftCorrections, type FloorPlanModelReader, type ModelAudience } from "./useFloorPlanModel";
 
@@ -46,6 +49,22 @@ vi.mock("./FloorPlanGeometryEditor", () => ({
 }));
 
 const transport = vi.hoisted(() => vi.fn());
+const fixture = vi.hoisted(() => ({ admin: false, sourceVerified: true }));
+vi.mock("@/utils/siteNavigation", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/utils/siteNavigation")>(),
+  hasNavigationRole: (...roles: string[]) => fixture.admin && roles.includes("ADMIN"),
+}));
+vi.mock("./RegisteredPlan", () => ({
+  default: function MockRegisteredPlan({ imageRef, onPick, onReady, children, fallback }: ComponentProps<typeof RegisteredPlan>) {
+    useEffect(() => { onReady?.(fixture.sourceVerified); }, [onReady]);
+    return fixture.sourceVerified ? (
+      <div>
+        <img src="/raster.png" alt="Original floor plan" ref={imageRef} onClick={onPick} />
+        {typeof children === "function" ? children(true) : children}
+      </div>
+    ) : fallback;
+  },
+}));
 vi.mock("@/api/http", () => ({ api: transport }));
 vi.mock("@/api/bms", () => ({
   BmsApi: {
@@ -53,6 +72,7 @@ vi.mock("@/api/bms", () => ({
     getHvacsByTenantSite: vi.fn(async () => []),
     getHvacFloorPlanDetails: vi.fn(async () => []),
     getFloorPlanPlacements: vi.fn(async () => []),
+    saveFloorPlanPlacements: vi.fn(),
     getFloorPlanFileUrl: vi.fn(() => "/office.png"),
   },
 }));
@@ -94,6 +114,8 @@ afterEach(() => {
   cleanup();
   discardDraftCorrections({ tenantId, siteId, floorPlanId });
   transport.mockReset();
+  fixture.admin = false;
+  fixture.sourceVerified = true;
   viewedGeometry.mockClear();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -291,13 +313,81 @@ describe("floor-plan page model requests", () => {
     transport.mockResolvedValueOnce({ ...modelPayload, geometry: reviewedGeometry(testDraft.geometry) });
     openFloorPlan("published");
 
-    expect(await screen.findByRole("img", { name: "Floor plan" })).toBeVisible();
+    expect(await screen.findByRole("img", { name: "Original floor plan" })).toBeVisible();
     const openModel = screen.getByRole("button", { name: "3D Model" });
     await waitFor(() => expect(openModel).toBeEnabled());
     fireEvent.click(openModel);
     expect(await screen.findByText(/Uncalibrated scale/)).toBeVisible();
     expect(transport.mock.calls.map(([path]) => path)).toEqual([modelPath + "/published"]);
     expect(screen.queryByRole("button", { name: /draft|generation/i })).toBeNull();
+  });
+
+  const legacy: FloorPlanPlacement = {
+    itemId: "legacy", itemType: "HVAC", itemName: "Legacy cassette", x: 12, y: 34, locked: false,
+    coordinateFrame: "LEGACY_WRAPPER_PERCENT", alignmentStatus: "UNVERIFIED_LEGACY",
+    rotationDegrees: 90, mountingElevationMeters: 2.4,
+  };
+  const hvac = { hvacId: legacy.itemId, hvacName: legacy.itemName, visualEquipmentSubtype: "CEILING_CASSETTE" as const };
+
+  it("shows one primary plan in Buildings and retains the optional legacy marker popup", async () => {
+    transport.mockResolvedValueOnce({ ...modelPayload, geometry: reviewedGeometry(testDraft.geometry) });
+    vi.mocked(BmsApi.getFloorPlanPlacements).mockResolvedValueOnce([legacy]);
+    vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValueOnce([hvac]);
+    openFloorPlan("published");
+
+    expect(await screen.findByRole("img", { name: "Original floor plan" })).toBeVisible();
+    expect(screen.getByAltText("Floor plan")).not.toBeVisible();
+    expect(screen.queryByRole("button", { name: /Align equipment/ })).toBeNull();
+    fireEvent.click(screen.getByText("Legacy placement reference"));
+    expect(screen.getByAltText("Floor plan")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: legacy.itemName }));
+    expect(screen.getByText("Ceiling cassette")).toBeVisible();
+  });
+
+  it("uses only the wrapper when raster verification fails", async () => {
+    fixture.sourceVerified = false;
+    transport.mockResolvedValueOnce({ ...modelPayload, geometry: reviewedGeometry(testDraft.geometry) });
+    vi.mocked(BmsApi.getFloorPlanPlacements).mockResolvedValueOnce([legacy]);
+    openFloorPlan("published");
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "3D Model" })).toBeEnabled());
+    expect(screen.getAllByRole("img", { name: "Floor plan" })).toHaveLength(1);
+    expect(screen.queryByText("Legacy placement reference")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: legacy.itemName })).toBeVisible();
+  });
+
+  it("shows equipment in the 3D draft after the administrator saves a confirmed alignment", async () => {
+    fixture.admin = true;
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.mocked(BmsApi.getFloorPlanPlacements).mockResolvedValueOnce([legacy]);
+    vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValueOnce([hvac]);
+    vi.mocked(BmsApi.saveFloorPlanPlacements).mockImplementationOnce(async (_tenant, _site, _plan, requested) =>
+      requested.map((item) => ({ ...item, alignmentStatus: "CURRENT_SOURCE", rotationDegrees: 90, mountingElevationMeters: 2.4 })));
+    transport
+      .mockResolvedValueOnce({ floorPlanId, sourceRevision: 1, state: "DRAFT", recognitionEnabled: true })
+      .mockResolvedValueOnce(modelPayload)
+      .mockRejectedValueOnce(missing);
+    openFloorPlan("admin");
+
+    const preview = await screen.findByRole("button", { name: "3D Draft" });
+    const image = await screen.findByRole("img", { name: "Original floor plan" });
+    fireEvent.click(preview);
+    expect(await screen.findByRole("button", { name: "Return to plan from viewer" })).toBeVisible();
+    expect(screen.queryByLabelText(legacy.itemName)).toBeNull();
+    expect(screen.getByText("Unaligned equipment: 1")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Return to plan from viewer" }));
+
+    vi.spyOn(image, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 300));
+    fireEvent.click(screen.getByRole("button", { name: `Align equipment: ${legacy.itemName}` }));
+    fireEvent.click(image, { clientX: 200, clientY: 150 });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm, save and lock" }));
+    await screen.findByText("Unaligned equipment: 0");
+    expect(BmsApi.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith(tenantId, siteId, floorPlanId, [
+      expect.objectContaining({ itemId: legacy.itemId, x: 50, y: 50, locked: true, alignmentConfirmed: true }),
+    ]);
+    fireEvent.click(preview);
+    expect(await screen.findByLabelText(legacy.itemName)).toHaveTextContent(/CEILING_CASSETTE .*?,2\.4,/);
+    expect(transport.mock.calls.map(([path]) => path)).toEqual(["/status", "/draft", "/published"].map((suffix) => modelPath + suffix));
   });
 
   it("preserves the user 2D view if the published model is missing", async () => {

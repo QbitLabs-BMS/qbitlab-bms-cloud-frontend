@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import ViewFloorPlan from "./ViewFloorPlan";
-import type { ComponentProps, ReactNode } from "react";
+import { useEffect, type ComponentProps, type ReactNode } from "react";
 import type RegisteredPlan from "./Model/RegisteredPlan";
 import type { BuildingScene } from "./Model/geometry";
 import type { FloorPlanPlacement } from "./types/floorplan.types";
@@ -26,12 +26,15 @@ vi.mock("./Model/FloorPlanModelPanel", () => ({
     children(fixture.source ? source : undefined),
 }));
 vi.mock("./Model/RegisteredPlan", () => ({
-  default: ({ imageRef, onPick, children }: ComponentProps<typeof RegisteredPlan>) => (
-    <div>
-      <img src="/raster.png" alt="Original floor plan" ref={imageRef} onClick={fixture.verified ? onPick : undefined} />
-      {typeof children === "function" ? children(fixture.verified) : children}
-    </div>
-  ),
+  default: function MockRegisteredPlan({ imageRef, onPick, onReady, children }: ComponentProps<typeof RegisteredPlan>) {
+    useEffect(() => { onReady?.(fixture.verified); }, [onReady]);
+    return (
+      <div>
+        <img src="/raster.png" alt="Original floor plan" ref={imageRef} onClick={fixture.verified ? onPick : undefined} />
+        {typeof children === "function" ? children(fixture.verified) : children}
+      </div>
+    );
+  },
 }));
 
 const placement: FloorPlanPlacement = { itemId: "h1", itemType: "HVAC", itemName: "HVAC-MSR", x: 20, y: 30, locked: false };
@@ -189,23 +192,43 @@ it("picks a new item on the verified source and persists visual settings before 
   await waitFor(() => expect(screen.queryByLabelText("Rotation (°)")).not.toBeInTheDocument());
 });
 
-it("unlocks legacy coordinates unchanged and requires a fresh raster pick for migration", async () => {
+it("shows one primary plan and guides a locked legacy placement through unlock, confirmation and save-and-lock", async () => {
   const legacy = { ...placement, locked: true, coordinateFrame: "LEGACY_WRAPPER_PERCENT" as const };
   fixture.source = true;
   api.getFloorPlanPlacements.mockResolvedValue([legacy]);
   open();
   const image = await sourceImage();
-  expect(screen.queryByRole("button", { name: /Align HVAC-MSR/ })).toBeNull();
-  fireEvent.click(screen.getAllByTitle("Unlock item")[0]);
-  const align = await screen.findByRole("button", { name: /Align HVAC-MSR/ });
-  expect(api.saveFloorPlanPlacements).toHaveBeenLastCalledWith("t", "s", "p", [{ ...legacy, locked: false }]);
-  fireEvent.click(align);
-  expect(api.saveFloorPlanPlacements).toHaveBeenCalledTimes(1);
+  const reference = screen.getByText("Legacy placement reference");
+  const wrapper = screen.getByAltText("Floor plan");
+  expect(image).toBeVisible();
+  expect(wrapper).not.toBeVisible();
+  fireEvent.click(reference);
+  expect(wrapper).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "Align equipment: HVAC-MSR" }));
+  expect(wrapper).not.toBeVisible();
   fireEvent.click(image, { clientX: 210, clientY: 170 });
-  fireEvent.click(screen.getByRole("button", { name: "Save position" }));
-  await waitFor(() => expect(api.saveFloorPlanPlacements).toHaveBeenLastCalledWith("t", "s", "p", [{
-    ...sourcePlacement, x: 50, y: 50, alignmentConfirmed: true,
-  }]));
+  expect(api.saveFloorPlanPlacements).not.toHaveBeenCalled();
+  expect(screen.queryByText("Unsaved position")).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Unlock to align" }));
+  await screen.findByText(/Pick a position for HVAC-MSR/);
+  expect(api.saveFloorPlanPlacements).toHaveBeenLastCalledWith("t", "s", "p", [{ ...legacy, locked: false }]);
+  fireEvent.click(image, { clientX: 210, clientY: 170 });
+  expect(api.saveFloorPlanPlacements).toHaveBeenCalledTimes(1);
+
+  const saveAndLock = screen.getByRole("button", { name: "Confirm, save and lock" });
+  vi.mocked(window.confirm).mockReturnValueOnce(false);
+  fireEvent.click(saveAndLock);
+  expect(api.saveFloorPlanPlacements).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(saveAndLock).toBeEnabled());
+  fireEvent.click(saveAndLock);
+  await waitFor(() => expect(screen.queryByText("Unsaved position")).not.toBeInTheDocument());
+  expect(api.saveFloorPlanPlacements).toHaveBeenLastCalledWith("t", "s", "p", [{
+    ...sourcePlacement, x: 50, y: 50, locked: true, alignmentConfirmed: true,
+  }]);
+  expect(screen.queryByText("Legacy placement reference")).not.toBeInTheDocument();
+  expect(canvasMarker(screen.getAllByTitle("Unlock item")[1])).toHaveStyle({ left: "50%", top: "50%" });
 });
 
 it("reconciles a lost stale unlock response and realigns under the same identity", async () => {
@@ -216,18 +239,29 @@ it("reconciles a lost stale unlock response and realigns under the same identity
   open();
   const image = await sourceImage();
   expect(screen.queryByRole("button", { name: /Placement settings/ })).toBeNull();
-  fireEvent.click(screen.getByTitle("Unlock stale placement"));
+  fireEvent.click(screen.getByRole("button", { name: "Align equipment: HVAC-MSR" }));
+  fireEvent.click(screen.getByRole("button", { name: "Unlock to align" }));
   const alert = await screen.findByRole("alert");
   fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
-  const align = await screen.findByRole("button", { name: /Align HVAC-MSR/ });
+  await screen.findByText(/Pick a position for HVAC-MSR/);
   expect(api.unlockStaleFloorPlanPlacement).toHaveBeenCalledExactlyOnceWith("t", "s", "p", "h1", "HVAC");
   expect(api.saveFloorPlanPlacements).not.toHaveBeenCalled();
-  fireEvent.click(align);
   fireEvent.click(image, { clientX: 210, clientY: 170 });
-  fireEvent.click(screen.getByRole("button", { name: "Save position" }));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm and save" }));
   await waitFor(() => expect(api.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith("t", "s", "p", [{
     ...sourcePlacement, x: 50, y: 50, alignmentConfirmed: true,
   }]));
+});
+
+it("keeps alignment unavailable to technicians", async () => {
+  fixture.source = true;
+  fixture.role = "TECHNICIAN";
+  api.getFloorPlanPlacements.mockResolvedValue([{ ...placement, locked: true }]);
+  open();
+  await sourceImage();
+  expect(screen.queryByRole("button", { name: /Align equipment/ })).toBeNull();
+  expect(api.saveFloorPlanPlacements).not.toHaveBeenCalled();
+  expect(api.unlockStaleFloorPlanPlacement).not.toHaveBeenCalled();
 });
 
 it("writes an explicit clear and preserves an omitted attribute after refresh", async () => {
