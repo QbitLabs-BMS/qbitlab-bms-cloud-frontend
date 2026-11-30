@@ -1,4 +1,5 @@
 import { canConfigureEquipment } from "@/utils/hvacEquipment";
+import { isAlignedPlacement } from "@/components/Equipment/equipmentPlacement";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
@@ -206,7 +207,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     const before = placements.find((item) => item.itemId === next.itemId);
     setDrafts((prev) => {
       const otherDrafts = prev.filter((draft) => draft.itemId !== next.itemId);
-      return samePlacement(before, next) ? otherDrafts : [...otherDrafts, next];
+      return samePlacement(before, next) && before?.alignmentStatus === next.alignmentStatus ? otherDrafts : [...otherDrafts, next];
     });
   }
 
@@ -215,11 +216,13 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     setPlacementError(null);
   }
 
-  function handlePlaceItem(hvac: HvacDto, x: number, y: number, sourceRevision: number) {
-    const itemId = hvac.hvacId;
-    if (!itemId || activePlacementChange.current || failedChange) return;
+  function handlePlaceItem(itemId: string, x: number, y: number, sourceRevision: number, fromSidebar = false) {
+    if (!canAlign || !selectedFloorPlanId || !itemId || activePlacementChange.current || failedChange) return;
+    if (![x, y].every((value) => Number.isFinite(value) && value >= 0 && value <= 100)) return;
+    const hvac = displayHvacs.find((item) => item.hvacId === itemId);
+    if (!hvac) return;
     const existing = visiblePlacements.find((placement) => placement.itemId === itemId);
-    if (existing?.locked || !canAlign) return;
+    if (existing?.locked || (fromSidebar && existing && isAlignedPlacement(existing, sourceRevision))) return;
 
     stagePlacement({
       itemId,
@@ -342,7 +345,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
       return;
     }
     const requested = { ...placement, locked };
-    if (samePlacement(before, requested)) return;
+    if (samePlacement(before, requested) && (!saveDraft || before?.alignmentStatus === requested.alignmentStatus)) return;
     if (hasStaleSource(requested)) {
       setPlacementError("This placement refers to an older floor plan image. Pick its location on the current source image before saving.");
       return;
@@ -355,9 +358,8 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
       return;
     }
 
-    const needsAlignment = requested.coordinateFrame === "SOURCE_IMAGE_PERCENT_V1" &&
-      (before?.coordinateFrame !== requested.coordinateFrame || before.sourceRevision !== requested.sourceRevision ||
-        before.x !== requested.x || before.y !== requested.y);
+    const needsAlignment = saveDraft && requested.coordinateFrame === "SOURCE_IMAGE_PERCENT_V1" &&
+      (!before || !isAlignedPlacement(before, requested.sourceRevision ?? undefined) || before.x !== requested.x || before.y !== requested.y);
     if (needsAlignment && (!canAlign || !window.confirm(`Confirm ${requested.itemName} is correctly positioned on the verified source image?`))) return;
     return changePlacement({ itemId, itemType: requested.itemType, before, requested, confirmAlignment: needsAlignment ? true : undefined }, "submit");
   }
@@ -625,7 +627,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
           scope={{ tenantId, siteId, floorPlanId: selectedFloorPlanId }}
           imageUrl={floorPlanImageUrl}
           equipment={{ placements, hvacs: displayHvacs }}
-          equipmentPreview={drafts.length ? { placements: visiblePlacements, hvacs: displayHvacs } : undefined}
+          equipmentPreview={drafts.length ? { placements: visiblePlacements, hvacs: displayHvacs, drafts } : undefined}
         >
           {(source) => <>
             <FloorPlanToolbar
@@ -653,6 +655,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
                 <FloorPlanItemsPanel
                   hvacs={displayHvacs}
                   placements={placements}
+                  floorPlanId={selectedFloorPlanId}
                   sourceRevision={source?.revision}
                   onAlignItem={canAlign && source ? setSelectedItemId : undefined}
                   canRecoverStale={canAlign}
@@ -667,6 +670,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
               <FloorPlanCanvas
                 key={selectedFloorPlanId}
                 imageUrl={floorPlanImageUrl}
+                floorPlanId={selectedFloorPlanId}
                 source={source}
                 canAlign={canAlign}
                 onVisualChange={handleVisualChange}

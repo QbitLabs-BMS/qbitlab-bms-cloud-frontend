@@ -9,7 +9,7 @@ import {
   Trash2,
   Unlock,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type DragEvent } from "react";
 
 import type { HvacDto } from "@/api/bms";
 import { BmsButton, BmsCard } from "@/components/UI";
@@ -17,9 +17,12 @@ import { isFailedHvac } from "@/utils/hvac.utils";
 
 import type { FloorPlanPlacement } from "../types/floorplan.types";
 
+export const floorPlanEquipmentDragType = "application/x-qbit-floor-plan-equipment";
+
 type Props = {
   hvacs: HvacDto[];
   placements: FloorPlanPlacement[];
+  floorPlanId: string;
   sourceRevision?: number;
   onAlignItem?: (itemId: string) => void;
   canRecoverStale: boolean;
@@ -32,6 +35,7 @@ type Props = {
 
 export default function FloorPlanItemsPanel({
   hvacs,
+  floorPlanId,
   placements, sourceRevision, onAlignItem, canRecoverStale, draftItemIds,
   selectedItemId,
   onSelectItem,
@@ -58,6 +62,11 @@ export default function FloorPlanItemsPanel({
       ),
     [hvacs, placedIds]
   );
+
+  function startDrag(event: DragEvent<HTMLElement>, itemId: string) {
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData(floorPlanEquipmentDragType, JSON.stringify([floorPlanId, itemId]));
+  }
 
   async function handleToggleLock(itemId: string, currentlyLocked: boolean) {
     try {
@@ -108,11 +117,17 @@ export default function FloorPlanItemsPanel({
               const hvacName = hvac.hvacName ?? hvac.name ?? "Unnamed HVAC";
               const active = selectedItemId === hvacId;
               const failed = isFailedHvac(hvac);
+              const canPlace = !!onAlignItem && !!hvac.hvacId;
+              const unsaved = draftItemIds.includes(hvacId);
+              const canDrag = canPlace && !unsaved;
 
               return (
                 <button
                   key={hvacId}
                   type="button"
+                  disabled={!canPlace}
+                  draggable={canDrag}
+                  onDragStart={canDrag ? (event) => startDrag(event, hvacId) : undefined}
                   onClick={() => onSelectItem(active ? null : hvacId)}
                   className={`flex w-full items-center gap-3 rounded-2xl border px-4 py-4 text-left transition ${
                     active
@@ -122,7 +137,7 @@ export default function FloorPlanItemsPanel({
                       : failed
                         ? "border-rose-500/20 bg-rose-500/5 hover:bg-rose-500/10"
                         : "border-white/10 bg-white/4 hover:border-cyan-300/20 hover:bg-white/[0.07]"
-                  }`}
+                  } ${canDrag ? "cursor-grab active:cursor-grabbing" : "disabled:opacity-60"}`}
                 >
                   <div
                     className={`flex h-10 w-10 items-center justify-center rounded-2xl ${
@@ -144,6 +159,7 @@ export default function FloorPlanItemsPanel({
                     >
                       {hvacName}
                     </p>
+                    {unsaved && <p className="text-xs text-amber-200">Unsaved preview</p>}
 
                     <p
                       className={`truncate text-xs ${
@@ -190,18 +206,22 @@ export default function FloorPlanItemsPanel({
               const failed = isFailedHvac(hvac);
               const isSaving = savingItemId === hvacId;
               const isDeleting = deletingItemId === hvacId;
-              const disabled = isSaving || isDeleting || draftItemIds.includes(hvacId);
+              const busy = isSaving || isDeleting;
+              const disabled = busy || draftItemIds.includes(hvacId);
               const unaligned = !isAlignedPlacement(placement, sourceRevision);
               const stale = placement.alignmentStatus === "STALE_SOURCE";
+              const canDrag = !!onAlignItem && !!hvac?.hvacId && unaligned && !placement.locked && !disabled;
 
               return (
                 <div
                   key={hvacId}
+                  draggable={canDrag}
+                  onDragStart={canDrag ? (event) => startDrag(event, hvacId) : undefined}
                   className={`grid grid-cols-[auto_minmax(0,1fr)] items-start gap-3 rounded-2xl border p-4 transition ${
                     failed
                       ? "border-rose-500/20 bg-rose-500/5"
                       : "border-white/10 bg-white/4 hover:bg-white/6"
-                  }`}
+                  } ${canDrag ? "cursor-grab active:cursor-grabbing" : ""}`}
                 >
                   <div
                     className={`flex h-10 w-10 items-center justify-center rounded-2xl ${
@@ -248,7 +268,7 @@ export default function FloorPlanItemsPanel({
                     {onAlignItem && hvac && (
                       <BmsButton type="button" variant="primary" size="sm"
                         aria-label={`${unaligned ? "Align equipment" : "Reposition"}: ${hvacName}`} aria-pressed={selectedItemId === hvacId}
-                        disabled={disabled} onClick={() => onAlignItem(hvacId)}>
+                        disabled={busy} onClick={() => onAlignItem(hvacId)}>
                         {unaligned ? "Align equipment" : "Reposition"}
                       </BmsButton>
                     )}
@@ -269,6 +289,7 @@ export default function FloorPlanItemsPanel({
                       ) : (
                         <Lock className="h-4 w-4" />
                       )}
+                      {placement.locked ? "Unlock" : "Lock"}
                     </BmsButton>
 
                     <BmsButton
@@ -286,6 +307,7 @@ export default function FloorPlanItemsPanel({
                       ) : (
                         <Trash2 className="h-4 w-4" />
                       )}
+                      Remove
                     </BmsButton>
                   </div>
                 </div>

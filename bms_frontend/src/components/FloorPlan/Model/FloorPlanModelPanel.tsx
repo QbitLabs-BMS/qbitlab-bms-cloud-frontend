@@ -42,7 +42,7 @@ type Props = {
   children: ReactNode | ((source: BuildingScene["source"]) => ReactNode);
   imageUrl?: string;
   equipment?: EquipmentLayer;
-  equipmentPreview?: EquipmentLayer;
+  equipmentPreview?: EquipmentLayer & { drafts: EquipmentLayer["placements"] };
 };
 
 const statusLabels = {
@@ -107,14 +107,16 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
       return undefined;
     }
   }, [working]);
-  const draftScene = working ? workingScene : model.draft?.scene ?? model.scene;
+  const previewOnPublishedGeometry = audience === "admin" && !working && !model.draft && !!equipmentPreview && !!model.published;
+  const draftScene = working ? workingScene : model.draft?.scene ?? model.scene ?? (previewOnPublishedGeometry ? model.published?.scene : undefined);
   const view = selectedView ?? (model.autoPreview ? "model" : "plan");
   const scene = view === "latest" ? newestBase?.scene : view === "published" ? model.published?.scene : draftScene;
   const showModel = !!scene && (view === "model" || view === "published" || view === "latest");
   const planSource = (currentBase?.scene ?? model.scene)?.source;
-  const displayedEquipment = audience === "admin" && view === "model" && model.draft
-    ? equipmentPreview ?? equipment : equipment;
+  const activeEquipmentPreview = audience === "admin" && view === "model" ? equipmentPreview : undefined;
+  const displayedEquipment = activeEquipmentPreview ?? equipment;
   const alignmentRevision = (showModel ? scene.source : planSource)?.revision;
+  const unsavedEquipment = activeEquipmentPreview?.drafts.filter((item) => isAlignedPlacement(item, alignmentRevision)) ?? [];
   const unalignedCount = equipment?.placements.filter((item) => !isAlignedPlacement(item, alignmentRevision)).length;
 
   const previewAvailable = !!draftScene;
@@ -294,7 +296,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             disabled={!previewAvailable}
             onClick={() => setSelectedView("model")}
           >
-            <Box size={16} aria-hidden /> {audience === "admin" ? "3D Draft" : "3D Model"}
+            <Box size={16} aria-hidden /> {audience === "admin" ? (previewOnPublishedGeometry ? "3D Equipment Preview" : "3D Draft") : "3D Model"}
           </BmsButton>
           {canEdit && (
             <BmsButton type="button" size="sm" variant={view === "editor" ? "primary" : "secondary"}
@@ -410,7 +412,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           )}
           {view === "model" && working && <p className="text-sm text-slate-300">Preview of unsaved geometry corrections.</p>}
           <ul className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-amber-200" aria-label="Model review notes">
-            {displayedEquipment && displayedEquipment !== equipment && <li>This preview includes unsaved equipment placements.</li>}
+            {unsavedEquipment.length > 0 && <li>Unsaved equipment placements: {unsavedEquipment.map((item) => item.itemName).join(", ")}.</li>}
             {displayedEquipment?.placements.some((item) => isAlignedPlacement(item, alignmentRevision)) && <li>Equipment dimensions are estimated.</li>}
             {scene.reviewRequired && <li>Manual review required.</li>}
             <li>{scene.estimatedScale ? "Uncalibrated scale. Estimated preview proportions." : "Calibrated plan scale."}</li>

@@ -381,7 +381,7 @@ describe("floor-plan page model requests", () => {
     vi.spyOn(image, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 300));
     fireEvent.click(screen.getByRole("button", { name: `Align equipment: ${legacy.itemName}` }));
     fireEvent.click(image, { clientX: 200, clientY: 150 });
-    fireEvent.click(screen.getByRole("button", { name: "Confirm, save and lock" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save and Lock" }));
     await screen.findByText("Unaligned equipment: 0");
     expect(BmsApi.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith(tenantId, siteId, floorPlanId, [
       expect.objectContaining({ itemId: legacy.itemId, x: 50, y: 50, locked: true, alignmentConfirmed: true }),
@@ -712,5 +712,33 @@ it.each(["admin", "published"] as const)("updates the %s equipment layer while r
   expect(viewedGeometry.mock.lastCall?.[0]).toBe(initialScene);
   expect(reader.getDraft).toHaveBeenCalledTimes(audience === "admin" ? 1 : 0);
   expect(reader.getPublished).toHaveBeenCalledTimes(audience === "published" ? 1 : 0);
+  expect(reader.requestGeneration).not.toHaveBeenCalled();
+});
+
+it("previews unsaved equipment on published geometry and only shows it in the published view after save", async () => {
+  const base = decodeFloorPlanDraft(modelPayload);
+  const reader = { ...createReader(), getPublishedRevision: vi.fn().mockResolvedValue(base), publishDraft: vi.fn() };
+  reader.getStatus.mockResolvedValue({ state: "DRAFT", sourceRevision: base.sourceRevision, recognitionEnabled: true, canGenerate: false });
+  reader.getDraft.mockResolvedValue(base);
+  const placement: FloorPlanPlacement = {
+    itemId: "ac", itemType: "HVAC", itemName: "Wall AC", x: 30, y: 25, locked: false,
+    coordinateFrame: "SOURCE_IMAGE_PERCENT_V1", sourceRevision: base.sourceRevision, alignmentStatus: "CURRENT_SOURCE",
+  };
+  const hvacs = [{ hvacId: placement.itemId, visualEquipmentSubtype: "WALL_MOUNTED_AC" as const }];
+  function panel(saved: boolean) {
+    return <FloorPlanModelPanel scope={scope} audience="admin" reader={reader}
+      equipment={{ placements: saved ? [{ ...placement, locked: true }] : [], hvacs }}
+      equipmentPreview={saved ? undefined : { placements: [placement], drafts: [placement], hvacs }}>2D plan</FloorPlanModelPanel>;
+  }
+  const { rerender } = render(panel(false));
+  fireEvent.click(await screen.findByRole("button", { name: "3D Equipment Preview" }));
+  expect(await screen.findByLabelText("Wall AC")).toHaveTextContent("WALL_MOUNTED_AC");
+  expect(screen.getByText("Unsaved equipment placements: Wall AC.")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Published 3D model" }));
+  expect(screen.queryByLabelText("Wall AC")).toBeNull();
+  rerender(panel(true));
+  expect(await screen.findByLabelText("Wall AC")).toHaveTextContent("WALL_MOUNTED_AC");
+  expect(viewedGeometry.mock.lastCall?.[0]).toBe(base.scene);
+  expect(reader.publishDraft).not.toHaveBeenCalled();
   expect(reader.requestGeneration).not.toHaveBeenCalled();
 });

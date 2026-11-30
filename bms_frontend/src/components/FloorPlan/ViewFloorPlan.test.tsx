@@ -6,6 +6,7 @@ import { useEffect, type ComponentProps, type ReactNode } from "react";
 import type RegisteredPlan from "./Model/RegisteredPlan";
 import type { BuildingScene } from "./Model/geometry";
 import type { FloorPlanPlacement } from "./types/floorplan.types";
+import { floorPlanEquipmentDragType } from "./Pages/FloorPlanItemsPanel";
 
 const api = vi.hoisted(() => ({
   getFloorPlansByTenantSite: vi.fn(), getHvacsByTenantSite: vi.fn(),
@@ -70,7 +71,11 @@ function canvasMarker(button: HTMLElement) {
 
 function drag(marker: HTMLElement, wrapper: HTMLElement, x: number, y: number) {
   Object.assign(marker, { setPointerCapture: vi.fn() });
-  fireEvent.pointerDown(marker, { pointerId: 1 });
+  const bounds = wrapper.querySelector("img")!.getBoundingClientRect();
+  fireEvent.pointerDown(marker, { pointerId: 1, button: 0,
+    clientX: bounds.left + bounds.width * parseFloat(marker.style.left) / 100,
+    clientY: bounds.top + bounds.height * parseFloat(marker.style.top) / 100,
+  });
   fireEvent.pointerMove(wrapper, { pointerId: 1, clientX: x, clientY: y });
   fireEvent.pointerUp(wrapper, { pointerId: 1 });
 }
@@ -131,6 +136,60 @@ async function sourceImage() {
   return image;
 }
 
+it.each([false, true])("stages a sidebar drop (historical placement: %s) only within the verified image and floor scope", async (historical) => {
+  fixture.source = true;
+  api.getFloorPlanPlacements.mockResolvedValue(historical ? [placement] : []);
+  api.saveFloorPlanPlacements.mockResolvedValue([{ ...sourcePlacement, x: 25, y: 50, locked: true }]);
+  open();
+  const image = await sourceImage();
+  const source = historical ? screen.getByText("HVAC-MSR", { exact: true }).closest("[draggable]")! :
+    screen.getByRole("button", { name: /HVAC-MSR/ });
+  expect(source).toHaveAttribute("draggable", "true");
+  const dataTransfer = { types: [floorPlanEquipmentDragType], setData: vi.fn(), getData: vi.fn() };
+  fireEvent.dragStart(source, { dataTransfer });
+  expect(dataTransfer.setData).toHaveBeenCalledWith(floorPlanEquipmentDragType, '["p","h1"]');
+  function drop(clientX: number, floorPlanId: string) {
+    dataTransfer.getData.mockReturnValue(JSON.stringify([floorPlanId, "h1"]));
+    const event = new MouseEvent("drop", { bubbles: true, cancelable: true, clientX, clientY: 170 });
+    Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
+    fireEvent(image, event);
+  }
+  drop(5, "p");
+  drop(110, "other-floor");
+  expect(screen.queryByText("Unsaved position")).toBeNull();
+  drop(110, "p");
+  const marker = canvasMarker(screen.getByRole("button", { name: "HVAC-MSR" }));
+  expect(marker).toHaveStyle({ left: "25%", top: "50%" });
+  expect(marker).toHaveTextContent("Unsaved position");
+  expect(api.saveFloorPlanPlacements).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Save and Lock" }));
+  await screen.findByTitle("Unlock item");
+  expect(window.confirm).toHaveBeenCalledOnce();
+  expect(api.saveFloorPlanPlacements).toHaveBeenCalledWith("t", "s", "p", [{ ...sourcePlacement,
+    x: 25, y: 50, locked: true, alignmentConfirmed: true,
+  }]);
+  drag(marker, image.parentElement!, 210, 170);
+  expect(marker).toHaveStyle({ left: "25%", top: "50%" });
+  expect(marker).not.toHaveTextContent("Unsaved position");
+});
+
+it("keeps a keyboard placement available for adjustment before save", async () => {
+  fixture.source = true;
+  api.getFloorPlanPlacements.mockResolvedValue([]);
+  open();
+  await sourceImage();
+  const card = screen.getByRole("button", { name: /HVAC-MSR/ });
+  fireEvent.click(card);
+  fireEvent.change(screen.getByLabelText("X (% from left)"), { target: { value: "31" } });
+  fireEvent.change(screen.getByLabelText("Y (% from top)"), { target: { value: "42" } });
+  fireEvent.click(screen.getByRole("button", { name: "Set position" }));
+  const marker = canvasMarker(screen.getByRole("button", { name: "HVAC-MSR" }));
+  expect(marker).toHaveStyle({ left: "31%", top: "42%" });
+  expect(card).toBeEnabled();
+  expect(card).toHaveAttribute("draggable", "false");
+  expect(api.saveFloorPlanPlacements).not.toHaveBeenCalled();
+});
+
 it("repositions a current placement in raster coordinates and confirms before locking", async () => {
   fixture.source = true;
   api.getFloorPlanPlacements.mockResolvedValue([sourcePlacement]);
@@ -142,10 +201,10 @@ it("repositions a current placement in raster coordinates and confirms before lo
   drag(marker, imageBounds, 210, 170);
   expect(marker).toHaveStyle({ left: "50%", top: "50%" });
   vi.mocked(window.confirm).mockReturnValueOnce(false);
-  fireEvent.click(screen.getByRole("button", { name: "Confirm, save and lock" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save and Lock" }));
   expect(api.saveFloorPlanPlacements).not.toHaveBeenCalled();
-  await waitFor(() => expect(screen.getByRole("button", { name: "Confirm, save and lock" })).toBeEnabled());
-  fireEvent.click(screen.getByRole("button", { name: "Confirm, save and lock" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save and Lock" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Save and Lock" }));
   await screen.findByTitle("Unlock item");
   expect(api.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith("t", "s", "p", [{
     ...sourcePlacement, x: 50, y: 50, locked: true, alignmentConfirmed: true,
@@ -161,13 +220,13 @@ it("picks a new item on the verified source and persists visual settings before 
   fireEvent.click(image, { clientX: 130, clientY: 80 });
   fireEvent.click(screen.getByRole("button", { name: "Placement settings for HVAC-MSR" }));
   fireEvent.change(screen.getByLabelText("Rotation (°)"), { target: { value: "360" } });
-  fireEvent.click(screen.getByRole("button", { name: "Confirm, save and lock" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save and Lock" }));
   expect(screen.getByRole("alert")).toHaveTextContent("Enter rotation");
   expect(api.saveFloorPlanPlacements).not.toHaveBeenCalled();
   fireEvent.change(screen.getByLabelText("Rotation (°)"), { target: { value: "90" } });
   fireEvent.change(screen.getByLabelText("Mounting elevation (m)"), { target: { value: "2.25" } });
-  await waitFor(() => expect(screen.getByRole("button", { name: "Confirm, save and lock" })).toBeEnabled());
-  fireEvent.click(screen.getByRole("button", { name: "Confirm, save and lock" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save and Lock" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Save and Lock" }));
   await waitFor(() => expect(api.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith("t", "s", "p", [{
     ...sourcePlacement, x: 30, y: 20, locked: true, alignmentConfirmed: true, rotationDegrees: 90, mountingElevationMeters: 2.25,
   }]));
@@ -195,7 +254,7 @@ it("shows one primary plan and guides a locked legacy placement through unlock, 
   fireEvent.click(image, { clientX: 210, clientY: 170 });
   expect(api.saveFloorPlanPlacements).toHaveBeenCalledTimes(1);
 
-  const saveAndLock = screen.getByRole("button", { name: "Confirm, save and lock" });
+  const saveAndLock = screen.getByRole("button", { name: "Save and Lock" });
   vi.mocked(window.confirm).mockReturnValueOnce(false);
   fireEvent.click(saveAndLock);
   expect(api.saveFloorPlanPlacements).toHaveBeenCalledTimes(1);
@@ -225,7 +284,7 @@ it("reconciles a lost stale unlock response and realigns under the same identity
   expect(api.unlockStaleFloorPlanPlacement).toHaveBeenCalledExactlyOnceWith("t", "s", "p", "h1", "HVAC");
   expect(api.saveFloorPlanPlacements).not.toHaveBeenCalled();
   fireEvent.click(image, { clientX: 210, clientY: 170 });
-  fireEvent.click(screen.getByRole("button", { name: "Confirm and save" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(api.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith("t", "s", "p", [{
     ...sourcePlacement, x: 50, y: 50, alignmentConfirmed: true,
   }]));
@@ -253,7 +312,7 @@ it("writes an explicit clear and preserves an omitted attribute after refresh", 
   fireEvent.click(screen.getByRole("button", { name: "Placement settings for HVAC-MSR" }));
   expect(screen.getByLabelText("Rotation (°)")).toHaveValue(135);
   fireEvent.change(screen.getByLabelText("Rotation (°)"), { target: { value: "" } });
-  fireEvent.click(screen.getByRole("button", { name: "Confirm and save" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(screen.queryByText("Unsaved position")).not.toBeInTheDocument());
   expect(api.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith("t", "s", "p", [{ ...sourcePlacement, rotationDegrees: null }]);
   cleanup();
@@ -287,7 +346,7 @@ it("keeps the persisted position and lock on a failed save, then replays only af
   const wrapper = image.parentElement!;
   const marker = canvasMarker(screen.getByRole("button", { name: "HVAC-MSR" }));
   drag(marker, wrapper, 210, 170);
-  fireEvent.click(screen.getByRole("button", { name: "Confirm, save and lock" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save and Lock" }));
   const alert = await screen.findByRole("alert");
   expect(alert).toHaveTextContent("Failed to save floor plan placement");
   expect(image).toBeVisible();
