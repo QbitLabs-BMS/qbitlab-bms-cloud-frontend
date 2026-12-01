@@ -1,3 +1,5 @@
+import { useLayoutEffect, useRef } from "react";
+import { Box3, Group, Matrix4, Mesh, Object3D, Vector3 } from "three";
 import { Html } from "@react-three/drei";
 import type { EquipmentSubtype } from "@/utils/hvacEquipment";
 import type { ProjectedEquipment } from "./equipmentPlacement";
@@ -110,17 +112,53 @@ function EquipmentHousing({ subtype }: { subtype: EquipmentSubtype }) {
   }
 }
 
+const housingBounds = new Map<EquipmentSubtype, Box3>();
+
+function measureHousing(group: Group) {
+  const bounds = new Box3();
+  const box = new Box3();
+  function visit(object: Object3D, parent: Matrix4) {
+    object.updateMatrix();
+    const matrix = new Matrix4().multiplyMatrices(parent, object.matrix);
+    if (object instanceof Mesh) {
+      object.geometry.computeBoundingBox();
+      if (object.geometry.boundingBox) bounds.union(box.copy(object.geometry.boundingBox).applyMatrix4(matrix));
+    }
+    object.children.forEach((child) => visit(child, matrix));
+  }
+  group.children.forEach((child) => visit(child, new Matrix4()));
+  return bounds;
+}
+
+function FittedHousing({ subtype }: { subtype: EquipmentSubtype }) {
+  const housing = useRef<Group>(null);
+  useLayoutEffect(() => {
+    const group = housing.current;
+    if (!group) return;
+    let bounds = housingBounds.get(subtype);
+    if (!bounds) {
+      bounds = measureHousing(group);
+      housingBounds.set(subtype, bounds);
+    }
+    const size = bounds.getSize(new Vector3());
+    const center = bounds.getCenter(new Vector3());
+    group.scale.set(1 / size.x, 1 / size.y, 1 / size.z);
+    group.position.set(-center.x / size.x, -bounds.min.y / size.y, -center.z / size.z);
+    group.updateMatrix();
+  }, [subtype]);
+  return <group ref={housing}><EquipmentHousing subtype={subtype} /></group>;
+}
+
 export default function EquipmentModel({ item, selected, onSelect }: {
   item: ProjectedEquipment;
   selected: boolean;
   onSelect: () => void;
 }) {
   return (
-    <group position={item.position} rotation-y={item.rotationY}
+    <group name={`equipment:${item.id}`} position={item.position} rotation-y={item.rotationY}
       onClick={(event) => { event.stopPropagation(); if (event.delta < 5) onSelect(); }}>
       <group scale={item.size}>
-        <EquipmentHousing subtype={item.subtype} />
-        {selected && <Panel at={[0, 0.01, 0]} size={[1.1, 0.02, 1.1]} color={accent} />}
+        <FittedHousing subtype={item.subtype} />
       </group>
       {selected && <Html position={[0, item.size[1] + 0.12, 0]} center style={{ pointerEvents: "none" }}>
         <span className="whitespace-nowrap rounded-md bg-slate-950/90 px-2 py-1 text-xs text-white">{item.name}</span>

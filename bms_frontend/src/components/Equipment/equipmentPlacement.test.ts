@@ -63,3 +63,37 @@ describe("equipment placement projection", () => {
     expect(projected.rotationY).toBeCloseTo(-75 * Math.PI / 180);
   });
 });
+
+it("rejects mounts that overhang the wall, cross a junction, or collide with an opening", () => {
+  const geometry = {
+    ...model.geometry,
+    walls: [
+      { id: "left", start: [100, 220], end: [320, 220], thicknessPx: 10 },
+      { id: "right", start: [380, 220], end: [650, 220], thicknessPx: 10 },
+      { id: "tee", start: [220, 220], end: [220, 310], thicknessPx: 12 },
+      { id: "overlap", start: [300, 222], end: [450, 222], thicknessPx: 10 },
+    ],
+    windows: [{ id: "window", start: [320, 220], end: [380, 220], widthPx: 60, wallRefs: ["left", "right"] }],
+  };
+  const published = decodeFloorPlanDraft({ ...model, geometry });
+  const left = published.geometry.walls[0];
+  const at = { ...placement, x: 27.5, y: 44 };
+  expect(snapToWall(at, published, left, 1, [0.9, 0.4, 0.6])).toBeUndefined();
+  expect(snapToWall(at, published, left, -1, [0.9, 0.4, 0.6])).toBeDefined();
+  expect(snapToWall(at, published, left, -1, [5, 0.4, 0.6])).toBeUndefined();
+  expect(snapToWall({ ...at, mountingElevationMeters: 2.85 }, published, left, -1, [0.9, 0.4, 0.6])).toBeUndefined();
+  const fragment = published.geometry.walls[3];
+  expect(snapToWall({ ...at, x: 43.75 }, published, fragment, 1, [0.9, 0.4, 0.6])).toBeUndefined();
+});
+
+it("uses scene ceiling height when an elevation is absent and retains a saved elevation", () => {
+  const [defaultMounted, savedMounted] = projectEquipment(model.scene, {
+    placements: [
+      { ...placement, mountingElevationMeters: null },
+      { ...placement, itemId: "saved", mountingMode: "CEILING", mountingElevationMeters: 1.6 },
+    ],
+    hvacs: [{ hvacId: "ac", visualEquipmentSubtype: "CEILING_CASSETTE" }],
+  });
+  expect(defaultMounted.position[1]).toBeCloseTo(2.6);
+  expect(savedMounted.position[1]).toBe(1.6);
+});

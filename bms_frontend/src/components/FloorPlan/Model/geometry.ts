@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { buildFloorMesh, buildWallMesh, type WallMesh } from "./sceneMesh";
 
 export type PlanPoint = readonly [x: number, z: number];
 
@@ -11,6 +12,7 @@ export type ModelBox = {
   position: [x: number, y: number, z: number];
   size: [width: number, height: number, depth: number];
   rotationY: number;
+  wallId?: string;
 };
 
 export type BuildingScene = {
@@ -28,6 +30,11 @@ export type BuildingScene = {
   worldUnitsPerSourcePixel: number;
   estimatedScale: boolean;
   reviewRequired: boolean;
+  ceilingHeight?: number;
+  wallMesh?: WallMesh;
+  floorMesh?: ReturnType<typeof buildFloorMesh>;
+  issues?: readonly string[];
+  invalidElementIds?: readonly string[];
 };
 
 type Segment = {
@@ -41,6 +48,8 @@ type PlanWall = Segment & {
 };
 
 type PlanOpening = Segment & {
+  id?: string;
+  widthPx?: number;
   kind: "door" | "window";
   wallIds: readonly string[];
 };
@@ -76,6 +85,7 @@ const surfaceSchema = z.looseObject({
   polygon: z.array(pointSchema).min(3).max(1000),
   ...flags,
 });
+const roomSchema = surfaceSchema.extend({ id: idSchema });
 const wallSchema = z.looseObject({
   id: idSchema,
   start: pointSchema,
@@ -113,7 +123,7 @@ const geometrySchema = z.looseObject({
   buildingBoundary: surfaceSchema,
   suitability: z.looseObject(flags).optional(),
   walls: z.array(wallSchema).min(1).max(2000),
-  rooms: z.array(surfaceSchema.extend({ id: idSchema })).min(1).max(500),
+  rooms: z.array(roomSchema).min(1).max(500),
   doors: z.array(openingSchema).max(1000),
   windows: z.array(openingSchema).max(1000),
   reviewConfirmed: z.boolean().optional(),
@@ -127,7 +137,7 @@ const envelopeSchema = z.object({
 });
 
 export type GeometryDocument = z.infer<typeof geometrySchema>;
-export type FloorPlanDraft = z.infer<typeof envelopeSchema> & { scene: BuildingScene };
+export type FloorPlanDraft = z.infer<typeof envelopeSchema> & { scene: BuildingScene; geometryReadOnly?: boolean };
 export type SourcePoint = z.infer<typeof pointSchema>;
 type GeometryWall = GeometryDocument["walls"][number];
 export type OpeningLayer = "doors" | "windows";
@@ -183,54 +193,71 @@ export function reopenGeometryReview(previous: GeometryDocument, next: GeometryD
 
 export class InvalidModelGeometryError extends Error {}
 
+const renderingEnvelopeSchema = envelopeSchema.extend({
+  geometry: geometrySchema.extend({
+    buildingBoundary: z.unknown(),
+    walls: z.array(z.unknown()).min(1).max(2000),
+    rooms: z.array(z.unknown()).min(1).max(500),
+    doors: z.array(z.unknown()).max(1000),
+    windows: z.array(z.unknown()).max(1000),
+  }),
+});
+
 export function decodeFloorPlanDraft(payload: unknown, expectedSourceRevision?: number): FloorPlanDraft {
-  const parsed = envelopeSchema.safeParse(payload);
+  const parsed = renderingEnvelopeSchema.safeParse(payload);
   if (!parsed.success) fail();
   const { geometry, sourceRevision, sourceSha256 } = parsed.data;
   if (geometry.source.revision !== sourceRevision || geometry.source.sha256.toLowerCase() !== sourceSha256.toLowerCase() ||
       (expectedSourceRevision !== undefined && expectedSourceRevision !== sourceRevision)) fail();
-  return { ...parsed.data, scene: buildGeometryScene(geometry) };
+
+  const invalid: string[] = [];
+  function readElement<T>(schema: z.ZodType<T>, element: unknown, label: string): T | undefined {
+    const result = schema.safeParse(element);
+    if (result.success) return result.data;
+    const id = typeof element === "object" && element && "id" in element && typeof element.id === "string"
+      ? element.id : label;
+    invalid.push(id);
+  }
+
+  const boundary = readElement(surfaceSchema, geometry.buildingBoundary, "boundary");
+  const document: GeometryDocument = {
+    ...geometry,
+    buildingBoundary: boundary ?? { polygon: [], uncertain: true },
+    walls: geometry.walls.flatMap((item, index) => readElement(wallSchema, item, `wall ${index + 1}`) ?? []),
+    rooms: geometry.rooms.flatMap((item, index) => readElement(roomSchema, item, `room ${index + 1}`) ?? []),
+    doors: geometry.doors.flatMap((item, index) => readElement(openingSchema, item, `door ${index + 1}`) ?? []),
+    windows: geometry.windows.flatMap((item, index) => readElement(openingSchema, item, `window ${index + 1}`) ?? []),
+  };
+  const scene = renderGeometry(document, true, invalid);
+  return { ...parsed.data, geometry: document, scene, geometryReadOnly: invalid.length > 0 };
 }
 
 export function decodeBuildingModel(payload: unknown, expectedSourceRevision?: number): BuildingScene {
   return decodeFloorPlanDraft(payload, expectedSourceRevision).scene;
 }
 
-export function buildGeometryScene(document: GeometryDocument): BuildingScene {
+export function buildGeometryScene(document: GeometryDocument, tolerant = false): BuildingScene {
   const parsed = geometrySchema.safeParse(document);
   if (!parsed.success) fail();
-  const geometry = parsed.data;
+  return renderGeometry(parsed.data, tolerant);
+}
+
+function renderGeometry(geometry: GeometryDocument, tolerant: boolean, invalid: readonly string[] = []): BuildingScene {
   const { source, scale, buildingBoundary, walls, rooms, doors, windows } = geometry;
   if ((scale.calibrated === true) !== (scale.metersPerPixel !== null)) fail();
-
-  const segmentKeys = new Set<string>();
-  const wallIds = new Set<string>();
-  for (const wall of walls) {
-    const key = [wall.start.join(","), wall.end.join(",")].sort().join("/");
-    if (segmentKeys.has(key) || wallIds.has(wall.id) || lengthOf(wall) < 1) fail();
-    segmentKeys.add(key);
-    wallIds.add(wall.id);
-  }
-
-  const openings = [
-    ...doors.map((door) => ({ ...door, kind: "door" as const })),
-    ...windows.map((window) => ({ ...window, kind: "window" as const })),
-  ];
-  for (const opening of openings) {
-    if (lengthOf(opening) < 1 || Math.abs(opening.widthPx - lengthOf(opening)) > OPENING_TOLERANCE_PX) fail();
-  }
-
   const scene = buildScene({
     widthPixels: source.width,
     heightPixels: source.height,
     metersPerPixel: scale.metersPerPixel,
     wallHeightMeters: geometry.wallHeightMeters,
-    floor: { id: "boundary", outline: buildingBoundary.polygon },
+    floor: buildingBoundary.polygon.length === 0 ? null : { id: "boundary", outline: buildingBoundary.polygon },
     rooms: rooms.map(({ id, polygon }) => ({ id, outline: polygon })),
     walls: walls.map(({ id, start, end, thicknessPx }) => ({ id, start, end, thicknessPixels: thicknessPx })),
-    openings: openings.map(({ kind, start, end, wallRefs }) => ({ kind, start, end, wallIds: wallRefs })),
+    openings: [...doors.map((door) => ({ ...door, kind: "door" as const })),
+      ...windows.map((window) => ({ ...window, kind: "window" as const }))]
+      .map(({ id, widthPx, kind, start, end, wallRefs }) => ({ id, widthPx, kind, start, end, wallIds: wallRefs })),
     reviewRequired: !isModelReviewed(geometry),
-  });
+  }, tolerant, invalid);
   return { ...scene, source };
 }
 
@@ -337,7 +364,7 @@ export function snapWallPoint(walls: readonly GeometryWall[], point: SourcePoint
   return guide;
 }
 
-function cutsOpening(wall: GeometryWall, opening: Segment) {
+function cutsOpening(wall: Segment, opening: Segment) {
   const length = lengthOf(opening);
   if (length < 1) return false;
   const hit = segmentIntersection(opening, wall);
@@ -553,70 +580,133 @@ function fail(): never {
   throw new InvalidModelGeometryError("This model contains invalid or excessive geometry.");
 }
 
-function validatePlan(plan: BuildingPlan) {
+function alignedWithOpening(wall: PlanWall, opening: PlanOpening, tolerance: number) {
+  const length = lengthOf(wall);
+  const start = measureFrom(wall, opening.start, length);
+  const end = measureFrom(wall, opening.end, length);
+  return Math.abs(start.along - end.along) / lengthOf(opening) >= Math.cos(5 * Math.PI / 180) &&
+    Math.max(start.offset, end.offset) <= tolerance;
+}
+
+function nearWallEnd(point: PlanPoint, wall: PlanWall) {
+  return [wall.start, wall.end].some((endpoint) => sourceDistance(point, endpoint) <= OPENING_TOLERANCE_PX);
+}
+
+function validPlanElements(plan: BuildingPlan, invalid: Set<string>) {
   const { widthPixels, heightPixels, metersPerPixel, wallHeightMeters, floor, rooms, walls, openings } = plan;
   if (
     !Number.isSafeInteger(widthPixels) || widthPixels < 1 || widthPixels > 5000 ||
     !Number.isSafeInteger(heightPixels) || heightPixels < 1 || heightPixels > 5000 ||
     (metersPerPixel !== null && (!Number.isFinite(metersPerPixel) || metersPerPixel <= 0 || metersPerPixel > 10)) ||
     !Number.isFinite(wallHeightMeters) || wallHeightMeters < 1 || wallHeightMeters > 10 ||
-    walls.length < 1 || walls.length > 2000 || openings.length > 2000 || rooms.length > 500
+    walls.length > 2000 || openings.length > 2000 || rooms.length > 500
   ) fail();
 
   const validPoint = ([x, z]: PlanPoint) =>
     Number.isFinite(x) && Number.isFinite(z) && x >= 0 && z >= 0 && x <= widthPixels && z <= heightPixels;
-  const validSegment = (segment: Segment) =>
-    validPoint(segment.start) && validPoint(segment.end) && lengthOf(segment) > 0;
-
-  const surfaces = floor ? [floor, ...rooms] : rooms;
+  const validSegment = ({ start, end }: Segment) => validPoint(start) && validPoint(end) && sourceDistance(start, end) >= 1;
+  const keep = (id: string, valid: boolean) => {
+    if (!valid) invalid.add(id);
+    return valid;
+  };
   let totalVertices = 0;
-  for (const { outline } of surfaces) {
+  const validSurface = ({ id, outline }: ModelSurface) => {
     totalVertices += outline.length;
-    if (totalVertices > MAX_SURFACE_VERTICES || outline.length < 3 || outline.length > 1000 ||
-        !outline.every(validPoint)) fail();
-
-    let doubleArea = 0;
-    outline.forEach(([x, z], index) => {
-      const [nextX, nextZ] = outline[(index + 1) % outline.length];
-      doubleArea += x * nextZ - z * nextX;
-    });
-    if (Math.abs(doubleArea) <= EPSILON ** 2) fail();
-  }
-
+    if (totalVertices > MAX_SURFACE_VERTICES) fail();
+    return keep(id, outline.length >= 3 && outline.length <= 1000 && outline.every(validPoint) && isSimpleSourcePolygon(outline));
+  };
+  const verifiedFloor = floor && validSurface(floor) ? floor : null;
+  const verifiedRooms = rooms.filter(validSurface);
+  const byId = new Map<string, PlanWall>();
+  const segmentKeys = new Set<string>();
   for (const wall of walls) {
-    if (!validSegment(wall) || !Number.isFinite(wall.thicknessPixels) || wall.thicknessPixels < 1 ||
-        wall.thicknessPixels > 200) fail();
+    const key = [wall.start.join(","), wall.end.join(",")].sort().join("/") + `:${wall.thicknessPixels}`;
+    if (!keep(wall.id, validSegment(wall) && wall.thicknessPixels >= 1 && wall.thicknessPixels <= 200 &&
+        !byId.has(wall.id) && !segmentKeys.has(key))) continue;
+    byId.set(wall.id, wall);
+    segmentKeys.add(key);
   }
+
+  const openingIds = new Set<string>();
+  const verifiedOpenings: PlanOpening[] = [];
   for (const opening of openings) {
-    if (!validSegment(opening) || opening.wallIds.length !== 2 ||
-        new Set(opening.wallIds).size !== opening.wallIds.length) fail();
+    const id = opening.id ?? opening.kind + " " + (openingIds.size + 1);
+    const length = lengthOf(opening);
+    const ids = opening.wallIds;
+    const matchingWalls = ids.length === 2 && ids[0] !== ids[1] && ids.every((wallId, index) => {
+      const wall = byId.get(wallId);
+      return wall && nearWallEnd(index ? opening.end : opening.start, wall) &&
+        alignedWithOpening(wall, opening, Math.min(OPENING_TOLERANCE_PX, wall.thicknessPixels / 2 + 1));
+    });
+    const overlaps = verifiedOpenings.some((other) => {
+      const a = measureFrom(other, opening.start, lengthOf(other));
+      const b = measureFrom(other, opening.end, lengthOf(other));
+      return Math.max(a.offset, b.offset) <= 1 &&
+        Math.min(lengthOf(other), Math.max(a.along, b.along)) - Math.max(0, Math.min(a.along, b.along)) > EPSILON;
+    });
+    if (!keep(id, validSegment(opening) && matchingWalls && !openingIds.has(id) && !overlaps &&
+        (opening.widthPx === undefined || Math.abs(opening.widthPx - length) <= OPENING_TOLERANCE_PX))) continue;
+    openingIds.add(id);
+    verifiedOpenings.push(opening);
   }
+
+  return { ...plan, floor: verifiedFloor, rooms: verifiedRooms, walls: [...byId.values()], openings: verifiedOpenings };
 }
 
-function openingCuts(segments: readonly PlanWall[], opening: PlanOpening, cuts: Map<string, Interval[]>) {
-  for (const wall of segments) {
+function joinRenderWalls(walls: readonly PlanWall[], openings: readonly PlanOpening[], issues: string[]) {
+  const near = 2;
+  const meetsOpening = (point: PlanPoint) =>
+    openings.some((opening) => pointSegmentDistance(point, opening) <= near);
+  const openingEnds = new Map<string, PlanPoint[]>();
+  openings.forEach((opening) => opening.wallIds.forEach((id, index) => {
+    openingEnds.set(id, [...openingEnds.get(id) ?? [], index ? opening.end : opening.start]);
+  }));
+  return walls.map((wall) => {
     const length = lengthOf(wall);
-    const start = measureFrom(wall, opening.start, length);
-    const end = measureFrom(wall, opening.end, length);
-    const tolerance = Math.max(wall.thicknessPixels, OPENING_TOLERANCE_PX);
-
-    // A referenced end can stop at the opening edge, leaving no original wall to cut.
-    const from = Math.min(start.along, end.along);
-    const to = Math.max(start.along, end.along);
-    if (Math.max(start.offset, end.offset) > tolerance) continue;
-
-    const overlap: Interval = [Math.max(0, from), Math.min(length, to)];
-    if (overlap[1] <= overlap[0]) continue;
-    const intervals = cuts.get(wall.id) ?? [];
-    intervals.push(overlap);
-    cuts.set(wall.id, intervals);
-  }
-}
-
-function nearWallEnd(point: PlanPoint, wall: PlanWall) {
-  return [wall.start, wall.end].some(
-    (endpoint) => lengthOf({ start: point, end: endpoint }) <= OPENING_TOLERANCE_PX,
-  );
+    function join(point: PlanPoint, anchor: PlanPoint): PlanPoint {
+      if (openingEnds.get(wall.id)?.some((end) => sourceDistance(point, end) <= OPENING_TOLERANCE_PX) || meetsOpening(point)) return point;
+      const candidates: PlanPoint[] = [];
+      let gap = false;
+      for (const other of walls) {
+        if (wall === other) continue;
+        const otherLength = lengthOf(other);
+        const projection = measureFrom(other, point, otherLength);
+        const distance = sourceDistance(point, pointAlong(other, Math.max(0, Math.min(otherLength, projection.along)), otherLength));
+        if (distance > Math.max(near, Math.min(12, other.thicknessPixels / 2 + near))) continue;
+        const contact = segmentIntersection(wall, other);
+        if (!contact) {
+          // Close a small straight terminal gap without moving the wall laterally.
+          if (projection.offset > EPSILON) continue;
+          const closest = [other.start, other.end].find((end) => sourceDistance(point, end) <= near &&
+            lengthOf({ start: anchor, end }) > length);
+          if (closest) candidates.push([(point[0] + closest[0]) / 2, (point[1] + closest[1]) / 2]);
+          else if (distance > near) gap = true;
+          continue;
+        }
+        const pointT = point === wall.start ? 0 : 1;
+        const fromEnd = Math.abs(contact.a - pointT) * length;
+        const fromOther = Math.max(0, -contact.b, contact.b - 1) * otherLength;
+        if (fromEnd > near || fromOther > near) {
+          if (distance > near && fromEnd <= 12) gap = true;
+          continue;
+        }
+        const intersection = pointAlong(wall, contact.a * length, length);
+        const terminal = Math.min(Math.abs(contact.b), Math.abs(contact.b - 1)) * otherLength <= near;
+        const dot = Math.abs((wall.end[0] - wall.start[0]) * (other.end[0] - other.start[0]) +
+          (wall.end[1] - wall.start[1]) * (other.end[1] - other.start[1])) / (length * otherLength);
+        // At a right-angle terminal corner, fill the outside quadrant with the original wall thicknesses.
+        const extension = terminal && dot <= 0.01 ? other.thicknessPixels / 2 : 0;
+        candidates.push(pointAlong({ start: anchor, end: point }, sourceDistance(anchor, intersection) + extension, length));
+      }
+      if (candidates.length && candidates.every((next) => sourceDistance(next, candidates[0]) <= 0.1)) return candidates[0];
+      if (gap || candidates.length > 1) issues.push(`Review the junction at wall ${wall.id}.`);
+      return point;
+    }
+    const start = join(wall.start, wall.end), end = join(wall.end, wall.start);
+    const rendered = { ...wall, start, end };
+    return lengthOf(rendered) >= 1 && measureFrom(wall, end, length).along > measureFrom(wall, start, length).along
+      ? rendered : wall;
+  });
 }
 
 function horizontalBounds() {
@@ -683,96 +773,136 @@ function trackBounds(surfaces: readonly ModelSurface[], boxes: readonly ModelBox
   };
 }
 
-export function buildScene(plan: BuildingPlan): BuildingScene {
-  validatePlan(plan);
+export function buildScene(sourcePlan: BuildingPlan, tolerant = false, invalidIds: readonly string[] = []): BuildingScene {
+  const invalid = new Set(invalidIds);
+  const plan = validPlanElements(sourcePlan, invalid);
+  if (!tolerant && (invalid.size || plan.walls.length === 0)) fail();
+  if (!plan.floor && plan.rooms.length === 0 && plan.walls.length === 0) fail();
   const wallById = new Map(plan.walls.map((wall) => [wall.id, wall]));
-  if (wallById.size !== plan.walls.length) fail();
   const scale = plan.metersPerPixel ?? previewScale(plan, wallById);
   const wallHeight = plan.wallHeightMeters;
+  const issues: string[] = [];
+  const renderWalls = joinRenderWalls(plan.walls, plan.openings, issues);
 
   const walls: ModelBox[] = [];
   const frames: ModelBox[] = [];
   const glazing: ModelBox[] = [];
-  const cuts = new Map<string, Interval[]>();
+  const cuts = new Map<string, { interval: Interval; bottom: number; top: number }[]>();
   for (const opening of plan.openings) {
     const segments = opening.wallIds.map((id) => wallById.get(id) ?? fail());
-    if (!nearWallEnd(opening.start, segments[0]) || !nearWallEnd(opening.end, segments[1])) fail();
-    openingCuts(segments, opening, cuts);
-
     const length = lengthOf(opening);
-    const thickness = Math.min(...segments.map((wall) => wall.thicknessPixels)) * scale;
+    const depthPixels = Math.min(...segments.map((wall) => wall.thicknessPixels));
+    const thickness = depthPixels * scale;
     const isWindow = opening.kind === "window";
     const bottom = isWindow ? Math.min(PROVISIONAL_OPENING_HEIGHTS.sill, wallHeight * 0.4) : 0;
     const top = isWindow
       ? Math.min(bottom + PROVISIONAL_OPENING_HEIGHTS.window, wallHeight * 0.9)
       : Math.min(PROVISIONAL_OPENING_HEIGHTS.door, wallHeight * 0.95);
-    const width: Interval = [0, length];
-    const addBox = (
-      boxes: ModelBox[], span: Interval, lower: number, upper: number, depth: number,
-    ) => {
+    const affected: { wallId: string; interval: Interval }[] = [];
+    const conflicts: string[] = [];
+    for (const wall of renderWalls) {
+      const wallLength = lengthOf(wall);
+      const a = measureFrom(wall, opening.start, wallLength);
+      const b = measureFrom(wall, opening.end, wallLength);
+      const interval: Interval = [Math.max(0, Math.min(a.along, b.along)), Math.min(wallLength, Math.max(a.along, b.along))];
+      const reference = opening.wallIds.includes(wall.id);
+      const tolerance = reference ? Math.min(OPENING_TOLERANCE_PX, wall.thicknessPixels / 2 + 1)
+        : (wall.thicknessPixels + depthPixels) / 2 - EPSILON;
+      if (alignedWithOpening(wall, opening, tolerance) && interval[1] - interval[0] > EPSILON) {
+        affected.push({ wallId: wall.id, interval });
+      } else if (!reference && cutsOpening(wall, opening)) {
+        conflicts.push(wall.id);
+      }
+    }
+    if (conflicts.length) {
+      issues.push(`Walls ${conflicts.join(", ")} cross opening ${opening.id ?? opening.kind}.`);
+      invalid.add(opening.id ?? opening.kind);
+      continue;
+    }
+    for (const { wallId, interval } of affected) {
+      const cut = { interval, bottom, top };
+      const existing = cuts.get(wallId);
+      if (existing) existing.push(cut);
+      else cuts.set(wallId, [cut]);
+    }
+
+    const addBox = (boxes: ModelBox[], span: Interval, lower: number, upper: number, depth: number) => {
       if (upper - lower > EPSILON && (span[1] - span[0]) * scale > EPSILON) {
         boxes.push(boxAlong(opening, span, length, lower, upper, depth, scale));
       }
     };
-
-    // Add the lintel and sill once across the entire opening, including any gap between wall segments.
-    addBox(walls, width, top, wallHeight, thickness);
-    addBox(walls, width, 0, bottom, thickness);
-
+    addBox(walls, [0, length], top, wallHeight, thickness);
+    addBox(walls, [0, length], 0, bottom, thickness);
     const trimWidth = Math.min(0.045, length * scale / 8, (top - bottom) / 6);
     const inset = trimWidth / scale;
     const interior: Interval = [inset, length - inset];
-    addBox(frames, [0, inset], bottom, top, thickness);
-    addBox(frames, [length - inset, length], bottom, top, thickness);
-    addBox(frames, interior, top - trimWidth, top, thickness);
+    const frameDepth = thickness * 0.97;
+    addBox(frames, [0, inset], bottom, top, frameDepth);
+    addBox(frames, [length - inset, length], bottom, top, frameDepth);
+    addBox(frames, interior, top - trimWidth, top, frameDepth);
     if (isWindow) {
-      addBox(frames, interior, bottom, bottom + trimWidth, thickness);
-      addBox(glazing, interior, bottom + trimWidth, top - trimWidth, Math.min(thickness, 0.018));
+      addBox(frames, interior, bottom, bottom + trimWidth, frameDepth);
+      addBox(glazing, interior, bottom + trimWidth, top - trimWidth, Math.min(frameDepth, 0.018));
     }
   }
 
-  for (const wall of plan.walls) {
+  // Keep original thickness above and below an opening, even when the frame is narrower.
+  for (const wall of renderWalls) {
     const length = lengthOf(wall);
-    const thickness = wall.thicknessPixels * scale;
-    const intervals = (cuts.get(wall.id) ?? []).sort(([a], [b]) => a - b);
-    let cursor = 0;
-    for (const [from, to] of intervals) {
-      if (from > cursor) walls.push(boxAlong(wall, [cursor, from], length, 0, wallHeight, thickness, scale));
-      cursor = Math.max(cursor, to);
+    const wallCuts = cuts.get(wall.id) ?? [];
+    const edges = [...new Set([0, length, ...wallCuts.flatMap(({ interval }) => interval)])].sort((a, b) => a - b);
+    const add = (span: Interval, bottom: number, top: number) => {
+      if (top - bottom > EPSILON) walls.push({
+        ...boxAlong(wall, span, length, bottom, top, wall.thicknessPixels * scale, scale), wallId: wall.id,
+      });
+    };
+    for (let index = 1; index < edges.length; index++) {
+      const span: Interval = [edges[index - 1], edges[index]];
+      if (span[1] - span[0] <= EPSILON) continue;
+      const middle = (span[0] + span[1]) / 2;
+      const active = wallCuts.filter(({ interval }) => interval[0] < middle && interval[1] > middle).sort((a, b) => a.bottom - b.bottom);
+      let cursor = 0;
+      for (const { bottom, top } of active) {
+        add(span, cursor, bottom);
+        cursor = Math.max(cursor, top);
+      }
+      add(span, cursor, wallHeight);
     }
-    if (length > cursor) walls.push(boxAlong(wall, [cursor, length], length, 0, wallHeight, thickness, scale));
   }
-
-  const scaleSurface = (surface: ModelSurface): ModelSurface => ({
-    id: surface.id,
-    outline: surface.outline.map((point) => {
-      const [x, , z] = sourceToWorld(point, 0, scale);
-      return [x, z];
-    }),
-  });
+  if (!tolerant && invalid.size) fail();
+  const scaleSurface = ({ id, outline }: ModelSurface): ModelSurface =>
+    ({ id, outline: outline.map(([x, z]) => [x * scale, z * scale]) });
   const floor = plan.floor ? scaleSurface(plan.floor) : null;
   const rooms = plan.rooms.map(scaleSurface);
-  return {
-    bounds: trackBounds(floor ? [floor, ...rooms] : rooms, [...walls, ...frames, ...glazing]),
-    floor,
-    rooms,
-    walls,
-    frames,
-    glazing,
-    worldUnitsPerSourcePixel: scale,
-    estimatedScale: plan.metersPerPixel === null,
-    reviewRequired: plan.reviewRequired !== false,
-  };
+  try {
+    // Source walls take precedence over synthetic lintels and sills on coincident faces.
+    const ownedFirst = [...walls.filter((wall) => wall.wallId), ...walls.filter((wall) => !wall.wallId)];
+    return {
+      bounds: trackBounds(floor ? [floor, ...rooms] : rooms, [...walls, ...frames, ...glazing]),
+      floor, rooms, walls, frames, glazing,
+      wallMesh: buildWallMesh(ownedFirst),
+      floorMesh: buildFloorMesh(floor, rooms),
+      ceilingHeight: wallHeight,
+      issues: [...new Set(issues)],
+      invalidElementIds: [...invalid],
+      worldUnitsPerSourcePixel: scale,
+      estimatedScale: plan.metersPerPixel === null,
+      reviewRequired: plan.reviewRequired !== false || invalid.size > 0 || issues.length > 0,
+    };
+  } catch (error) {
+    if (error instanceof RangeError) fail();
+    throw error;
+  }
 }
 
 // Edits must keep a simple outline even when the draft service accepts any in-bounds polygon.
-export function isSimpleSourcePolygon(polygon: SourcePoint[]) {
-  const cross = (a: SourcePoint, b: SourcePoint, c: SourcePoint) =>
+export function isSimpleSourcePolygon(polygon: readonly PlanPoint[]) {
+  const cross = (a: PlanPoint, b: PlanPoint, c: PlanPoint) =>
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-  const onSegment = (a: SourcePoint, b: SourcePoint, p: SourcePoint) =>
+  const onSegment = (a: PlanPoint, b: PlanPoint, p: PlanPoint) =>
     p[0] >= Math.min(a[0], b[0]) && p[0] <= Math.max(a[0], b[0]) &&
     p[1] >= Math.min(a[1], b[1]) && p[1] <= Math.max(a[1], b[1]);
-  const intersects = (a: SourcePoint, b: SourcePoint, c: SourcePoint, d: SourcePoint) => {
+  const intersects = (a: PlanPoint, b: PlanPoint, c: PlanPoint, d: PlanPoint) => {
     const abC = cross(a, b, c);
     const abD = cross(a, b, d);
     const cdA = cross(c, d, a);

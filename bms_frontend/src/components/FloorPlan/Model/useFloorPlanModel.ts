@@ -20,6 +20,7 @@ export type FloorPlanModelReader = {
 type ModelRevisions = {
   draft?: FloorPlanDraft;
   published?: FloorPlanDraft;
+  draftProblem?: string;
 };
 
 type ModelState = ModelRevisions & {
@@ -50,12 +51,19 @@ async function optionalRevision(read: Promise<FloorPlanDraft>) {
 export async function readModelRevisions(
   scope: FloorPlanModelScope, status: GenerationStatus, reader: FloorPlanModelReader, signal: AbortSignal,
 ): Promise<ModelRevisions> {
-  const [draft, published] = await Promise.all([
-    reader.getPublishedRevision || status.state === "DRAFT"
+  const [draftResult, published] = await Promise.all([
+    (reader.getPublishedRevision || status.state === "DRAFT"
       ? optionalRevision(reader.getDraft(scope, signal, status.sourceRevision))
-      : undefined,
+      : Promise.resolve(undefined)).then((draft) => ({ draft, error: undefined }), (error: unknown) => ({ draft: undefined, error })),
     reader.getPublishedRevision && optionalRevision(reader.getPublishedRevision(scope, signal, status.sourceRevision)),
   ]);
+  if (draftResult.error) {
+    if (published && draftResult.error instanceof InvalidModelGeometryError) {
+      return { published, draftProblem: "The 3D draft could not be decoded. The published model is still available." };
+    }
+    throw draftResult.error;
+  }
+  const { draft } = draftResult;
   // The draft endpoint can still return an older draft after a newer revision is published.
   return { published, draft: draft && draft.revisionNo > (published?.revisionNo ?? 0) ? draft : undefined };
 }

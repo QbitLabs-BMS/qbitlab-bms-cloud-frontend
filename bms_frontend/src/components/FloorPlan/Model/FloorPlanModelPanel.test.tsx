@@ -10,7 +10,7 @@ import UserViewFloorPlan from "@/components/Buildings/FloorPlans/UserViewFloorPl
 import ViewFloorPlan from "../ViewFloorPlan";
 import FloorPlanModelPanel from "./FloorPlanModelPanel";
 import type RegisteredPlan from "./RegisteredPlan";
-import { decodeFloorPlanDraft, reopenGeometryReview, type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
+import { decodeFloorPlanDraft, InvalidModelGeometryError, reopenGeometryReview, type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
 import { discardDraftCorrections, type FloorPlanModelReader, type ModelAudience } from "./useFloorPlanModel";
 
 const viewedGeometry = vi.hoisted(() => vi.fn());
@@ -791,4 +791,37 @@ it("keeps geometry history across preview and flags wall bindings before and aft
   click("Publish model");
   expect(await screen.findByText("Stale wall references: Office AC.")).toBeVisible();
   expect(screen.getByLabelText("Office AC")).toHaveTextContent(savedPose!);
+});
+
+it("keeps the verified publication available when the draft cannot be decoded", async () => {
+  const reader = {
+    ...createReader(),
+    getPublishedRevision: vi.fn<NonNullable<FloorPlanModelReader["getPublishedRevision"]>>().mockResolvedValue(testDraft),
+    publishDraft: vi.fn(),
+  };
+  reader.getStatus.mockResolvedValue({ state: "DRAFT", recognitionEnabled: true, sourceRevision: 1, canGenerate: false });
+  reader.getDraft.mockRejectedValue(new InvalidModelGeometryError());
+  render(view(reader, "admin"));
+
+  expect(await screen.findByText(/draft could not be decoded/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Published 3D model" }));
+  expect(await screen.findByLabelText("Preview wall height")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Publish model" })).toBeNull();
+  expect(reader.publishDraft).not.toHaveBeenCalled();
+});
+
+it("disables publication for a reviewed draft with invalid rendered elements", async () => {
+  const reader = { ...createReader(), publishDraft: vi.fn() };
+  reader.getStatus.mockResolvedValue({ state: "DRAFT", recognitionEnabled: true, sourceRevision: 1, canGenerate: false });
+  const geometry = reviewedGeometry(testDraft.geometry);
+  reader.getDraft.mockResolvedValue(decodeFloorPlanDraft({
+    ...testDraft, geometry: { ...geometry, rooms: [...geometry.rooms, {
+      id: "bow-tie", polygon: [[1, 1], [10, 10], [10, 1], [1, 10]], uncertain: false, manualReview: false,
+    }] },
+  }));
+  render(view(reader, "admin"));
+  expect(await screen.findByRole("button", { name: "Publish model" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "3D Draft" }));
+  expect(await screen.findByText("Invalid geometry: bow-tie.")).toBeVisible();
+  expect(reader.publishDraft).not.toHaveBeenCalled();
 });

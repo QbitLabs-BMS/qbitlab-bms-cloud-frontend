@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 
 import {
-  dimensionFields, isStaleWall, mountingSide, placementSize, snapToWall,
+  dimensionFields, isStaleWall, mountingSide, placementSize, snapToWall, wallFitMessage, wallMountIssue,
   type MountingSide, type ProjectedEquipment,
 } from "@/components/Equipment/equipmentPlacement";
 import { BmsButton } from "@/components/UI";
@@ -40,12 +40,14 @@ export default function EquipmentPlacementEditor({ item, editing, published, too
   const side = wall ? mountingSide(placement, published, wall) : 1;
   const awaitingWall = placement.mountingMode === "WALL" && !wall;
   const canElevate = placement.mountingMode !== "FLOOR" && placement.mountingMode !== "CEILING";
+  const pendingMountIssue = dirty && wall && wallMountIssue(placement, published, wall, side, size, item.position[1]);
   const canManipulate = !editing.disabled && !placement.locked && !awaitingWall;
 
   function change(next: FloorPlanPlacement, nextSide: MountingSide = side) {
     setNotice("");
     const nextSize = placementSize(next, subtype);
-    if (next.mountingMode === "CEILING") {
+    if (next.mountingMode === "CEILING" || next.mountingMode == null && subtype === "CEILING_CASSETTE" &&
+        (next.mountingElevationMeters == null || nextSize[1] !== size[1])) {
       const elevation = published.geometry.wallHeightMeters - nextSize[1];
       if (elevation < 0) {
         setNotice("Equipment height exceeds the model’s ceiling height.");
@@ -53,14 +55,21 @@ export default function EquipmentPlacementEditor({ item, editing, published, too
       }
       next = { ...next, mountingElevationMeters: elevation };
     }
-    if (next.mountingMode === "WALL" && wall &&
-        (nextSide !== side || nextSize[0] !== size[0] || nextSize[2] !== size[2])) {
-      const snapped = snapToWall(next, published, wall, nextSide, nextSize);
-      if (!snapped) {
-        setNotice("This mounting side or equipment depth places the centre outside the source image.");
+    if (next.mountingMode === "WALL" && wall) {
+      const elevation = next.mountingElevationMeters ?? item.position[1];
+      if (nextSide !== side || nextSize[0] !== size[0] || nextSize[2] !== size[2]) {
+        const snapped = snapToWall(next, published, wall, nextSide, nextSize, elevation);
+        if (!snapped) {
+          setNotice(wallFitMessage);
+          return false;
+        }
+        next = snapped;
+      }
+      const issue = wallMountIssue(next, published, wall, nextSide, nextSize, elevation);
+      if (issue) {
+        setNotice(issue);
         return false;
       }
-      next = snapped;
     }
     editing.onChange(next);
     return true;
@@ -166,15 +175,15 @@ export default function EquipmentPlacementEditor({ item, editing, published, too
         </div>
         {tool === "wall" && placement.mountingMode === "WALL" && <p className="text-xs text-cyan-200">Click a wall surface in the 3D model.</p>}
       </fieldset>
-      {notice && <p role="status" className="text-amber-200">{notice}</p>}
+      {(notice || pendingMountIssue) && <p role="status" className="text-amber-200">{notice || pendingMountIssue}</p>}
       <div className="flex flex-wrap gap-1.5">
         {placement.locked ? (
           <BmsButton type="button" size="sm" disabled={editing.disabled} onClick={() => editing.onUnlock(item.id)}>Unlock</BmsButton>
         ) : (
           <>
-            <BmsButton type="button" size="sm" variant="secondary" disabled={!canManipulate || !dirty}
+            <BmsButton type="button" size="sm" variant="secondary" disabled={!canManipulate || !dirty || !!pendingMountIssue}
               onClick={() => editing.onSave(item.id, false)}>Save</BmsButton>
-            <BmsButton type="button" size="sm" disabled={!canManipulate}
+            <BmsButton type="button" size="sm" disabled={!canManipulate || !!pendingMountIssue}
               onClick={() => editing.onSave(item.id, true)}>Save and Lock</BmsButton>
             <BmsButton type="button" size="sm" variant="secondary" disabled={editing.disabled || !dirty}
               onClick={() => { setNotice(""); onTool("move"); editing.onDiscard(item.id); }}>Discard</BmsButton>

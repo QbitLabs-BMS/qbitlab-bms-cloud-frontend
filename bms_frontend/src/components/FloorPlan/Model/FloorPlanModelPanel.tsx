@@ -28,7 +28,8 @@ class ViewerBoundary extends Component<
   render() {
     return this.state.failed ? (
       <div role="alert" className="space-y-2 rounded-2xl border border-white/10 bg-slate-950 p-4 text-sm text-slate-200">
-        <p>The 3D viewer could not start on this device.</p>
+        <p>The 3D viewer could not load.</p>
+        <BmsButton type="button" onClick={() => this.setState({ failed: false })}>Retry 3D</BmsButton>
         <BmsButton type="button" variant="secondary" onClick={this.props.onReturnToPlan}>
           Return to 2D plan
         </BmsButton>
@@ -104,11 +105,11 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const source = base?.geometry.source;
   const sourceKey = source ? JSON.stringify([imageUrl, source.revision, source.sha256, source.width, source.height, editorCycle]) : undefined;
   const verified = !!sourceKey && verifiedSource === sourceKey;
-  const canEdit = audience === "admin" && !!base && !!imageUrl && !!reader.correctDraft;
+  const canEdit = audience === "admin" && !!base && !base.geometryReadOnly && !!imageUrl && !!reader.correctDraft;
   const workingScene = useMemo(() => {
     if (!working) return undefined;
     try {
-      return buildGeometryScene(working.geometry);
+      return buildGeometryScene(working.geometry, true);
     } catch {
       return undefined;
     }
@@ -141,8 +142,11 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
 
   const previewAvailable = !!draftScene;
   const saveUnconfirmed = !!working?.attemptedGeometry;
-  const canSave = !!working && !saveUnconfirmed && !!workingScene && verified && !model.busy && !model.problem && !hasConflict;
-  const canPublish = !!model.draft && isModelReviewed(model.draft.geometry) && !working &&
+  const workingValid = !!workingScene && !workingScene.invalidElementIds?.length;
+  const canSave = !!working && canEdit && !saveUnconfirmed && workingValid && verified && !model.busy &&
+    !model.problem && !model.draftProblem && !hasConflict;
+  const canPublish = !!model.draft && !model.draft.geometryReadOnly && !model.draft.scene.invalidElementIds?.length &&
+    isModelReviewed(model.draft.geometry) && !working &&
     !model.busy && !model.problem && !publicationConflict;
 
   useEffect(() => {
@@ -265,6 +269,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
       const status = await reader.getStatus(scope, requestSignal(controller));
       const revisions = await readModelRevisions(scope, status, reader, requestSignal(controller));
       if (controller.signal.aborted) return;
+      if (revisions.draftProblem) throw new Error(revisions.draftProblem);
       if (working.attemptedGeometry) {
         const { draft, published } = revisions;
         const current = draft ?? published;
@@ -384,6 +389,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           )}
           {unalignedCount !== undefined && <p>Unaligned equipment: {unalignedCount}</p>}
           {model.problem && <p className="text-amber-200">{model.problem}</p>}
+          {model.draftProblem && <p className="text-amber-200">{model.draftProblem}</p>}
           {audience === "admin" && <p>Published revision {model.published?.revisionNo ?? "—"} · Draft revision {model.draft?.revisionNo ?? "—"}</p>}
           {working && <p>Unsaved geometry corrections for model revision {working.base.revisionNo}.</p>}
           {!!wallBindings?.current && (
@@ -422,9 +428,9 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           {saveUnconfirmed && !conflict && (
             <p className="text-sm text-slate-300">Check the current server revision to resume editing or retry the save.</p>
           )}
-          {working && !workingScene && (
+          {working && !workingValid && (
             <p role="alert" className="text-sm text-amber-200">
-              Fix invalid dimensions, duplicate walls or opening endpoints and references before previewing or saving.
+              Correct invalid geometry before saving. {workingScene?.invalidElementIds?.join(", ")}
             </p>
           )}
           <div className="flex flex-wrap gap-2">
@@ -469,6 +475,8 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
               (item.widthMeters == null || item.heightMeters == null || item.depthMeters == null)) && <li>Equipment without custom dimensions uses subtype estimates.</li>}
             {!!staleWallEquipment?.length && <li>Stale wall references: {staleWallEquipment.map((item) => item.itemName).join(", ")}.</li>}
             {scene.reviewRequired && <li>Manual review required.</li>}
+            {!!scene.invalidElementIds?.length && <li>Invalid geometry: {scene.invalidElementIds.join(", ")}.</li>}
+            {scene.issues?.map((issue) => <li key={issue}>{issue}</li>)}
             <li>{scene.estimatedScale ? "Uncalibrated scale. Estimated preview proportions." : "Calibrated plan scale."}</li>
             {(scene.frames.length > 0 || scene.glazing.length > 0) && (
               scene.estimatedScale ? <li>Opening heights are estimated.</li> : (
@@ -479,7 +487,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
               )
             )}
           </ul>
-          <ViewerBoundary key={view} onReturnToPlan={() => setSelectedView(working ? "editor" : "plan")}>
+          <ViewerBoundary onReturnToPlan={() => setSelectedView(working ? "editor" : "plan")}>
             <Suspense fallback={<p role="status" className="p-4 text-slate-300">Loading 3D viewer…</p>}>
               <BuildingModelViewer scene={scene} equipment={displayedEquipment}
                 editing={editing} published={model.published}

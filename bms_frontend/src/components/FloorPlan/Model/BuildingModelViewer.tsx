@@ -1,13 +1,14 @@
 import EquipmentDetails from "@/components/Equipment/EquipmentDetails";
 import EquipmentModel from "@/components/Equipment/EquipmentModel";
 import {
-  isStaleWall, mountingSide, normalizedDegrees, projectEquipment, snapToWall, wallUnderPoint, worldToPlacement,
+  isStaleWall, mountingSide, normalizedDegrees, projectEquipment, snapToWall, wallFitMessage, wallMountIssue, worldToPlacement,
   type EquipmentLayer, type ProjectedEquipment,
 } from "@/components/Equipment/equipmentPlacement";
 import { OrbitControls, TransformControls } from "@react-three/drei";
-import { Canvas, useThree, type ThreeEvent } from "@react-three/fiber";
+import { createRoot, events, extend, useFrame, useThree, type RootStore, type ThreeEvent } from "@react-three/fiber";
 import { Box, Layers, Maximize, Minimize, RotateCcw, Square } from "lucide-react";
 import {
+  Component,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -15,13 +16,22 @@ import {
   useRef,
   useState,
   type ComponentRef,
+  type ReactNode,
 } from "react";
-import { Object3D, PerspectiveCamera, Shape, Vector3, type Group, type InstancedMesh } from "three";
+import * as THREE from "three";
+import { Box3, Object3D, PerspectiveCamera, Vector3, WebGLRenderer, type Group, type InstancedMesh } from "three";
 
 import { BmsButton } from "@/components/UI";
 import type { FloorPlanPlacement } from "../types/floorplan.types";
 import EquipmentPlacementEditor, { type EquipmentEditing, type EquipmentTool } from "./EquipmentPlacementEditor";
-import type { BuildingScene, FloorPlanDraft, ModelBox, ModelSurface } from "./geometry";
+import type { BuildingScene, FloorPlanDraft, ModelBox } from "./geometry";
+
+extend({
+  BoxGeometry: THREE.BoxGeometry, Color: THREE.Color, CylinderGeometry: THREE.CylinderGeometry,
+  DirectionalLight: THREE.DirectionalLight, Group: THREE.Group, HemisphereLight: THREE.HemisphereLight,
+  InstancedMesh: THREE.InstancedMesh, Mesh: THREE.Mesh, MeshStandardMaterial: THREE.MeshStandardMaterial,
+  PlaneGeometry: THREE.PlaneGeometry, ShaderMaterial: THREE.ShaderMaterial,
+});
 
 type CameraView = "top" | "isometric";
 type CameraPreset = { view: CameraView };
@@ -75,83 +85,219 @@ function ModelBoxes({
   );
 }
 
-function Surface({ surface, elevation, color }: {
-  surface: ModelSurface;
-  elevation: number;
+function SceneMesh({ positions, color, roughness = 0.8, opacity = 1, renderOrder = 0, onClick }: {
+  positions: readonly number[];
   color: string;
+  roughness?: number;
+  opacity?: number;
+  renderOrder?: number;
+  onClick?: (event: ThreeEvent<MouseEvent>) => void;
 }) {
-  const shape = useMemo(() => {
-    const result = new Shape();
-    surface.outline.forEach(([x, z], index) => {
-      if (index === 0) result.moveTo(x, -z);
-      else result.lineTo(x, -z);
-    });
-    result.closePath();
+  const geometry = useMemo(() => {
+    const result = new THREE.BufferGeometry();
+    result.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    result.computeVertexNormals();
     return result;
-  }, [surface]);
-
+  }, [positions]);
+  // The geometry is supplied as a primitive and owned by this component.
+  useEffect(() => () => geometry.dispose(), [geometry]);
   return (
-    <mesh rotation-x={-Math.PI / 2} position-y={elevation}>
-      <shapeGeometry args={[shape]} />
-      <meshStandardMaterial color={color} roughness={0.92} />
+    <mesh renderOrder={renderOrder} onClick={onClick}>
+      <primitive object={geometry} attach="geometry" />
+      {/* Three compiles separate shaders for opaque and transparent materials. */}
+      <meshStandardMaterial key={opacity < 1 ? "transparent" : "opaque"}
+        color={color} roughness={roughness} opacity={opacity} transparent={opacity < 1}
+        depthWrite={opacity === 1} />
     </mesh>
   );
 }
 
-function CameraNavigation({ bounds, preset }: {
-  bounds: BuildingScene["bounds"];
+function visibleBounds(scene: BuildingScene, equipment: readonly ProjectedEquipment[]) {
+  const bounds = new Box3();
+  function include(positions: readonly number[]) {
+    for (let index = 0; index < positions.length; index += 3) {
+      point.fromArray(positions, index);
+      bounds.expandByPoint(point);
+    }
+  }
+  const point = new Vector3();
+  if (scene.wallMesh) include(scene.wallMesh.positions);
+  scene.floorMesh?.forEach(({ positions }) => include(positions));
+  for (const box of [...scene.frames, ...scene.glazing, ...equipment.map((item) => ({
+    ...item, position: [item.position[0], item.position[1] + item.size[1] / 2, item.position[2]] as ModelBox["position"],
+  }))]) {
+    const [x, y, z] = box.position, [width, height, depth] = box.size;
+    const cos = Math.abs(Math.cos(box.rotationY)), sin = Math.abs(Math.sin(box.rotationY));
+    const dx = (cos * width + sin * depth) / 2, dz = (sin * width + cos * depth) / 2;
+    bounds.expandByPoint(point.set(x - dx, y - height / 2, z - dz));
+    bounds.expandByPoint(point.set(x + dx, y + height / 2, z + dz));
+  }
+  return bounds.isEmpty() ? new THREE.Sphere(new Vector3(...scene.bounds.center), scene.bounds.radius)
+    : bounds.getBoundingSphere(new THREE.Sphere());
+}
+
+function CameraNavigation({ bounds, preset, scene }: {
+  bounds: THREE.Sphere;
   preset: CameraPreset;
+  scene: BuildingScene;
 }) {
   const controls = useRef<ComponentRef<typeof OrbitControls>>(null);
+  const fit = useRef<{ scene: BuildingScene; preset: CameraPreset } | null>(null);
   const viewportWidth = useThree((state) => state.size.width);
   const viewportHeight = useThree((state) => state.size.height);
   const invalidate = useThree((state) => state.invalidate);
-  const fitAspect = viewportWidth > 0 && viewportHeight > 0
-    ? Math.min(1, viewportWidth / viewportHeight)
-    : 0;
+
+  const updateClipping = useCallback(() => {
+    const camera = controls.current?.object;
+    if (!(camera instanceof PerspectiveCamera)) return;
+    const radius = Math.max(0.01, bounds.radius);
+    const direction = camera.getWorldDirection(new Vector3());
+    const distance = direction.dot(new Vector3().subVectors(bounds.center, camera.position));
+    camera.near = Math.max(radius / 10_000, (distance - radius) * 0.25);
+    camera.far = Math.max(radius * 4, distance + radius * 2);
+    camera.updateProjectionMatrix();
+  }, [bounds]);
 
   useLayoutEffect(() => {
     const orbit = controls.current;
     const camera = orbit?.object;
-    if (!orbit || !(camera instanceof PerspectiveCamera) || fitAspect === 0) return;
+    if (!orbit || !(camera instanceof PerspectiveCamera) || !viewportWidth || !viewportHeight) return;
+    if (fit.current?.scene === scene && fit.current?.preset === preset) {
+      updateClipping();
+      invalidate();
+      return;
+    }
+    fit.current = { scene, preset };
+    const halfFov = Math.atan(Math.tan(camera.fov * Math.PI / 360) * Math.min(1, viewportWidth / viewportHeight));
+    const distance = 1.12 * Math.max(0.01, bounds.radius) / Math.sin(halfFov);
+    const direction = preset.view === "top" ? new Vector3(0, 1, 0.001) : new Vector3(1, 1, 1);
 
-    const verticalHalfFov = camera.fov * Math.PI / 360;
-    const halfFov = Math.atan(Math.tan(verticalHalfFov) * fitAspect);
-    const distance = 1.16 * bounds.radius / Math.sin(halfFov);
-    const direction = preset.view === "top"
-      ? new Vector3(0, 1, 0.001)
-      : new Vector3(1, 1, 1);
-
-    orbit.target.set(...bounds.center);
+    orbit.target.copy(bounds.center);
     camera.position.copy(orbit.target).add(direction.normalize().multiplyScalar(distance));
-    camera.near = bounds.radius / 1000;
-    camera.far = distance * 6;
-    camera.updateProjectionMatrix();
-    orbit.minDistance = bounds.radius / 12;
-    orbit.maxDistance = distance * 3;
+    orbit.minDistance = Math.max(bounds.radius / 100, 0.001);
+    orbit.maxDistance = distance * 6;
     orbit.update();
+    updateClipping();
     invalidate();
-  }, [bounds, fitAspect, invalidate, preset]);
+  }, [bounds, invalidate, preset, scene, updateClipping, viewportWidth, viewportHeight]);
 
-  return (
-    <OrbitControls
-      ref={controls}
-      makeDefault
-      enableDamping={false}
-      screenSpacePanning
-      minPolarAngle={0.001}
-      maxPolarAngle={Math.PI / 2 - 0.025}
-    />
-  );
+  return <OrbitControls ref={controls} makeDefault enableDamping={false} screenSpacePanning
+    onChange={updateClipping} minPolarAngle={0.001} maxPolarAngle={Math.PI / 2 - 0.025} />;
 }
 
-function ContextLoss({ onLoss }: { onLoss: () => void }) {
-  const canvas = useThree((state) => state.gl.domElement);
-  useEffect(() => {
-    canvas.addEventListener("webglcontextlost", onLoss);
-    return () => canvas.removeEventListener("webglcontextlost", onLoss);
-  }, [canvas, onLoss]);
+type GraphicsFailure = "initialization" | "scene" | "context";
+
+class SceneBoundary extends Component<{ onFailure: () => void; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch() { this.props.onFailure(); }
+  render() { return this.state.failed ? null : this.props.children; }
+}
+
+function DrawScene({ onFailure }: { onFailure: (reason: GraphicsFailure) => void }) {
+  const failed = useRef(false);
+  useFrame(({ gl, scene, camera }) => {
+    if (failed.current) return;
+    try {
+      if (gl.getContext().isContextLost()) {
+        failed.current = true;
+        onFailure("context");
+      } else gl.render(scene, camera);
+    } catch {
+      failed.current = true;
+      onFailure("scene");
+    }
+  }, 1);
   return null;
+}
+
+function SceneCanvas({ children, onFailure }: { children: ReactNode; onFailure: (reason: GraphicsFailure) => void }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const container = useRef<HTMLDivElement>(null);
+  const redraw = useRef<() => void>(undefined);
+  const content = useRef(children);
+  useLayoutEffect(() => {
+    content.current = children;
+    redraw.current?.();
+  }, [children]);
+
+  useEffect(() => {
+    const element = canvas.current, host = container.current;
+    if (!element || !host) return;
+
+    let disposed = false;
+    let failed = false;
+    let renderer: WebGLRenderer | undefined;
+    let root: ReturnType<typeof createRoot<HTMLCanvasElement>> | undefined;
+    let store: RootStore | undefined;
+    function fail(reason: GraphicsFailure) {
+      if (disposed || failed) return;
+      failed = true;
+      onFailure(reason);
+    }
+    const onContextLost = (event: Event) => {
+      event.preventDefault();
+      fail("context");
+    };
+    element.addEventListener("webglcontextlost", onContextLost);
+
+    const size = () => {
+      const { width, height, top, left } = host.getBoundingClientRect();
+      return { width, height, top, left };
+    };
+    function resize() {
+      const { width, height, top, left } = size();
+      if (width > 0 && height > 0) store?.getState().setSize(width, height, top, left);
+    }
+
+    async function initialize() {
+      if (disposed || root || failed || !element || size().width <= 0 || size().height <= 0) return;
+      try {
+        const context = element.getContext("webgl2", { antialias: true, alpha: true, powerPreference: "high-performance" });
+        if (!context) {
+          fail("initialization");
+          return;
+        }
+        renderer = new WebGLRenderer({ canvas: element, context, antialias: true, alpha: true, powerPreference: "high-performance" });
+        root = createRoot(element);
+        await root.configure({ gl: renderer, events, size: size(), frameloop: "demand", dpr: [1, 1.5], camera: { fov: 42 } });
+      } catch {
+        fail("initialization");
+        return;
+      }
+      if (disposed || failed) return;
+      const configured = root;
+      redraw.current = () => {
+        store = configured.render(
+          <SceneBoundary onFailure={() => fail("scene")}>
+            {content.current}
+            <DrawScene onFailure={fail} />
+          </SceneBoundary>,
+        );
+      };
+      redraw.current();
+      resize();
+    }
+
+    const observer = new ResizeObserver(() => {
+      if (root) resize();
+      else void initialize();
+    });
+    observer.observe(host);
+    return () => {
+      disposed = true;
+      redraw.current = undefined;
+      observer.disconnect();
+      element.removeEventListener("webglcontextlost", onContextLost);
+      store?.getState().events.disconnect?.();
+      root?.unmount();
+      renderer?.dispose();
+    };
+  }, [onFailure]);
+
+  return <div ref={container} className="absolute inset-0 overflow-hidden">
+    <canvas ref={canvas} className="block h-full w-full touch-none" />
+  </div>;
 }
 
 function EditableEquipment({ item, tool, onCommit }: {
@@ -197,7 +343,8 @@ export default function BuildingModelViewer({ scene, equipment, published, editi
   const container = useRef<HTMLDivElement>(null);
   const [preset, setPreset] = useState<CameraPreset>({ view: "isometric" });
   const [transparent, setTransparent] = useState(false);
-  const [contextLost, setContextLost] = useState(false);
+  const [failure, setFailure] = useState<GraphicsFailure>();
+  const onGraphicsFailure = useCallback((reason: GraphicsFailure) => setFailure(reason), []);
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const fullscreen = nativeFullscreen || expanded;
@@ -205,10 +352,11 @@ export default function BuildingModelViewer({ scene, equipment, published, editi
   const [tool, setTool] = useState<EquipmentTool>("move");
   const [wallPickError, setWallPickError] = useState("");
   const equipmentItems = useMemo(() => projectEquipment(scene, equipment), [scene, equipment]);
+  const bounds = useMemo(() => visibleBounds(scene, equipmentItems), [scene, equipmentItems]);
   const selection = equipmentItems.find((item) => item.id === selectedId);
   const mount = selection?.placement.mountingMode;
   const stale = selection && isStaleWall(selection.placement, published);
-  const canEdit = !!editing && !!published && !!selection && !editing.disabled && !selection.placement.locked;
+  const canEdit = scene === published?.scene && !!editing && !!published && !!selection && !editing.disabled && !selection.placement.locked;
   const canPickWall = canEdit && tool === "wall" && mount === "WALL";
   const canTransform = canEdit && tool !== "wall" && !stale &&
     (mount !== "WALL" || !!selection?.placement.wallId && tool !== "rotate") &&
@@ -228,16 +376,17 @@ export default function BuildingModelViewer({ scene, equipment, published, editi
   function pickWall(event: ThreeEvent<MouseEvent>) {
     if (!canPickWall || !published || !selection || !editing || event.delta >= 5) return;
     event.stopPropagation();
-    const scale = scene.worldUnitsPerSourcePixel;
-    const hit = wallUnderPoint(published, [event.point.x / scale, event.point.z / scale]);
+    const face = event.faceIndex == null ? undefined : scene.wallMesh?.faces[event.faceIndex];
+    const wall = face && published.geometry.walls.find(({ id }) => id === face.wallId);
     const coordinates = worldToPlacement(scene, event.point.x, event.point.z);
-    if (!hit || !coordinates) {
-      setWallPickError("Click a solid wall surface to select a mounting wall.");
+    if (!face || !wall || !coordinates) {
+      setWallPickError("Select an exposed side of a mounting wall.");
       return;
     }
-    const next = snapToWall({ ...selection.placement, ...coordinates }, published, hit.wall, hit.side, selection.size);
+    const next = snapToWall({ ...selection.placement, ...coordinates, mountingElevationMeters: selection.position[1] },
+      published, wall, face.side, selection.size);
     if (!next) {
-      setWallPickError("This wall face places the equipment centre outside the source image. Choose another face.");
+      setWallPickError(wallFitMessage);
       return;
     }
     editing.onChange(next);
@@ -263,9 +412,18 @@ export default function BuildingModelViewer({ scene, equipment, published, editi
       if (!coordinates) return;
       const wall = mount === "WALL" && published?.geometry.walls.find((wall) => wall.id === placement.wallId);
       next = wall && published
-        ? snapToWall({ ...placement, ...coordinates }, published, wall, mountingSide(placement, published, wall), size)
+        ? snapToWall({ ...placement, ...coordinates }, published, wall, mountingSide(placement, published, wall), size, position[1])
         : { ...placement, x: Math.min(100, Math.max(0, coordinates.x)), y: Math.min(100, Math.max(0, coordinates.y)) };
     }
+    const boundWall = published && mount === "WALL" && published.geometry.walls.find(({ id }) => id === placement.wallId);
+    const rejectedMove = tool === "move" && !next && (x !== position[0] || z !== position[2]);
+    const elevation = next?.mountingElevationMeters ?? position[1];
+    if (boundWall && published && (rejectedMove ||
+        next && wallMountIssue(next, published, boundWall, mountingSide(next, published, boundWall), size, elevation))) {
+      setWallPickError(wallFitMessage);
+      return;
+    }
+    setWallPickError("");
     if (next) editing.onChange(next);
   }
 
@@ -307,9 +465,13 @@ export default function BuildingModelViewer({ scene, equipment, published, editi
   const unavailable = (
     <div className="grid h-full place-content-center gap-4 px-4 text-center" role="alert">
       <p className="text-sm text-slate-200">
-        {contextLost ? "The 3D graphics connection was lost." : "3D graphics are unavailable on this device."}
+        {failure === "context" ? "The 3D graphics connection was lost."
+          : failure === "scene" ? "The 3D scene could not be rendered." : "3D graphics could not initialize on this device."}
       </p>
-      <BmsButton type="button" variant="secondary" onClick={onReturnToPlan}>Return to 2D plan</BmsButton>
+      <div className="flex flex-wrap justify-center gap-2">
+        <BmsButton type="button" onClick={() => setFailure(undefined)}>Retry 3D</BmsButton>
+        <BmsButton type="button" variant="secondary" onClick={onReturnToPlan}>Return to 2D plan</BmsButton>
+      </div>
     </div>
   );
 
@@ -359,34 +521,25 @@ export default function BuildingModelViewer({ scene, equipment, published, editi
           className={fullscreen ? "relative min-h-0 flex-1" : "relative h-[clamp(19rem,60dvh,46rem)] min-w-0 lg:flex-1"}
           aria-label="Interactive 3D building model"
         >
-          {contextLost ? unavailable : (
-            <Canvas
-              frameloop="demand"
-              dpr={[1, 1.5]}
-              camera={{ fov: 42 }}
-              fallback={unavailable}
-              style={{ touchAction: "none" }}
-            >
+          {failure ? unavailable : (
+            <SceneCanvas onFailure={onGraphicsFailure}>
               <color attach="background" args={["#0b1423"]} />
               <hemisphereLight args={["#ecf6ff", "#475569", 2.2]} />
               <directionalLight position={[6, 11, 5]} intensity={2.0} color="#eff6ff" />
-              {scene.floor && <Surface surface={scene.floor} elevation={0} color="#33465e" />}
-              {scene.rooms.map((room, index) => (
-                <Surface key={`${index}:${room.id}`} surface={room} elevation={0.001} color="#526a83" />
-              ))}
-              <ModelBoxes boxes={scene.walls} color="#a5bcd0" opacity={transparent ? 0.23 : 1} renderOrder={2}
-                onClick={canPickWall ? pickWall : undefined} />
+              {scene.floorMesh?.map((surface, index) =>
+                <SceneMesh key={`${index}:${surface.id}`} positions={surface.positions} color={surface.room ? "#526a83" : "#33465e"} roughness={0.92} />)}
+              {scene.wallMesh && <SceneMesh positions={scene.wallMesh.positions} color="#a5bcd0"
+                opacity={transparent ? 0.23 : 1} renderOrder={2} onClick={canPickWall ? pickWall : undefined} />}
               <ModelBoxes boxes={scene.frames} color="#64748b" />
               <ModelBoxes boxes={scene.glazing} color="#64cef5" opacity={0.42} renderOrder={1} />
               {equipmentItems.map((item) => item.id === selectedId && canTransform
                 ? <EditableEquipment key={item.id} item={item} tool={tool} onCommit={commitTransform} />
                 : <EquipmentModel key={item.id} item={item} selected={item.id === selectedId}
                     onSelect={() => selectEquipment(item.id)} />)}
-              <CameraNavigation bounds={scene.bounds} preset={preset} />
-              <ContextLoss onLoss={() => setContextLost(true)} />
-            </Canvas>
+              <CameraNavigation bounds={bounds} preset={preset} scene={scene} />
+            </SceneCanvas>
           )}
-          {selection && !contextLost && !editing && (
+          {selection && !failure && !editing && (
             <div role="region" aria-label="Equipment information"
               className="absolute bottom-2 left-2 max-h-[75%] w-72 max-w-[calc(100%-1rem)] overflow-y-auto rounded-xl border border-white/20 bg-slate-950/95 p-3">
               <button type="button" className="float-right ml-2 text-lg leading-none text-slate-200" aria-label="Close equipment information"
@@ -399,7 +552,7 @@ export default function BuildingModelViewer({ scene, equipment, published, editi
             </div>
           )}
         </div>
-        {selection && editing && published && !contextLost && (
+        {selection && editing && published && !failure && (
           <aside className="max-h-[45dvh] space-y-2 overflow-y-auto border-white/10 bg-slate-900 p-2 lg:max-h-none lg:w-80 lg:shrink-0 lg:border-l">
             <EquipmentPlacementEditor key={selection.id} item={selection} published={published} editing={editing}
               tool={tool} onTool={chooseTool} onClose={() => selectEquipment("")} />

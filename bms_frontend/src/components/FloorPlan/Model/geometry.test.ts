@@ -1,3 +1,4 @@
+import { BufferGeometry, Float32BufferAttribute, Mesh, MeshBasicMaterial, Raycaster, Vector3 } from "three";
 import { describe, expect, it } from "vitest";
 
 import { buildGeometryScene, buildScene, calibrateScale, decodeBuildingModel, decodeFloorPlanDraft,
@@ -21,6 +22,18 @@ const plan: BuildingPlan = {
     { kind: "door", start: [200, 120], end: [250, 120], wallIds: ["left", "right"] },
   ],
 };
+
+function wallHits(scene: ReturnType<typeof buildScene>, point: [number, number, number], direction: [number, number, number]) {
+  const geometry = new BufferGeometry().setAttribute("position", new Float32BufferAttribute(scene.wallMesh!.positions, 3));
+  const material = new MeshBasicMaterial();
+  const mesh = new Mesh(geometry, material);
+  try {
+    return new Raycaster(new Vector3(...point), new Vector3(...direction)).intersectObject(mesh);
+  } finally {
+    geometry.dispose();
+    material.dispose();
+  }
+}
 
 describe("building scene geometry", () => {
   it("uses source pixels for X and Z and keeps elevation on Y", () => {
@@ -101,10 +114,9 @@ describe("building scene geometry", () => {
         { kind: "window", start: [190, 120], end: [260, 120], wallIds: ["left", "right"] },
       ],
     });
-    expect(scene.walls).toHaveLength(4);
-    [1.4, 1.4, 1.8, 4.8].forEach((width, index) => {
-      expect(scene.walls[index].size[0]).toBeCloseTo(width);
-    });
+    expect(wallHits(scene, [4.45, 1.5, 0], [0, 0, 1])).toHaveLength(0);
+    expect(wallHits(scene, [4.45, 0.5, 0], [0, 0, 1])).toHaveLength(1);
+    expect(wallHits(scene, [4.45, 2.5, 0], [0, 0, 1])).toHaveLength(1);
     expect(scene.walls[1].size[1]).toBeCloseTo(0.9);
     expect(scene.frames).toHaveLength(4);
     expect(scene.glazing).toHaveLength(1);
@@ -194,13 +206,21 @@ describe("schema 1.0 model envelope", () => {
     { scale: { calibrated: false } },
     { wallHeightMeters: 10.01 },
     { rooms: [] },
+  ])("rejects geometry outside the verified schema or source", (override) => {
+    expect(() => decodeBuildingModel({ ...envelope, geometry: { ...geometry, ...override } })).toThrow(/invalid/);
+  });
+
+  it.each([
     { walls: [...geometry.walls, { ...geometry.walls[0], id: "reverse", start: [40, 0], end: [0, 0] }] },
     { windows: [{ ...geometry.windows[0], wallRefs: ["w1", "w1"] }] },
     { windows: [{ ...geometry.windows[0], wallRefs: ["w1", "missing"] }] },
     { windows: [{ ...geometry.windows[0], widthPx: 35 }] },
     { windows: [{ ...geometry.windows[0], end: [60, 13] }] },
-  ])("rejects geometry outside the verified schema or source", (override) => {
-    expect(() => decodeBuildingModel({ ...envelope, geometry: { ...geometry, ...override } })).toThrow(/invalid/);
+  ])("isolates invalid elements on read and rejects them in strict validation", (override) => {
+    const draft = decodeFloorPlanDraft({ ...envelope, geometry: { ...geometry, ...override } });
+    expect(draft.scene.invalidElementIds).not.toHaveLength(0);
+    expect(draft.scene.floorMesh).not.toHaveLength(0);
+    expect(() => buildGeometryScene(draft.geometry)).toThrow(/invalid/);
   });
 
   it("rejects a draft from a different source revision than the generation status", () => {
@@ -299,4 +319,54 @@ it("adds and relocates openings by changing their wall gaps and retaining unrela
   expect(moved.windows[0]).toBe(document.windows[0]);
   expect(reopenGeometryReview(added, moved).rooms[1]).toBe(quietRoom);
   expect(buildGeometryScene(moved).frames.length).toBeGreaterThan(0);
+});
+
+it("unions L, T and cross junctions while preserving exposed side ownership", () => {
+  const scene = buildScene({ ...plan, openings: [], walls: [
+    { id: "horizontal", start: [100, 120], end: [500, 120], thicknessPixels: 10 },
+    { id: "corner", start: [100, 121], end: [100, 330], thicknessPixels: 12 },
+    { id: "tee", start: [220, 120], end: [220, 330], thicknessPixels: 12 },
+    { id: "cross", start: [380, 60], end: [380, 330], thicknessPixels: 12 },
+  ] });
+  const expected = ["corner", "tee", "cross"];
+  for (const [index, pixel] of [100, 220, 380].entries()) {
+    const hits = wallHits(scene, [0, 1.123, index === 0 ? 2.327 : 3.137], [1, 0, 0]);
+    const hit = hits.find(({ point }) => Math.abs(point.x - (pixel - 6) * 0.02) < 0.001);
+    expect(scene.wallMesh?.faces[hit!.faceIndex!]?.wallId).toBe(expected[index]);
+  }
+  const top = wallHits(scene, [7.59, 6, 2.39], [0, -1, 0]);
+  expect(top).toHaveLength(1);
+  expect(top[0].point.y).toBeCloseTo(3);
+});
+
+it("clears overlapping fragments from an opening without cutting an adjacent wall", () => {
+  const scene = buildScene({ ...plan, walls: [...plan.walls,
+    { id: "overlap", start: [175, 123], end: [275, 123], thicknessPixels: 12 },
+    { id: "parallel", start: [175, 140], end: [275, 140], thicknessPixels: 10 },
+  ] });
+  expect(wallHits(scene, [4.4, 1, 0], [0, 0, 1]).map(({ point }) => point.z)).toEqual([expect.closeTo(2.7)]);
+  expect(wallHits(scene, [4.4, 2.55, 0], [0, 0, 1])).toHaveLength(2);
+  expect(scene.frames).toHaveLength(3);
+});
+
+it("uses one coplanar floor layer and omits malformed and self-intersecting rooms by ID", () => {
+  const draft = decodeFloorPlanDraft({ ...envelope, geometry: { ...geometry, rooms: [
+    { id: "first", polygon: [[0, 0], [70, 0], [70, 80], [0, 80]] },
+    { id: "second", polygon: [[30, 0], [100, 0], [100, 80], [30, 80]] },
+    { id: "bad-topology", polygon: [[10, 10], [20, 20], [20, 10], [10, 20]] },
+    { id: "bad-shape", polygon: [[10, 10], ["x", 15]] },
+  ] } });
+  expect(draft.geometryReadOnly).toBe(true);
+  expect(draft.scene.invalidElementIds).toEqual(["bad-shape", "bad-topology"]);
+  const area = (positions: number[]) => {
+    let total = 0;
+    for (let i = 0; i < positions.length; i += 9) {
+      const [ax, ay, az, bx, by, bz, cx, cy, cz] = positions.slice(i, i + 9);
+      expect([ay, by, cy]).toEqual([0, 0, 0]);
+      total += Math.abs((bx - ax) * (cz - az) - (bz - az) * (cx - ax)) / 2;
+    }
+    return total;
+  };
+  expect(draft.scene.floorMesh?.map(({ id }) => id)).toEqual(["first", "second"]);
+  expect(draft.scene.floorMesh?.reduce((sum, { positions }) => sum + area(positions), 0)).toBeCloseTo(4 * 3.2);
 });

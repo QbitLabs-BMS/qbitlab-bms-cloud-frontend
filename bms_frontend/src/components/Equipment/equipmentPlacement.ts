@@ -59,18 +59,6 @@ function measureWall(wall: Wall, [x, y]: PlanPoint) {
   };
 }
 
-export function wallUnderPoint(published: FloorPlanDraft, point: PlanPoint) {
-  let match: { wall: Wall; side: MountingSide; distance: number } | undefined;
-  for (const wall of published.geometry.walls) {
-    const { length, along, across } = measureWall(wall, point);
-    const distance = Math.hypot(along - Math.min(length, Math.max(0, along)), across);
-    if (distance <= wall.thicknessPx / 2 + 0.01 && (!match || distance < match.distance)) {
-      match = { wall, side: across < 0 ? -1 : 1, distance };
-    }
-  }
-  return match;
-}
-
 export function mountingSide(placement: FloorPlanPlacement, published: FloorPlanDraft, wall: Wall): MountingSide {
   const { width, height } = published.geometry.source;
   return measureWall(wall, [placement.x * width / 100, placement.y * height / 100]).across < 0 ? -1 : 1;
@@ -78,22 +66,77 @@ export function mountingSide(placement: FloorPlanPlacement, published: FloorPlan
 
 export function snapToWall(
   placement: FloorPlanPlacement, published: FloorPlanDraft, wall: Wall, side: MountingSide,
-  size: [number, number, number],
+  size: [number, number, number], elevation?: number,
 ): FloorPlanPlacement | undefined {
   const { width, height } = published.geometry.source;
   const scale = published.scene.worldUnitsPerSourcePixel;
   const { length, tangentX, tangentY, along } = measureWall(wall, [placement.x * width / 100, placement.y * height / 100]);
-  const inset = Math.min(length / 2, size[0] / (2 * scale));
+  const inset = size[0] / (2 * scale);
+  if (inset * 2 > length) return;
   const center = Math.min(length - inset, Math.max(inset, along));
   const offset = side * (wall.thicknessPx + size[2] / scale) / 2;
   const x = (wall.start[0] + tangentX * center - tangentY * offset) * 100 / width;
   const y = (wall.start[1] + tangentY * center + tangentX * offset) * 100 / height;
-  if (x < 0 || x > 100 || y < 0 || y > 100) return undefined;
-  return {
+  if (x < 0 || x > 100 || y < 0 || y > 100) return;
+  const candidate = {
     ...placement, x, y,
     rotationDegrees: normalizedDegrees(Math.atan2(tangentY, tangentX) * 180 / Math.PI + (side === -1 ? 180 : 0)),
-    mountingMode: "WALL", wallId: wall.id, wallModelRevisionId: published.revisionId, wallReferenceStatus: "CURRENT",
+    mountingMode: "WALL" as const, wallId: wall.id, wallModelRevisionId: published.revisionId, wallReferenceStatus: "CURRENT" as const,
   };
+  if (!wallMountIssue(candidate, published, wall, side, size, elevation)) return candidate;
+}
+
+export const wallFitMessage = "The equipment must fit on an exposed wall face, clear of openings and adjacent walls, within the source image.";
+
+export function wallMountIssue(
+  placement: FloorPlanPlacement, published: FloorPlanDraft, wall: Wall, side: MountingSide,
+  size: [number, number, number], elevation = placement.mountingElevationMeters ?? 0,
+) {
+  const { width, height } = published.geometry.source;
+  const scale = published.scene.worldUnitsPerSourcePixel;
+  const center: PlanPoint = [placement.x * width / 100, placement.y * height / 100];
+  const { along, across, length, tangentX, tangentY } = measureWall(wall, center);
+  const halfWidth = size[0] / 2, halfDepth = size[2] / 2;
+  const from = along * scale - halfWidth, to = along * scale + halfWidth;
+  const bottom = elevation, top = bottom + size[1];
+  const epsilon = 1e-6;
+  const faceOffset = wall.thicknessPx * scale / 2;
+  if (from < -epsilon || to > length * scale + epsilon || bottom < 0 || top > published.geometry.wallHeightMeters + epsilon ||
+      Math.abs(across * scale * side - faceOffset - halfDepth) > epsilon) return wallFitMessage;
+
+  const faces = (published.scene.wallMesh?.exposed ?? []).filter((face) =>
+    face.wallId === wall.id && face.side === side && face.top > bottom + epsilon && face.bottom < top - epsilon);
+  const levels = [...new Set([bottom, top, ...faces.flatMap((face) =>
+    [Math.max(bottom, face.bottom), Math.min(top, face.top)])])].sort((a, b) => a - b);
+  const alongFace = ([x, z]: PlanPoint) => (x - wall.start[0] * scale) * tangentX + (z - wall.start[1] * scale) * tangentY;
+  for (let index = 1; index < levels.length; index++) {
+    if (levels[index] - levels[index - 1] <= epsilon) continue;
+    const middle = (levels[index] + levels[index - 1]) / 2;
+    const spans = faces.filter((face) => face.bottom < middle && face.top > middle).map((face) => {
+      const a = alongFace(face.start), b = alongFace(face.end);
+      return [Math.min(a, b), Math.max(a, b)];
+    }).sort(([a], [b]) => a - b);
+    let cursor = from;
+    for (const [start, end] of spans) {
+      if (start > cursor + epsilon) break;
+      cursor = Math.max(cursor, end);
+    }
+    if (cursor < to - epsilon) return wallFitMessage;
+  }
+
+  const centerX = center[0] * scale, centerZ = center[1] * scale;
+  const axis: PlanPoint = [tangentX, tangentY], normal: PlanPoint = [-tangentY, tangentX];
+  const dot = ([x, z]: PlanPoint, [u, v]: PlanPoint) => x * u + z * v;
+  for (const { position: [x, y, z], size: [w, h, d], rotationY } of published.scene.walls) {
+    if (bottom >= y + h / 2 - epsilon || top <= y - h / 2 + epsilon) continue;
+    const alongWall: PlanPoint = [Math.cos(rotationY), -Math.sin(rotationY)];
+    const acrossWall: PlanPoint = [-alongWall[1], alongWall[0]];
+    const delta: PlanPoint = [x - centerX, z - centerZ];
+    if ([axis, normal, alongWall, acrossWall].every((direction) =>
+      Math.abs(dot(delta, direction)) < halfWidth * Math.abs(dot(axis, direction)) +
+        halfDepth * Math.abs(dot(normal, direction)) + w / 2 * Math.abs(dot(alongWall, direction)) +
+        d / 2 * Math.abs(dot(acrossWall, direction)) - epsilon)) return wallFitMessage;
+  }
 }
 
 export function normalizedDegrees(degrees: number) {
@@ -116,8 +159,10 @@ export function projectEquipment(scene: BuildingScene, layer?: EquipmentLayer) {
     const hvac = byId.get(placement.itemId);
     const subtype = equipmentSubtype(hvac);
     const size = placementSize(placement, subtype);
-    const elevation = placement.mountingMode === "FLOOR" ? 0
-      : placement.mountingElevationMeters ?? equipmentDimensions[subtype].elevation;
+    const ceilingMounted = placement.mountingMode === "CEILING" || placement.mountingMode == null && subtype === "CEILING_CASSETTE";
+    const defaultElevation = ceilingMounted && scene.ceilingHeight !== undefined
+      ? Math.max(0, scene.ceilingHeight - size[1]) : equipmentDimensions[subtype].elevation;
+    const elevation = placement.mountingMode === "FLOOR" ? 0 : placement.mountingElevationMeters ?? defaultElevation;
     return {
       id: placement.itemId,
       name: hvac?.hvacName ?? hvac?.name ?? placement.itemName,
