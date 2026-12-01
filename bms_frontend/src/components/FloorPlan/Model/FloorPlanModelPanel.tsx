@@ -6,7 +6,8 @@ import { floorPlanModelApi, isSameDraftRevision, matchesSavedDraft, type FloorPl
 import { BmsButton, BmsCard } from "@/components/UI";
 import { onSessionLoss } from "@/keycloak";
 import FloorPlanGeometryEditor from "./FloorPlanGeometryEditor";
-import { buildGeometryScene, isModelReviewed, PROVISIONAL_OPENING_HEIGHTS, type BuildingScene, type FloorPlanDraft } from "./geometry";
+import { buildGeometryScene, changedWallIds, isModelReviewed, PROVISIONAL_OPENING_HEIGHTS,
+  type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
 import type { EquipmentEditing } from "./EquipmentPlacementEditor";
 import {
   errorStatus, readModelRevisions, useDraftCorrections, useFloorPlanModel, type FloorPlanModelReader, type ModelAudience,
@@ -62,6 +63,7 @@ export default function FloorPlanModelPanel(props: Props) {
 }
 
 type ModelView = "plan" | "model" | "published" | "editor" | "latest";
+type GeometryHistory = { base: FloorPlanDraft; past: GeometryDocument[]; future: GeometryDocument[] };
 
 function validationMessage(error: unknown) {
   if (errorStatus(error) === 422) {
@@ -81,6 +83,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const [conflict, setConflict] = useState(false);
   const [publicationConflict, setPublicationConflict] = useState(false);
   const [checkedLatest, setCheckedLatest] = useState(false);
+  const [history, setHistory] = useState<GeometryHistory>();
   const [latest, setLatest] = useState<{
     revisions: Awaited<ReturnType<typeof readModelRevisions>>;
     status: Awaited<ReturnType<FloorPlanModelReader["getStatus"]>>;
@@ -89,6 +92,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const model = useFloorPlanModel(scope, audience, reader);
   const currentBase = model.draft ?? model.published;
   const base = working?.base ?? currentBase;
+  const activeHistory = base && history && isSameDraftRevision(base, history.base) ? history : undefined;
   const differentBase = working && currentBase && !isSameDraftRevision(currentBase, working.base)
     ? currentBase
     : undefined;
@@ -124,6 +128,16 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const unalignedCount = equipment?.placements.filter((item) => !isAlignedPlacement(item, alignmentRevision)).length;
   const staleWallEquipment = showModel
     ? displayedEquipment?.placements.filter((item) => isStaleWall(item, model.published)) : undefined;
+  const draftGeometry = working?.geometry ?? model.draft?.geometry;
+  const wallBindings = useMemo(() => {
+    const published = model.published;
+    if (!published || !draftGeometry || audience !== "admin") return undefined;
+    const current = equipment?.placements.filter((item) => item.wallId && item.mountingMode === "WALL" &&
+      !isStaleWall(item, published)) ?? [];
+    const ids = changedWallIds(published.geometry, draftGeometry);
+    const heightChanged = published.geometry.wallHeightMeters !== draftGeometry.wallHeightMeters;
+    return { current: current.length, affected: current.filter((item) => heightChanged || (item.wallId && ids.has(item.wallId))) };
+  }, [audience, draftGeometry, equipment, model.published]);
 
   const previewAvailable = !!draftScene;
   const saveUnconfirmed = !!working?.attemptedGeometry;
@@ -136,9 +150,30 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     const unsubscribe = onSessionLoss(() => {
       abort();
       setSaving(false);
+      setHistory(undefined);
     });
     return () => { abort(); unsubscribe(); };
   }, []);
+
+  function recordGeometry(next: GeometryDocument) {
+    if (!base || saving || saveUnconfirmed) return;
+    const current = working?.geometry ?? base.geometry;
+    if (next === current) return;
+    setHistory({ base, past: [...(activeHistory?.past ?? []).slice(-49), current], future: [] });
+    stage(base, next);
+  }
+
+  function restoreGeometry(direction: "undo" | "redo") {
+    if (!base || !activeHistory || saving || saveUnconfirmed) return;
+    const { past, future } = activeHistory;
+    const current = working?.geometry ?? base.geometry;
+    const next = (direction === "undo" ? past : future).at(-1);
+    if (!next) return;
+    setHistory(direction === "undo" ? { base, past: past.slice(0, -1), future: [...future, current] }
+      : { base, past: [...past, current], future: future.slice(0, -1) });
+    if (next === base.geometry && !hasConflict) clear();
+    else stage(base, next);
+  }
 
   function finishRequest(controller: AbortController) {
     if (pending.current === controller) pending.current = null;
@@ -152,6 +187,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   function confirmSave(saved: NonNullable<typeof model.draft>, server?: NonNullable<typeof latest>) {
     model.adoptRevisions({ draft: saved, published: server ? server.revisions.published : model.published }, server?.status);
     clear();
+    setHistory(undefined);
     setConflict(false);
     setLatest(undefined);
     setPublicationConflict(false);
@@ -263,6 +299,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   function discard() {
     if (pending.current || !window.confirm("Discard your unsaved geometry corrections?")) return;
     clear();
+    setHistory(undefined);
     setEditorCycle((cycle) => cycle + 1);
     setConflict(false);
     setCheckedLatest(false);
@@ -349,6 +386,13 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           {model.problem && <p className="text-amber-200">{model.problem}</p>}
           {audience === "admin" && <p>Published revision {model.published?.revisionNo ?? "—"} · Draft revision {model.draft?.revisionNo ?? "—"}</p>}
           {working && <p>Unsaved geometry corrections for model revision {working.base.revisionNo}.</p>}
+          {!!wallBindings?.current && (
+            <p className="text-amber-200">
+              {wallBindings.affected.length > 0 && `Draft changes affect the mounting walls for ${wallBindings.affected.map((item) => item.itemName).join(", ")}. `}
+              Publishing makes {wallBindings.current} existing {wallBindings.current === 1 ? "wall reference" : "wall references"} stale.
+              Equipment poses are retained.
+            </p>
+          )}
           {saveMessage && <p className="text-amber-200">{saveMessage}</p>}
         </div>
       </BmsCard>
@@ -365,8 +409,10 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             imageUrl={imageUrl}
             geometry={working?.geometry ?? base.geometry}
             busy={saving || saveUnconfirmed}
-            onChange={(geometry) => stage(base, geometry)}
+            onChange={recordGeometry}
             onVerification={(ready) => setVerifiedSource(ready ? sourceKey : undefined)}
+            undo={activeHistory?.past.length ? () => restoreGeometry("undo") : undefined}
+            redo={activeHistory?.future.length ? () => restoreGeometry("redo") : undefined}
           />
           {hasConflict && (!saveUnconfirmed || conflict) && (
             <p role="alert" className="text-sm text-amber-200">

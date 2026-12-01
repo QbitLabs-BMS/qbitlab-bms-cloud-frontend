@@ -34,11 +34,11 @@ const geometry: GeometryDocument = {
   reviewConfirmed: true,
 };
 
-function open() {
+function open(initial = geometry) {
   const verification = vi.fn();
   const changed = vi.fn<(document: GeometryDocument) => void>();
   function Harness() {
-    const [document, setDocument] = useState(geometry);
+    const [document, setDocument] = useState(initial);
     return <FloorPlanGeometryEditor imageUrl="/plan/file" geometry={document} busy={false}
       onChange={(next) => { changed(next); setDocument(next); }} onVerification={verification} />;
   }
@@ -216,8 +216,8 @@ it("highlights individually and group-selected elements and reviews only those e
   select("walls:0");
   fireEvent.change(screen.getByLabelText("Wall thickness (px)"), { target: { value: "8" } });
   expect(highlighted()).toHaveLength(0);
-  expect(progress).toHaveAttribute("value", "3");
-  for (const element of [current()?.walls[0], current()?.doors[0], current()?.windows[0]]) {
+  expect(progress).toHaveAttribute("value", "1");
+  for (const element of [current()?.walls[0], current()?.doors[0], current()?.windows[0], current()?.rooms[0], current()?.buildingBoundary]) {
     expect(element).toMatchObject({ manualReview: true, uncertain: true });
   }
   expect(current()?.reviewConfirmed).toBe(false);
@@ -259,4 +259,57 @@ it("keeps editing disabled when the raster verification fails", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent(/does not match/);
   expect(button("Add wall")).toBeDisabled();
   expect(screen.queryByLabelText("Geometry overlay")).toBeNull();
+});
+
+it("previews pointer movement, snaps endpoints and commits each drag once", async () => {
+  const initial = { ...geometry, doors: [], windows: [], walls: [
+    { id: "drag", start: [15, 25] as SourcePoint, end: [50, 25] as SourcePoint, thicknessPx: 4 },
+    { id: "peer", start: [65, 39] as SourcePoint, end: [65, 65] as SourcePoint, thicknessPx: 4 },
+  ] };
+  const { changed, current } = open(initial);
+  await loadPlan();
+  const overlay = screen.getByLabelText("Geometry overlay") as unknown as SVGSVGElement;
+  overlay.getBoundingClientRect = () => new DOMRect(20, 40, 500, 400);
+  overlay.setPointerCapture = vi.fn();
+  const pointer = ([x, y]: SourcePoint) => ({ pointerId: 1, button: 0, clientX: 20 + x * 5, clientY: 40 + y * 5 });
+  fireEvent.pointerDown(overlay.querySelector('[aria-label="Wall 1 (drag)"]')!, pointer([30, 25]));
+  fireEvent.pointerMove(overlay, pointer([35, 37]));
+  expect(overlay.querySelector('[aria-label="Wall 1 (drag)"]')).toHaveAttribute("points", "20,37 55,37");
+  expect(changed).not.toHaveBeenCalled();
+  fireEvent.pointerUp(overlay, pointer([35, 37]));
+  expect(changed).toHaveBeenCalledTimes(1);
+
+  fireEvent.pointerDown(screen.getByLabelText("Drag end endpoint"), pointer([55, 37]));
+  fireEvent.pointerMove(overlay, pointer([64, 39]));
+  expect(screen.getByLabelText("Endpoint snap")).toHaveAttribute("cx", "65");
+  fireEvent.pointerUp(overlay, pointer([64, 39]));
+  expect(current()?.walls[0]).toMatchObject({ start: [20, 37], end: [65, 39] });
+  expect(current()?.walls[1]).toBe(initial.walls[1]);
+  expect(changed).toHaveBeenCalledTimes(2);
+
+  fireEvent.click(screen.getByRole("checkbox", { name: "Snapping" }));
+  fireEvent.pointerDown(screen.getByLabelText("Drag end endpoint"), pointer([65, 39]));
+  fireEvent.pointerMove(overlay, pointer([64, 38]));
+  expect(screen.queryByLabelText("Endpoint snap")).toBeNull();
+  fireEvent.pointerUp(overlay, pointer([64, 38]));
+  expect(current()?.walls[0].end).toEqual([64, 38]);
+});
+
+it("requires an explicit join after the drawing shows the proposed merged segment", async () => {
+  const { changed, current } = open({
+    ...geometry, doors: [], windows: [], walls: [
+      { id: "keep", start: [8, 20], end: [45, 20], thicknessPx: 4 },
+      { id: "fragment", start: [48, 20], end: [95, 20], thicknessPx: 4 },
+    ],
+  });
+  await loadPlan();
+  const overlay = screen.getByLabelText("Geometry overlay");
+  overlay.getBoundingClientRect = () => new DOMRect(20, 40, 500, 400);
+  fireEvent.click(overlay.querySelector('[aria-label="Wall 1 (keep)"]')!);
+  fireEvent.click(button("Join with another wall"));
+  fireEvent.click(overlay.querySelector('[aria-label="Wall 2 (fragment)"]')!);
+  expect(screen.getByLabelText("Joined wall preview")).toHaveAttribute("points", "8,20 95,20");
+  expect(changed).not.toHaveBeenCalled();
+  fireEvent.click(button("Confirm join"));
+  expect(current()?.walls).toMatchObject([{ id: "keep", start: [8, 20], end: [95, 20] }]);
 });

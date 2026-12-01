@@ -30,13 +30,17 @@ vi.mock("./BuildingModelViewer", () => ({
 }));
 
 vi.mock("./FloorPlanGeometryEditor", () => ({
-  default: ({ geometry, onChange, onVerification }: {
+  default: ({ geometry, onChange, onVerification, undo, redo }: {
     geometry: GeometryDocument;
     onChange: (geometry: GeometryDocument) => void;
     onVerification: (ready: boolean) => void;
+    undo?: () => void;
+    redo?: () => void;
   }) => (
     <div>
       <output aria-label="Editor wall height">{geometry.wallHeightMeters}</output>
+      <button type="button" disabled={!undo} onClick={undo}>Undo test edit</button>
+      <button type="button" disabled={!redo} onClick={redo}>Redo test edit</button>
       <button type="button" onClick={() => onVerification(true)}>Verify source in test</button>
       <button type="button" onClick={() => onChange(reopenGeometryReview(geometry, {
         ...geometry, wallHeightMeters: geometry.wallHeightMeters + 1,
@@ -741,4 +745,50 @@ it("previews unsaved equipment on published geometry and only shows it in the pu
   expect(viewedGeometry.mock.lastCall?.[0]).toBe(base.scene);
   expect(reader.publishDraft).not.toHaveBeenCalled();
   expect(reader.requestGeneration).not.toHaveBeenCalled();
+});
+
+it("keeps geometry history across preview and flags wall bindings before and after publication", async () => {
+  const geometry = reviewedGeometry({ ...testDraft.geometry, scale: { calibrated: true, metersPerPixel: 0.04 } });
+  const published = decodeFloorPlanDraft({ ...modelPayload, geometry });
+  const reader = {
+    ...createReader(),
+    getPublishedRevision: vi.fn().mockResolvedValue(published),
+    correctDraft: vi.fn<NonNullable<FloorPlanModelReader["correctDraft"]>>().mockImplementation(async (_scope, _signal, base, geometry) =>
+      decodeFloorPlanDraft({ ...base, geometry, revisionNo: 2, revisionId: "00000000-0000-4000-8000-000000000013" })),
+    publishDraft: vi.fn<NonNullable<FloorPlanModelReader["publishDraft"]>>().mockImplementation(async (_scope, _signal, draft) => draft),
+  };
+  reader.getStatus.mockResolvedValue({ state: "DRAFT", sourceRevision: published.sourceRevision, recognitionEnabled: true, canGenerate: false });
+  reader.getDraft.mockRejectedValue({ status: 404 });
+  const placement: FloorPlanPlacement = {
+    itemId: "ac", itemType: "HVAC", itemName: "Office AC", x: 30, y: 25, locked: true,
+    coordinateFrame: "SOURCE_IMAGE_PERCENT_V1", sourceRevision: published.sourceRevision, alignmentStatus: "CURRENT_SOURCE",
+    mountingMode: "WALL", wallId: geometry.walls[0].id, wallModelRevisionId: published.revisionId,
+    widthMeters: 1.2, rotationDegrees: 35, mountingElevationMeters: 2.1, wallReferenceStatus: "CURRENT",
+  };
+  render(<FloorPlanModelPanel scope={scope} audience="admin" reader={reader} imageUrl="image"
+    equipment={{ placements: [placement], hvacs: [] }}>2D plan</FloorPlanModelPanel>);
+  const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  fireEvent.click(await screen.findByRole("button", { name: "Edit geometry" }));
+  click("Verify source in test");
+  click("Make test correction");
+  expect(screen.getByText(/Draft changes affect the mounting walls for Office AC/)).toBeVisible();
+  click("Preview in 3D");
+  const preview = await screen.findByLabelText("Office AC");
+  const savedPose = preview.textContent;
+  expect(screen.getByLabelText("Preview wall height")).toHaveTextContent(String(geometry.wallHeightMeters + 1));
+  click("Published 3D model");
+  expect(await screen.findByLabelText("Preview wall height")).toHaveTextContent(String(geometry.wallHeightMeters));
+  expect(screen.getByLabelText("Office AC")).toHaveTextContent(savedPose!);
+  expect(reader.publishDraft).not.toHaveBeenCalled();
+  click("Edit geometry");
+  click("Undo test edit");
+  expect(screen.queryByText(/Draft changes affect the mounting walls/)).toBeNull();
+  click("Redo test edit");
+  expect(screen.getByLabelText("Editor wall height")).toHaveTextContent(String(geometry.wallHeightMeters + 1));
+  click("Complete review in test");
+  click("Save reviewed draft");
+  expect(await screen.findByText(/Draft revision 2 saved/)).toBeVisible();
+  click("Publish model");
+  expect(await screen.findByText("Stale wall references: Office AC.")).toBeVisible();
+  expect(screen.getByLabelText("Office AC")).toHaveTextContent(savedPose!);
 });

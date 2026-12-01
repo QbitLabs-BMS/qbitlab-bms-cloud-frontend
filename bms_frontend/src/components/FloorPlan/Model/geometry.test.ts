@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 
-import { buildGeometryScene, buildScene, calibrateScale, decodeBuildingModel, decodeFloorPlanDraft, isModelReviewed, isSimpleSourcePolygon, reopenGeometryReview, sourceToWorld, unresolvedElementCount, type BuildingPlan, type PlanPoint } from "./geometry";
+import { buildGeometryScene, buildScene, calibrateScale, decodeBuildingModel, decodeFloorPlanDraft,
+  disconnectedWallEndpoints, geometryEditIssue, isModelReviewed, isSimpleSourcePolygon, joinGeometryWalls,
+  placeGeometryOpening, reopenGeometryReview, snapWallPoint, sourceToWorld,
+  unresolvedElementCount, type BuildingPlan, type PlanPoint } from "./geometry";
 
 const plan: BuildingPlan = {
   widthPixels: 1000,
@@ -228,17 +231,18 @@ it("requires explicit review of every element, suitability and the whole documen
   expect(isModelReviewed({ ...document, walls: [{ ...document.walls[0], uncertain: undefined }] })).toBe(false);
 });
 
-it("reopens a changed wall and its linked opening while preserving other reviews and preview proportions", () => {
+it("reopens changed walls, linked openings and touching outlines while preserving preview proportions", () => {
   const { geometry: document, scene } = decodeFloorPlanDraft(envelope);
   const edited = reopenGeometryReview(document, {
     ...document, walls: [{ ...document.walls[0], thicknessPx: 5 }, document.walls[1]],
   });
   expect(edited.reviewConfirmed).toBe(false);
-  expect(unresolvedElementCount(edited)).toBe(2);
+  expect(unresolvedElementCount(edited)).toBe(4);
   expect(edited.walls[0]).toMatchObject({ uncertain: true, manualReview: true });
   expect(edited.windows[0]).toMatchObject({ uncertain: true, manualReview: true });
-  expect(edited.rooms[0]).toBe(document.rooms[0]);
-  expect(edited.buildingBoundary).toBe(document.buildingBoundary);
+  expect(edited.rooms[0]).toMatchObject({ ...document.rooms[0], uncertain: true, manualReview: true });
+  expect(edited.buildingBoundary).toMatchObject({ ...document.buildingBoundary, uncertain: true, manualReview: true });
+  expect(edited.walls[1]).toBe(document.walls[1]);
   expect(isModelReviewed(document)).toBe(true);
   const editedScene = buildGeometryScene(edited);
   expect(editedScene.reviewRequired).toBe(true);
@@ -258,4 +262,41 @@ it("rejects unusable calibration and degenerate or self-intersecting edited poly
   expect(isSimpleSourcePolygon([[0, 0], [10, 0], [10, 10], [0, 10]])).toBe(true);
   expect(isSimpleSourcePolygon([[0, 0], [10, 10], [10, 0], [0, 10]])).toBe(false);
   expect(isSimpleSourcePolygon([[0, 0], [0, 0], [10, 10], [0, 10]])).toBe(false);
+});
+
+it("snaps to endpoints, source axes and a perpendicular to a nearby diagonal", () => {
+  const diagonal = { ...geometry.walls[0], start: [10, 10] as [number, number], end: [50, 50] as [number, number] };
+  expect(snapWallPoint([diagonal], [48, 50], 3)?.point).toEqual([50, 50]);
+  expect(snapWallPoint([], [33, 21], 3, [10, 20])).toEqual({ point: [33, 20], label: "Horizontal" });
+  expect(snapWallPoint([], [11, 38], 3, [10, 20])).toEqual({ point: [10, 38], label: "Vertical" });
+  const normal = snapWallPoint([diagonal], [29, 12], 3, [20, 20]);
+  expect(normal?.label).toBe("Perpendicular");
+  expect(normal?.point[0]).toBeCloseTo(28.5);
+  expect(normal?.point[1]).toBeCloseTo(11.5);
+});
+
+it("protects opening gaps and their wall references while diagnosing disconnected endpoints", () => {
+  const { geometry: document } = decodeFloorPlanDraft(envelope);
+  expect(joinGeometryWalls(document, document.walls[0], document.walls[1], 13)).toBeUndefined();
+  expect(disconnectedWallEndpoints(document)).toEqual([[0, 0], [100, 0]]);
+  expect(geometryEditIssue(document, { ...document, walls: [document.walls[0]] })).toMatch(/distinct walls/);
+  expect(geometryEditIssue(document, { ...document, walls: [
+    ...document.walls, { id: "block", start: [50, 0], end: [50, 30], thicknessPx: 4 },
+  ] })).toMatch(/block the opening/);
+});
+
+it("adds and relocates openings by changing their wall gaps and retaining unrelated rooms and openings", () => {
+  const { geometry: document } = decodeFloorPlanDraft(envelope);
+  const quietRoom = { id: "quiet", polygon: [[3, 52], [17, 52], [17, 68], [3, 68]] as typeof document.rooms[0]["polygon"], ...reviewed };
+  const base = { ...document, rooms: [...document.rooms, quietRoom], walls: [
+    ...document.walls, { id: "run", start: [10, 30] as [number, number], end: [90, 30] as [number, number], thicknessPx: 4, ...reviewed },
+  ] };
+  const added = placeGeometryOpening(base, "doors", [25, 31], [40, 29], 3, () => "split", "door")!;
+  expect(added.doors[0]).toMatchObject({ start: [25, 30], end: [40, 30], widthPx: 15, wallRefs: ["run", "split"] });
+  const moved = placeGeometryOpening(added, "doors", [50, 30], [60, 30], 3, () => "unused", "door", true)!;
+  expect(moved.doors[0]).toMatchObject({ start: [50, 30], end: [60, 30], widthPx: 10, wallRefs: ["run", "split"] });
+  expect(moved.walls.find(({ id }) => id === "run")?.end).toEqual([50, 30]);
+  expect(moved.windows[0]).toBe(document.windows[0]);
+  expect(reopenGeometryReview(added, moved).rooms[1]).toBe(quietRoom);
+  expect(buildGeometryScene(moved).frames.length).toBeGreaterThan(0);
 });

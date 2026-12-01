@@ -129,6 +129,8 @@ const envelopeSchema = z.object({
 export type GeometryDocument = z.infer<typeof geometrySchema>;
 export type FloorPlanDraft = z.infer<typeof envelopeSchema> & { scene: BuildingScene };
 export type SourcePoint = z.infer<typeof pointSchema>;
+type GeometryWall = GeometryDocument["walls"][number];
+export type OpeningLayer = "doors" | "windows";
 type ReviewFlags = z.infer<z.ZodObject<typeof flags>>;
 
 export function elementNeedsReview({ uncertain, manualReview }: ReviewFlags) {
@@ -156,6 +158,9 @@ export function reopenGeometryReview(previous: GeometryDocument, next: GeometryD
   const heightChanged = previous.wallHeightMeters !== next.wallHeightMeters;
   const oldWalls = new Set(previous.walls);
   const affectedWallIds = new Set(next.walls.filter((wall) => !oldWalls.has(wall)).map(({ id }) => id));
+  const physicallyChanged = changedWallIds(previous, next);
+  const affectedWallSegments = [...previous.walls, ...next.walls].filter((wall) => physicallyChanged.has(wall.id));
+  const affectedOutline = (polygon: SourcePoint[]) => affectedWallSegments.some((wall) => wallTouchesOutline(wall, polygon));
   const reopen = <T extends ReviewFlags>(item: T, affected: boolean): T =>
     affected ? { ...item, uncertain: true, manualReview: true } : item;
   const reopenOpenings = (layer: "doors" | "windows") => {
@@ -167,9 +172,10 @@ export function reopenGeometryReview(previous: GeometryDocument, next: GeometryD
   return {
     ...next,
     reviewConfirmed: false,
-    buildingBoundary: reopen(next.buildingBoundary, scaleChanged || previous.buildingBoundary !== next.buildingBoundary),
+    buildingBoundary: reopen(next.buildingBoundary, scaleChanged || previous.buildingBoundary !== next.buildingBoundary ||
+      affectedOutline(next.buildingBoundary.polygon)),
     walls: next.walls.map((wall) => reopen(wall, scaleChanged || heightChanged || affectedWallIds.has(wall.id))),
-    rooms: next.rooms.map((room) => reopen(room, scaleChanged || !oldRooms.has(room))),
+    rooms: next.rooms.map((room) => reopen(room, scaleChanged || !oldRooms.has(room) || affectedOutline(room.polygon))),
     doors: reopenOpenings("doors"),
     windows: reopenOpenings("windows"),
   };
@@ -232,6 +238,269 @@ export function sourceDistance(start: PlanPoint, end: PlanPoint): number {
   return Math.hypot(end[0] - start[0], end[1] - start[1]);
 }
 
+export function changedWallIds(previous: GeometryDocument, next: GeometryDocument) {
+  const remaining = new Map(next.walls.map((wall) => [wall.id, wall]));
+  const changed = new Set<string>();
+  for (const wall of previous.walls) {
+    const match = remaining.get(wall.id);
+    if (!match || sourceDistance(wall.start, match.start) > EPSILON ||
+        sourceDistance(wall.end, match.end) > EPSILON || wall.thicknessPx !== match.thicknessPx) changed.add(wall.id);
+    remaining.delete(wall.id);
+  }
+  for (const id of remaining.keys()) changed.add(id);
+  return changed;
+}
+
+function pointSegmentDistance(point: PlanPoint, segment: Segment) {
+  const length = lengthOf(segment);
+  if (length < EPSILON) return sourceDistance(point, segment.start);
+  const { along, offset } = measureFrom(segment, point, length);
+  return Math.hypot(along - Math.max(0, Math.min(length, along)), offset);
+}
+
+function segmentIntersection(a: Segment, b: Segment) {
+  const ax = a.end[0] - a.start[0], ay = a.end[1] - a.start[1];
+  const bx = b.end[0] - b.start[0], by = b.end[1] - b.start[1];
+  const denominator = ax * by - ay * bx;
+  if (Math.abs(denominator) < EPSILON) return undefined;
+  const x = b.start[0] - a.start[0], y = b.start[1] - a.start[1];
+  return { a: (x * by - y * bx) / denominator, b: (x * ay - y * ax) / denominator };
+}
+
+function segmentDistance(a: Segment, b: Segment) {
+  const hit = segmentIntersection(a, b);
+  if (hit && hit.a >= 0 && hit.a <= 1 && hit.b >= 0 && hit.b <= 1) return 0;
+  return Math.min(pointSegmentDistance(a.start, b), pointSegmentDistance(a.end, b),
+    pointSegmentDistance(b.start, a), pointSegmentDistance(b.end, a));
+}
+
+function wallTouchesOutline(wall: GeometryWall, polygon: SourcePoint[]) {
+  return polygon.some((start, index) => segmentDistance({ start, end: polygon[(index + 1) % polygon.length] }, wall)
+    <= wall.thicknessPx / 2 + 1);
+}
+
+export function disconnectedWallEndpoints(geometry: GeometryDocument) {
+  const openings = [...geometry.doors, ...geometry.windows];
+  return geometry.walls.flatMap((wall) => [wall.start, wall.end].filter((endpoint) =>
+    !geometry.walls.some((other) => {
+      const [x, y] = endpoint;
+      return wall !== other &&
+        x >= Math.min(other.start[0], other.end[0]) - 1 && x <= Math.max(other.start[0], other.end[0]) + 1 &&
+        y >= Math.min(other.start[1], other.end[1]) - 1 && y <= Math.max(other.start[1], other.end[1]) + 1 &&
+        pointSegmentDistance(endpoint, other) <= 1;
+    }) &&
+    !openings.some((opening) => {
+      const index = opening.wallRefs.indexOf(wall.id);
+      const edge = index === 0 ? opening.start : opening.end;
+      const distance = sourceDistance(endpoint, edge);
+      return index >= 0 && distance <= OPENING_TOLERANCE_PX &&
+        distance <= sourceDistance(endpoint === wall.start ? wall.end : wall.start, edge);
+    })));
+}
+
+export type SnapGuide = { point: SourcePoint; label: "Endpoint" | "Horizontal" | "Vertical" | "Perpendicular" };
+
+export function snapWallPoint(walls: readonly GeometryWall[], point: SourcePoint, tolerance: number, anchor?: SourcePoint): SnapGuide | undefined {
+  let endpoint: SourcePoint | undefined;
+  let distance = tolerance;
+  for (const wall of walls) {
+    for (const candidate of [wall.start, wall.end]) {
+      const next = sourceDistance(point, candidate);
+      if (next <= distance && (!anchor || sourceDistance(candidate, anchor) >= 1)) {
+        endpoint = candidate;
+        distance = next;
+      }
+    }
+  }
+  if (endpoint) return { point: endpoint, label: "Endpoint" };
+  if (!anchor) return;
+
+  const candidates: SnapGuide[] = [
+    { point: [point[0], anchor[1]], label: "Horizontal" },
+    { point: [anchor[0], point[1]], label: "Vertical" },
+  ];
+  for (const wall of walls) {
+    const length = lengthOf(wall);
+    if (length < 1 || pointSegmentDistance(anchor, wall) > tolerance * 2) continue;
+    const normal = [(wall.start[1] - wall.end[1]) / length, (wall.end[0] - wall.start[0]) / length];
+    const along = (point[0] - anchor[0]) * normal[0] + (point[1] - anchor[1]) * normal[1];
+    candidates.push({ point: [anchor[0] + normal[0] * along, anchor[1] + normal[1] * along], label: "Perpendicular" });
+  }
+  let guide: SnapGuide | undefined;
+  for (const candidate of candidates) {
+    const next = sourceDistance(point, candidate.point);
+    if (next < distance && sourceDistance(anchor, candidate.point) >= 1) {
+      guide = candidate;
+      distance = next;
+    }
+  }
+  return guide;
+}
+
+function cutsOpening(wall: GeometryWall, opening: Segment) {
+  const length = lengthOf(opening);
+  if (length < 1) return false;
+  const hit = segmentIntersection(opening, wall);
+  if (hit) {
+    // Allow a terminal connection at an opening edge rounded to the nearest source pixel.
+    const margin = Math.min(1 / length, 0.15) + EPSILON;
+    return hit.a > margin && hit.a < 1 - margin && hit.b >= 0 && hit.b <= 1;
+  }
+  const start = measureFrom(opening, wall.start, length), end = measureFrom(opening, wall.end, length);
+  return Math.max(start.offset, end.offset) <= 1 &&
+    Math.min(length, Math.max(start.along, end.along)) - Math.max(0, Math.min(start.along, end.along)) > 1;
+}
+
+export function geometryEditIssue(previous: GeometryDocument, next: GeometryDocument) {
+  const changed = changedWallIds(previous, next);
+  const walls = new Map(next.walls.map((wall) => [wall.id, wall]));
+  const oldWalls = new Map(previous.walls.map((wall) => [wall.id, wall]));
+  if (!walls.size || walls.size > 2000 || walls.size !== next.walls.length) return "Keep between 1 and 2,000 uniquely identified walls.";
+  const inside = ([x, y]: SourcePoint) => x >= 0 && y >= 0 && x <= next.source.width && y <= next.source.height;
+  const changedWalls = next.walls.filter((wall) => changed.has(wall.id));
+  for (const wall of changedWalls) {
+    if (!inside(wall.start) || !inside(wall.end)) return "Keep the wall endpoints inside the source image.";
+    if (lengthOf(wall) < 1) return "A wall must be at least one source pixel long.";
+    if (!(wall.thicknessPx >= 1 && wall.thicknessPx <= 200)) return "Wall thickness must be between 1 and 200 source pixels.";
+    if (next.walls.some((other) => wall !== other &&
+        (sourceDistance(wall.start, other.start) < EPSILON && sourceDistance(wall.end, other.end) < EPSILON ||
+         sourceDistance(wall.start, other.end) < EPSILON && sourceDistance(wall.end, other.start) < EPSILON))) {
+      return "This edit would create a duplicate wall.";
+    }
+  }
+  const touched = [...previous.walls.filter((wall) => changed.has(wall.id)), ...changedWalls];
+  const invalidOutline = [next.buildingBoundary, ...next.rooms].some((surface) =>
+    touched.some((wall) => wallTouchesOutline(wall, surface.polygon)) && !isSimpleSourcePolygon(surface.polygon));
+  if (invalidOutline) return "Correct the nearby room or building outline before changing these walls.";
+  if (!(next.wallHeightMeters >= 1 && next.wallHeightMeters <= 10)) return "Global wall height must be between 1 and 10 m.";
+  for (const layer of ["doors", "windows"] as const) {
+    if (next[layer].length > 1000) return "The plan supports up to 1,000 doors and 1,000 windows.";
+    const oldOpenings = new Map(previous[layer].map((opening) => [opening.id, opening]));
+    for (const opening of next[layer]) {
+      const prior = oldOpenings.get(opening.id);
+      if (prior !== opening || opening.wallRefs.some((id) => changed.has(id))) {
+        const endpoints = [opening.start, opening.end];
+        if (opening.wallRefs[0] === opening.wallRefs[1] || !endpoints.every(inside) || lengthOf(opening) < 1 ||
+            !opening.wallRefs.every((id, index) => {
+              const wall = walls.get(id);
+              return wall && Math.min(sourceDistance(endpoints[index], wall.start),
+                sourceDistance(endpoints[index], wall.end)) <= OPENING_TOLERANCE_PX;
+            })) return `Keep both ends of ${opening.id} attached to distinct walls. Reposition the opening first.`;
+      }
+      if (changedWalls.some((wall) => {
+        if (opening.wallRefs.includes(wall.id) || !cutsOpening(wall, opening)) return false;
+        const old = oldWalls.get(wall.id);
+        return !old || !prior || !cutsOpening(old, prior);
+      })) return `This edit would block the opening ${opening.id}.`;
+    }
+  }
+}
+
+function mergeWallSegments(first: GeometryWall, second: GeometryWall, maxGap: number, maxOffset: number) {
+  const length = lengthOf(first);
+  if (length < 1 || lengthOf(second) < 1 || Math.abs(first.thicknessPx - second.thicknessPx) > 1) return;
+  const a = measureFrom(first, second.start, length), b = measureFrom(first, second.end, length);
+  const from = Math.min(a.along, b.along), to = Math.max(a.along, b.along);
+  if (Math.max(a.offset, b.offset) > maxOffset || Math.max(from - length, -to, 0) > maxGap ||
+      (from >= 0 && to <= length)) return;
+  const angle = Math.abs(to - from) / lengthOf(second);
+  if (angle < Math.cos(5 * Math.PI / 180)) return;
+  return { ...first, start: pointAlong(first, Math.min(0, from), length), end: pointAlong(first, Math.max(length, to), length) };
+}
+
+function mergeWallReferences(geometry: GeometryDocument, merged: GeometryWall, removedId: string): GeometryDocument {
+  function openings(layer: OpeningLayer) {
+    return geometry[layer].map((opening) => {
+      const wallRefs: [string, string] = [...opening.wallRefs];
+      const index = wallRefs.indexOf(removedId);
+      if (index < 0) return opening;
+      wallRefs[index] = merged.id;
+      return { ...opening, wallRefs };
+    });
+  }
+  return {
+    ...geometry, walls: geometry.walls.filter((wall) => wall.id !== removedId)
+      .map((wall) => wall.id === merged.id ? merged : wall),
+    doors: openings("doors"), windows: openings("windows"),
+  };
+}
+
+export function joinGeometryWalls(geometry: GeometryDocument, first: GeometryWall, second: GeometryWall, tolerance: number) {
+  if (first.id === second.id) return;
+  const merged = mergeWallSegments(first, second, Math.min(tolerance * 2, 40), Math.min(tolerance / 3, 4));
+  if (!merged || [...geometry.doors, ...geometry.windows].some((opening) =>
+    opening.wallRefs.every((id) => id === first.id || id === second.id) ||
+    (cutsOpening(merged, opening) && !cutsOpening(first, opening) && !cutsOpening(second, opening)))) return;
+  const next = mergeWallReferences(geometry, merged, second.id);
+  if (!geometryEditIssue(geometry, next)) return { next, merged };
+}
+
+export function placeGeometryOpening(
+  geometry: GeometryDocument, layer: OpeningLayer, first: SourcePoint, second: SourcePoint,
+  tolerance: number, newWallId: () => string, openingId: string, replace = false,
+) {
+  const old = replace ? geometry[layer].find((opening) => opening.id === openingId) : undefined;
+  let draft = geometry;
+  if (old) {
+    const [left, right] = old.wallRefs.map((id) => geometry.walls.find((wall) => wall.id === id));
+    const merged = left && right && mergeWallSegments(left, right, lengthOf(old) + 2 * OPENING_TOLERANCE_PX, 1);
+    if (!merged || !right) return;
+    draft = mergeWallReferences({ ...geometry, [layer]: geometry[layer].filter((opening) => opening !== old) }, merged, right.id);
+    if (geometryEditIssue(geometry, draft)) return;
+  }
+
+  const candidates = draft.walls.flatMap((wall) => {
+    const length = lengthOf(wall);
+    const a = measureFrom(wall, first, length), b = measureFrom(wall, second, length);
+    const from = Math.min(a.along, b.along), to = Math.max(a.along, b.along);
+    return Math.max(a.offset, b.offset) <= tolerance && from >= 1 && to <= length - 1 && to - from >= 1
+      ? [{ wall, from, to, length, offset: a.offset + b.offset }] : [];
+  });
+  const cut = candidates.sort((a, b) => a.offset - b.offset)[0];
+  let opening: GeometryDocument["doors"][number];
+  if (cut) {
+    const { wall, from, to, length } = cut;
+    const start = pointAlong(wall, from, length), end = pointAlong(wall, to, length);
+    const right = { ...wall, id: old?.wallRefs[0] === wall.id ? old.wallRefs[1] : newWallId(), start: end };
+    const retarget = (kind: OpeningLayer) => draft[kind].map((item) => {
+      const index = item.wallRefs.indexOf(wall.id);
+      if (index < 0 || sourceDistance(index === 0 ? item.start : item.end, wall.end) >
+          sourceDistance(index === 0 ? item.start : item.end, wall.start)) {
+        return item;
+      }
+      const wallRefs: [string, string] = [...item.wallRefs];
+      wallRefs[index] = right.id;
+      return { ...item, wallRefs };
+    });
+    draft = {
+      ...draft, walls: draft.walls.flatMap((item) => item === wall ? [{ ...wall, end: start }, right] : [item]),
+      doors: retarget("doors"), windows: retarget("windows"),
+    };
+    opening = { ...old, id: openingId, start, end, widthPx: sourceDistance(start, end), wallRefs: [wall.id, right.id] };
+  } else {
+    const nearest = (point: SourcePoint) => draft.walls.flatMap((wall) =>
+      [wall.start, wall.end].map((endpoint) => ({ wall, endpoint, distance: sourceDistance(point, endpoint) })))
+      .sort((a, b) => a.distance - b.distance).find((match) => match.distance <= tolerance);
+    const a = nearest(first), b = nearest(second);
+    if (!a || !b || a.wall.id === b.wall.id) return;
+    const start = a.endpoint, end = b.endpoint;
+    const gap = { start, end };
+    if (!mergeWallSegments(a.wall, b.wall, sourceDistance(start, end) + 1, 2) ||
+        cutsOpening(a.wall, gap) || cutsOpening(b.wall, gap)) return;
+    opening = { ...old, id: openingId, start, end, widthPx: sourceDistance(start, end), wallRefs: [a.wall.id, b.wall.id] };
+  }
+  if ([...draft.doors, ...draft.windows].some((item) => {
+    const length = lengthOf(opening);
+    if (length < 1) return true;
+    const a = measureFrom(opening, item.start, length), b = measureFrom(opening, item.end, length);
+    return Math.max(a.offset, b.offset) <= 2 &&
+      Math.min(length, Math.max(a.along, b.along)) - Math.max(0, Math.min(a.along, b.along)) > EPSILON;
+  })) return;
+  if (draft.walls.some((wall) => !opening.wallRefs.includes(wall.id) && cutsOpening(wall, opening))) return;
+  const next = { ...draft, [layer]: [...draft[layer], opening] };
+  if (!geometryEditIssue(geometry, next)) return next;
+}
+
 export function calibrateScale(start: PlanPoint, end: PlanPoint, metres: number): number | null {
   const pixels = sourceDistance(start, end);
   const scale = metres / pixels;
@@ -248,7 +517,7 @@ export function sourceToWorld(point: PlanPoint, elevation: number, worldUnitsPer
   return [point[0] * worldUnitsPerSourcePixel, elevation, point[1] * worldUnitsPerSourcePixel];
 }
 
-function pointAlong(segment: Segment, distance: number, length: number): PlanPoint {
+function pointAlong(segment: Segment, distance: number, length: number): SourcePoint {
   const fraction = distance / length;
   return [
     segment.start[0] + (segment.end[0] - segment.start[0]) * fraction,
