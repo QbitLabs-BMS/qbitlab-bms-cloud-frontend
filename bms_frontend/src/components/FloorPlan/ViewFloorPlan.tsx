@@ -1,5 +1,5 @@
-import { canConfigureEquipment } from "@/utils/hvacEquipment";
-import { isAlignedPlacement } from "@/components/Equipment/equipmentPlacement";
+import { canConfigureEquipment, equipmentSubtype } from "@/utils/hvacEquipment";
+import { isAlignedPlacement, isStaleWall, mountingSide, placementSize, snapToWall } from "@/components/Equipment/equipmentPlacement";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
@@ -13,7 +13,8 @@ import {
   X,
 } from "lucide-react";
 import { BmsApi, type FloorPlanDto, type HvacDto, type HvacFloorPlanDetailsDto } from "@/api/bms";
-import type { FloorPlanPlacement } from "./types/floorplan.types";
+import { placementVisualFields, type FloorPlanPlacement } from "./types/floorplan.types";
+import type { FloorPlanDraft } from "./Model/geometry";
 import FloorPlanModelPanel from "./Model/FloorPlanModelPanel";
 import { discardDraftCorrections, hasDraftCorrections } from "./Model/useFloorPlanModel";
 import FloorPlanCanvas from "./Pages/FloorPlanCanvas";
@@ -43,8 +44,7 @@ function samePlacement(a?: FloorPlanPlacement, b?: FloorPlanPlacement) {
     a.x === b.x && a.y === b.y && a.locked === b.locked &&
     (a.coordinateFrame ?? "LEGACY_WRAPPER_PERCENT") === (b.coordinateFrame ?? "LEGACY_WRAPPER_PERCENT") &&
     (a.sourceRevision ?? null) === (b.sourceRevision ?? null) &&
-    (a.rotationDegrees ?? null) === (b.rotationDegrees ?? null) &&
-    (a.mountingElevationMeters ?? null) === (b.mountingElevationMeters ?? null);
+    placementVisualFields.every((field) => (a[field] ?? null) === (b[field] ?? null));
 }
 
 function hasStaleSource(placement?: FloorPlanPlacement) {
@@ -225,10 +225,10 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     if (existing?.locked || (fromSidebar && existing && isAlignedPlacement(existing, sourceRevision))) return;
 
     stagePlacement({
+      ...existing,
       itemId,
       itemType: "HVAC",
       itemName: existing?.itemName ?? hvac.hvacName ?? hvac.name ?? "Unnamed HVAC",
-      ...(existing && { rotationDegrees: existing.rotationDegrees, mountingElevationMeters: existing.mountingElevationMeters }),
       x,
       y,
       locked: false,
@@ -239,18 +239,34 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     setSelectedItemId(null);
   }
 
-  function handleMoveItem(itemId: string, x: number, y: number) {
+  function handleMoveItem(itemId: string, x: number, y: number, published?: FloorPlanDraft) {
     if (activePlacementChange.current || failedChange) return;
     const placement = visiblePlacements.find((item) => item.itemId === itemId);
     if (!placement || placement.locked || (placement.x === x && placement.y === y)) return;
     if (!canAlign || placement.coordinateFrame !== "SOURCE_IMAGE_PERCENT_V1" || hasStaleSource(placement)) return;
-    stagePlacement({ ...placement, x, y });
+    const next = { ...placement, x, y };
+    if (placement.mountingMode !== "WALL") {
+      stagePlacement(next);
+      return;
+    }
+    const wall = published?.geometry.walls.find((wall) => wall.id === placement.wallId);
+    if (!published || !wall || isStaleWall(placement, published)) {
+      setPlacementError("Select a current wall in the published 3D model before moving this equipment.");
+      return;
+    }
+    const subtype = equipmentSubtype(displayHvacs.find((item) => item.hvacId === itemId));
+    const snapped = snapToWall(next, published, wall, mountingSide(placement, published, wall), placementSize(placement, subtype));
+    if (snapped) stagePlacement(snapped);
   }
 
   function handleVisualChange(itemId: string, field: "rotationDegrees" | "mountingElevationMeters", value: number | null) {
     if (!canAlign || activePlacementChange.current || failedChange) return;
     const placement = visiblePlacements.find((item) => item.itemId === itemId);
     if (!placement || placement.locked || hasStaleSource(placement)) return;
+    if (placement.mountingMode && (placement.mountingMode === "WALL" || field === "mountingElevationMeters")) {
+      setPlacementError("Use the published 3D model to edit this mounting configuration.");
+      return;
+    }
     stagePlacement({ ...placement, [field]: value });
   }
 
@@ -303,8 +319,9 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
         applyServerPlacement(change, saved);
       } else if (change.requested) {
         const requested = { ...change.requested };
-        if ((requested.rotationDegrees ?? null) === (change.before?.rotationDegrees ?? null)) delete requested.rotationDegrees;
-        if ((requested.mountingElevationMeters ?? null) === (change.before?.mountingElevationMeters ?? null)) delete requested.mountingElevationMeters;
+        for (const field of placementVisualFields) {
+          if (requested[field] === change.before?.[field]) delete requested[field];
+        }
         const updated = await BmsApi.saveFloorPlanPlacements(tenantId, siteId, selectedFloorPlanId, [
           change.confirmAlignment ? { ...requested, alignmentConfirmed: true } : requested,
         ]);
@@ -336,7 +353,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
   function handlePlacementSave(itemId: string, locked: boolean, saveDraft = false) {
     if (activePlacementChange.current || failedChange) return;
     const before = placements.find((item) => item.itemId === itemId);
-    const placement = saveDraft ? drafts.find((item) => item.itemId === itemId) : before;
+    const placement = saveDraft ? drafts.find((item) => item.itemId === itemId) ?? before : before;
     if (!placement || (saveDraft && (!canAlign || before?.locked)) || (before?.locked && locked)) return;
     if (hasStaleSource(before) && before?.locked) {
       if (!locked && canAlign && before.alignmentStatus === "STALE_SOURCE") {
@@ -358,8 +375,15 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
       return;
     }
 
+    if (requested.mountingMode === "WALL" && (!requested.wallId || !requested.wallModelRevisionId)) {
+      setPlacementError("Select a wall in the published 3D model before saving.");
+      return;
+    }
+    const wallChanged = requested.mountingMode === "WALL" &&
+      (requested.wallId !== before?.wallId || requested.wallModelRevisionId !== before?.wallModelRevisionId);
     const needsAlignment = saveDraft && requested.coordinateFrame === "SOURCE_IMAGE_PERCENT_V1" &&
-      (!before || !isAlignedPlacement(before, requested.sourceRevision ?? undefined) || before.x !== requested.x || before.y !== requested.y);
+      (!before || !isAlignedPlacement(before, requested.sourceRevision ?? undefined) ||
+        before.x !== requested.x || before.y !== requested.y || wallChanged);
     if (needsAlignment && (!canAlign || !window.confirm(`Confirm ${requested.itemName} is correctly positioned on the verified source image?`))) return;
     return changePlacement({ itemId, itemType: requested.itemType, before, requested, confirmAlignment: needsAlignment ? true : undefined }, "submit");
   }
@@ -487,6 +511,18 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     hvacs.find((hvac) => (hvac.hvacId ?? "") === selectedItemId)?.hvacName ??
     hvacs.find((hvac) => (hvac.hvacId ?? "") === selectedItemId)?.name ??
     null;
+
+  const placementFeedback = placementError && (
+    <div role="alert" className="flex flex-wrap items-center gap-3 rounded-xl border border-rose-500/20 bg-rose-500/10 p-3 text-sm text-rose-200">
+      <span>{placementError}</span>
+      {failedChange && (
+        <>
+          <button type="button" className="underline" disabled={placementBusy} onClick={() => void changePlacement(failedChange, "retry")}>Retry</button>
+          <button type="button" className="underline" disabled={placementBusy} onClick={() => void changePlacement(failedChange, "discard")}>Discard change</button>
+        </>
+      )}
+    </div>
+  );
 
   if (loading) {
     return (
@@ -628,8 +664,17 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
           imageUrl={floorPlanImageUrl}
           equipment={{ placements, hvacs: displayHvacs }}
           equipmentPreview={drafts.length ? { placements: visiblePlacements, hvacs: displayHvacs, drafts } : undefined}
+          equipmentEditing={canAlign ? {
+            disabled: placementControlsDisabled,
+            draftIds: drafts.map((item) => item.itemId),
+            onChange: stagePlacement,
+            onSave: (itemId, locked) => handlePlacementSave(itemId, locked, true),
+            onUnlock: (itemId) => handlePlacementSave(itemId, false),
+            onDiscard: discardPlacementDraft,
+            feedback: placementFeedback,
+          } : undefined}
         >
-          {(source) => <>
+          {(source, published) => <>
             <FloorPlanToolbar
               floorPlanName={selectedFloorPlan.name}
               selectedItemName={selectedItemName}
@@ -638,17 +683,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
               onClearSelection={() => setSelectedItemId(null)}
             />
 
-            {placementError && (
-              <div role="alert" className="mb-4 flex flex-wrap items-center gap-3 rounded-2xl border border-rose-500/20 bg-rose-500/10 p-4 text-rose-200">
-                <span>{placementError}</span>
-                {failedChange && (
-                  <>
-                    <button type="button" className="underline" onClick={() => void changePlacement(failedChange, "retry")}>Retry</button>
-                    <button type="button" className="underline" onClick={() => void changePlacement(failedChange, "discard")}>Discard change</button>
-                  </>
-                )}
-              </div>
-            )}
+            {placementFeedback}
 
             <div className="grid grid-cols-1 gap-4 xl:grid-cols-[340px_1fr]">
               <fieldset disabled={placementControlsDisabled} className="min-w-0">
@@ -681,7 +716,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
                 placementControlsDisabled={placementControlsDisabled}
                 selectedItemId={selectedItemId}
                 onPlaceItem={handlePlaceItem}
-                onMoveItem={handleMoveItem}
+                onMoveItem={(itemId, x, y) => handleMoveItem(itemId, x, y, published)}
                 onToggleLock={handlePlacementSave}
                 onSaveDraft={(itemId, locked) => handlePlacementSave(itemId, locked, true)}
               />

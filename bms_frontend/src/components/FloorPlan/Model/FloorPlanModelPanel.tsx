@@ -1,4 +1,4 @@
-import { isAlignedPlacement, type EquipmentLayer } from "@/components/Equipment/equipmentPlacement";
+import { isAlignedPlacement, isStaleWall, type EquipmentLayer } from "@/components/Equipment/equipmentPlacement";
 import { Box, Map, Pencil } from "lucide-react";
 import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -6,7 +6,8 @@ import { floorPlanModelApi, isSameDraftRevision, matchesSavedDraft, type FloorPl
 import { BmsButton, BmsCard } from "@/components/UI";
 import { onSessionLoss } from "@/keycloak";
 import FloorPlanGeometryEditor from "./FloorPlanGeometryEditor";
-import { buildGeometryScene, isModelReviewed, PROVISIONAL_OPENING_HEIGHTS, type BuildingScene } from "./geometry";
+import { buildGeometryScene, isModelReviewed, PROVISIONAL_OPENING_HEIGHTS, type BuildingScene, type FloorPlanDraft } from "./geometry";
+import type { EquipmentEditing } from "./EquipmentPlacementEditor";
 import {
   errorStatus, readModelRevisions, useDraftCorrections, useFloorPlanModel, type FloorPlanModelReader, type ModelAudience,
 } from "./useFloorPlanModel";
@@ -39,10 +40,11 @@ type Props = {
   scope: FloorPlanModelScope;
   audience: ModelAudience;
   reader?: FloorPlanModelReader;
-  children: ReactNode | ((source: BuildingScene["source"]) => ReactNode);
+  children: ReactNode | ((source: BuildingScene["source"], published?: FloorPlanDraft) => ReactNode);
   imageUrl?: string;
   equipment?: EquipmentLayer;
   equipmentPreview?: EquipmentLayer & { drafts: EquipmentLayer["placements"] };
+  equipmentEditing?: EquipmentEditing;
 };
 
 const statusLabels = {
@@ -69,7 +71,7 @@ function validationMessage(error: unknown) {
   }
 }
 
-function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUrl, children, equipment, equipmentPreview }: Props) {
+function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUrl, children, equipment, equipmentPreview, equipmentEditing }: Props) {
   const { working, stage, setAttemptedGeometry, clear } = useDraftCorrections(scope, audience);
   const [selectedView, setSelectedView] = useState<ModelView | null>(working ? "editor" : null);
   const [editorCycle, setEditorCycle] = useState(0);
@@ -113,11 +115,15 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const scene = view === "latest" ? newestBase?.scene : view === "published" ? model.published?.scene : draftScene;
   const showModel = !!scene && (view === "model" || view === "published" || view === "latest");
   const planSource = (currentBase?.scene ?? model.scene)?.source;
-  const activeEquipmentPreview = audience === "admin" && view === "model" ? equipmentPreview : undefined;
+  const editing = audience === "admin" && (view === "published" || view === "model" && previewOnPublishedGeometry)
+    ? equipmentEditing : undefined;
+  const activeEquipmentPreview = audience === "admin" && (view === "model" || editing) ? equipmentPreview : undefined;
   const displayedEquipment = activeEquipmentPreview ?? equipment;
   const alignmentRevision = (showModel ? scene.source : planSource)?.revision;
   const unsavedEquipment = activeEquipmentPreview?.drafts.filter((item) => isAlignedPlacement(item, alignmentRevision)) ?? [];
   const unalignedCount = equipment?.placements.filter((item) => !isAlignedPlacement(item, alignmentRevision)).length;
+  const staleWallEquipment = showModel
+    ? displayedEquipment?.placements.filter((item) => isStaleWall(item, model.published)) : undefined;
 
   const previewAvailable = !!draftScene;
   const saveUnconfirmed = !!working?.attemptedGeometry;
@@ -349,7 +355,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
 
       {!(canEdit && view === "editor") && !showModel && (
         <div className="space-y-6">
-          {typeof children === "function" ? children(planSource) : children}
+          {typeof children === "function" ? children(planSource, model.published) : children}
         </div>
       )}
       {canEdit && view === "editor" && (
@@ -413,7 +419,9 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           {view === "model" && working && <p className="text-sm text-slate-300">Preview of unsaved geometry corrections.</p>}
           <ul className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-amber-200" aria-label="Model review notes">
             {unsavedEquipment.length > 0 && <li>Unsaved equipment placements: {unsavedEquipment.map((item) => item.itemName).join(", ")}.</li>}
-            {displayedEquipment?.placements.some((item) => isAlignedPlacement(item, alignmentRevision)) && <li>Equipment dimensions are estimated.</li>}
+            {displayedEquipment?.placements.some((item) => isAlignedPlacement(item, alignmentRevision) &&
+              (item.widthMeters == null || item.heightMeters == null || item.depthMeters == null)) && <li>Equipment without custom dimensions uses subtype estimates.</li>}
+            {!!staleWallEquipment?.length && <li>Stale wall references: {staleWallEquipment.map((item) => item.itemName).join(", ")}.</li>}
             {scene.reviewRequired && <li>Manual review required.</li>}
             <li>{scene.estimatedScale ? "Uncalibrated scale. Estimated preview proportions." : "Calibrated plan scale."}</li>
             {(scene.frames.length > 0 || scene.glazing.length > 0) && (
@@ -427,7 +435,9 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           </ul>
           <ViewerBoundary key={view} onReturnToPlan={() => setSelectedView(working ? "editor" : "plan")}>
             <Suspense fallback={<p role="status" className="p-4 text-slate-300">Loading 3D viewer…</p>}>
-              <BuildingModelViewer scene={scene} equipment={displayedEquipment} onReturnToPlan={() => setSelectedView(working ? "editor" : "plan")} />
+              <BuildingModelViewer scene={scene} equipment={displayedEquipment}
+                editing={editing} published={model.published}
+                onReturnToPlan={() => setSelectedView(working ? "editor" : "plan")} />
             </Suspense>
           </ViewerBoundary>
         </div>

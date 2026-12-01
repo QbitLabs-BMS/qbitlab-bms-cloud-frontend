@@ -1391,7 +1391,11 @@ export const BmsApi = {
         floorPlanId: string,
         placements: UpsertFloorPlanPlacementRequest[]
     ) => {
-        const requests = placements.map(({ itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision, alignmentConfirmed, rotationDegrees, mountingElevationMeters }) => {
+        const requests = placements.map(({
+            itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision, alignmentConfirmed,
+            rotationDegrees, mountingElevationMeters, widthMeters, heightMeters, depthMeters,
+            mountingMode, wallId, wallModelRevisionId,
+        }) => {
             if (typeof locked !== "boolean") throw new Error("Placement lock state must be a boolean.");
             if (rotationDegrees != null && (!Number.isFinite(rotationDegrees) || rotationDegrees < 0 || rotationDegrees >= 360)) {
                 throw new Error("Rotation must be at least 0° and below 360°.");
@@ -1399,8 +1403,13 @@ export const BmsApi = {
             if (mountingElevationMeters != null && (!Number.isFinite(mountingElevationMeters) || mountingElevationMeters < 0 || mountingElevationMeters > 100)) {
                 throw new Error("Mounting elevation must be between 0 and 100 m.");
             }
+            if ([widthMeters, heightMeters, depthMeters].some((value) =>
+                value != null && (!Number.isFinite(value) || value <= 0 || value > 100))) {
+                throw new Error("Equipment dimensions must be above 0 and at most 100 m.");
+            }
             return { itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision,
-                alignmentConfirmed: alignmentConfirmed === true ? true : undefined, rotationDegrees, mountingElevationMeters };
+                alignmentConfirmed: alignmentConfirmed === true ? true : undefined, rotationDegrees, mountingElevationMeters,
+                widthMeters, heightMeters, depthMeters, mountingMode, wallId, wallModelRevisionId };
         });
         return await api<FloorPlanPlacement[]>(
             `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/placements`,

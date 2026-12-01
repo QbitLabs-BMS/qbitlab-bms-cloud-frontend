@@ -16,6 +16,13 @@ export type HvacResponse = {
     protocol?: string;
 }
 
+export type EquipmentMountingMode = "FLOOR" | "WALL" | "CEILING";
+
+export const placementVisualFields = [
+    "rotationDegrees", "mountingElevationMeters", "widthMeters", "heightMeters", "depthMeters",
+    "mountingMode", "wallId", "wallModelRevisionId",
+] as const;
+
 export type UpsertFloorPlanPlacementRequest = {
     itemId: string;
     itemType: "HVAC";
@@ -27,11 +34,18 @@ export type UpsertFloorPlanPlacementRequest = {
     sourceRevision?: number | null;
     rotationDegrees?: number | null;
     mountingElevationMeters?: number | null;
+    widthMeters?: number | null;
+    heightMeters?: number | null;
+    depthMeters?: number | null;
+    mountingMode?: EquipmentMountingMode | null;
+    wallId?: string | null;
+    wallModelRevisionId?: string | null;
     alignmentConfirmed?: true;
 };
 
 export type FloorPlanPlacement = Omit<UpsertFloorPlanPlacementRequest, "alignmentConfirmed"> & {
     alignmentStatus?: "UNVERIFIED_LEGACY" | "CURRENT_SOURCE" | "STALE_SOURCE";
+    wallReferenceStatus?: "CURRENT" | "STALE" | null;
 };
 
 export type UploadFloorPlanRequest = {
