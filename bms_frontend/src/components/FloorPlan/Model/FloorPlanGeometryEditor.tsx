@@ -10,7 +10,7 @@ import {
 import { applyGeometryRepairs, diagnoseGeometry, type RepairIssue } from "./geometryRepair";
 import FloorPlanModelReviewPanel from "./FloorPlanModelReviewPanel";
 import { pointInSourceImage } from "./sourcePlanImage";
-import RegisteredPlan from "./RegisteredPlan";
+import RegisteredPlan, { FITTED_PLAN_VIEW, MAX_PLAN_ZOOM, type PlanView } from "./RegisteredPlan";
 
 const layers = ["walls", "rooms", "doors", "windows"] as const;
 type Layer = typeof layers[number];
@@ -47,6 +47,15 @@ function pointList(points: SourcePoint[]) {
   return points.map(([x, y]) => `${x},${y}`).join(" ");
 }
 
+function wallView(wall: Wall, source: GeometryDocument["source"], zoom: number): PlanView {
+  const [a, b] = [wall.start, wall.end];
+  const span = Math.max(Math.abs(a[0] - b[0]) / source.width, Math.abs(a[1] - b[1]) / source.height);
+  return {
+    zoom: Math.max(1, Math.min(MAX_PLAN_ZOOM, Math.max(2, zoom), 0.8 / span)),
+    center: [(a[0] + b[0]) / (2 * source.width), (a[1] + b[1]) / (2 * source.height)],
+  };
+}
+
 export default function FloorPlanGeometryEditor({
   imageUrl, geometry, busy, onChange, onVerification, undo, redo, repairIssues, repairTarget, repairDisabled, repairBaseline,
 }: {
@@ -77,8 +86,12 @@ export default function FloorPlanGeometryEditor({
   const [distance, setDistance] = useState("");
   const [problem, setProblem] = useState("");
   const [snapping, setSnapping] = useState(true);
-  const [zoom, setZoom] = useState(1);
-  const [offset, setOffset] = useState<[number, number]>([0, 0]);
+  const [planView, setPlanView] = useState<PlanView>(() => {
+    const wall = geometry.walls.find(({ id }) => id === repairTarget?.wallId);
+    return wall ? wallView(wall, geometry.source, 1) : FITTED_PLAN_VIEW;
+  });
+  const { zoom, center } = planView;
+  const fitted = zoom === 1 && center[0] === 0.5 && center[1] === 0.5;
   const [opacity, setOpacity] = useState(1);
   const [panning, setPanning] = useState(false);
   const drag = useRef<WallDrag | null>(null);
@@ -115,6 +128,7 @@ export default function FloorPlanGeometryEditor({
     setFocusedIssue(issue?.id);
     const index = walls.findIndex(({ id }) => issue?.wallIds.includes(id));
     setSelection(index < 0 ? { layer: "buildingBoundary", index: 0 } : { layer: "walls", index });
+    if (index >= 0) setPlanView((view) => wallView(walls[index], source, view.zoom));
   }
 
   function toggleRepair(id: string, checked: boolean) {
@@ -445,11 +459,11 @@ export default function FloorPlanGeometryEditor({
         <BmsButton type="button" size="sm" variant="secondary" aria-pressed={panning}
           disabled={!verified} onClick={() => setPanning((value) => !value)}>Pan</BmsButton>
         <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || zoom <= 1}
-          onClick={() => { setZoom(Math.max(1, zoom / 1.5)); setOffset([0, 0]); }}>Zoom out</BmsButton>
-        <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || zoom >= 6}
-          onClick={() => setZoom(Math.min(6, zoom * 1.5))}>Zoom in</BmsButton>
-        <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || zoom === 1}
-          onClick={() => { setZoom(1); setOffset([0, 0]); }}>Fit to screen</BmsButton>
+          onClick={() => setPlanView((view) => ({ ...view, zoom: Math.max(1, view.zoom / 1.5) }))}>Zoom out</BmsButton>
+        <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || zoom >= MAX_PLAN_ZOOM}
+          onClick={() => setPlanView((view) => ({ ...view, zoom: Math.min(MAX_PLAN_ZOOM, view.zoom * 1.5) }))}>Zoom in</BmsButton>
+        <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || fitted}
+          onClick={() => setPlanView(FITTED_PLAN_VIEW)}>Fit to screen</BmsButton>
         <label className="flex items-center gap-2 text-xs text-slate-200">
           Image opacity
           <input className="w-20" type="range" min={0} max={1} step={0.05} value={opacity} disabled={!verified}
@@ -503,7 +517,7 @@ export default function FloorPlanGeometryEditor({
           imageLoadError={imageLoadError}
           source={source}
           onReady={(ready) => { setVerified(ready); onVerification(ready); }}
-          viewport={{ zoom, offset, opacity, panning, onPan: setOffset }}
+          viewport={{ view: planView, opacity, panning, canNavigate: () => !drag.current, onViewChange: setPlanView }}
         >
           {verified && (
             <svg

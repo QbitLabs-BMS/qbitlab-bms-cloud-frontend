@@ -1,6 +1,18 @@
-import { useEffect, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode, type Ref } from "react";
+import { useEffect, useEffectEvent, useRef, useState,
+  type Dispatch, type MouseEvent, type PointerEvent, type ReactNode, type Ref, type SetStateAction,
+} from "react";
 import type { GeometryDocument } from "./geometry";
 import { verifiedSourceRaster } from "./sourcePlanImage";
+
+export type PlanView = { zoom: number; center: readonly [number, number] };
+export const FITTED_PLAN_VIEW: PlanView = { zoom: 1, center: [0.5, 0.5] };
+export const MAX_PLAN_ZOOM = 6;
+
+// Keeping the viewport centre on the raster lets every corner reach the middle
+// of the viewport, with part of the plan always visible.
+function boundedCenter(x: number, y: number): PlanView["center"] {
+  return [Math.max(0, Math.min(1, x)), Math.max(0, Math.min(1, y))];
+}
 
 function readSourceImage(imageUrl: string, sha256: string, signal: AbortSignal) {
   return fetch(imageUrl, { signal }).then(async (response) => {
@@ -19,37 +31,125 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
   imageRef?: Ref<HTMLImageElement>;
   onPick?: (event: MouseEvent<HTMLImageElement>) => void;
   viewport?: {
-    zoom: number;
-    offset: [number, number];
+    view: PlanView;
     opacity: number;
     panning: boolean;
-    onPan: (offset: [number, number]) => void;
+    canNavigate: () => boolean;
+    onViewChange: Dispatch<SetStateAction<PlanView>>;
   };
 }) {
   const [result, setResult] = useState<{ wrapperUrl: string; sha256: string; url?: string; error?: string }>();
   const image = result?.wrapperUrl === resolvedImageUrl && result.sha256 === source.sha256 ? result : undefined;
   const [verifiedUrl, setVerifiedUrl] = useState<string>();
   const [dimensionError, setDimensionError] = useState(false);
-  const pan = useRef<{ pointer: number; x: number; y: number; offset: [number, number] } | null>(null);
+  const plan = useRef<HTMLDivElement>(null);
+  const pointerOver = useRef(false);
+  const space = useRef(false);
+  const suppressClick = useRef(false);
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const [grabbing, setGrabbing] = useState(false);
+  const pan = useRef<{ pointer: number; x: number; y: number; width: number; height: number; view: PlanView } | null>(null);
+  const ready = !!image?.url && image.url === verifiedUrl;
+  const navigationReady = ready && !!viewport;
+  const grab = navigationReady && (viewport.panning || spaceHeld || grabbing);
 
   function startPan(event: PointerEvent<HTMLDivElement>) {
-    if (!viewport?.panning || event.button !== 0) return;
+    if (pan.current) return;
+    suppressClick.current = false;
+    const panButton = event.button === 1 || event.button === 0 && (viewport?.panning || space.current);
+    if (!navigationReady || !panButton || !viewport.canNavigate()) return;
+    const { width, height } = event.currentTarget.getBoundingClientRect();
+    if (!width || !height) return;
     event.preventDefault();
     event.stopPropagation();
-    pan.current = { pointer: event.pointerId, x: event.clientX, y: event.clientY, offset: viewport.offset };
+    suppressClick.current = true;
+    pan.current = { pointer: event.pointerId, x: event.clientX, y: event.clientY, width, height, view: viewport.view };
     event.currentTarget.setPointerCapture(event.pointerId);
+    setGrabbing(true);
   }
 
   function movePan(event: PointerEvent<HTMLDivElement>) {
     const gesture = pan.current;
     if (!viewport || gesture?.pointer !== event.pointerId) return;
-    const maxX = event.currentTarget.clientWidth * (viewport.zoom - 1) / 2;
-    const maxY = event.currentTarget.clientHeight * (viewport.zoom - 1) / 2;
-    viewport.onPan([
-      Math.max(-maxX, Math.min(maxX, gesture.offset[0] + event.clientX - gesture.x)),
-      Math.max(-maxY, Math.min(maxY, gesture.offset[1] + event.clientY - gesture.y)),
-    ]);
+    event.stopPropagation();
+    const { zoom, center } = gesture.view;
+    viewport.onViewChange({ zoom, center: boundedCenter(
+      center[0] - (event.clientX - gesture.x) / gesture.width / zoom,
+      center[1] - (event.clientY - gesture.y) / gesture.height / zoom,
+    ) });
   }
+
+  function finishPan(event: PointerEvent<HTMLDivElement>) {
+    if (pan.current?.pointer !== event.pointerId) return;
+    event.stopPropagation();
+    pan.current = null;
+    setGrabbing(false);
+  }
+
+  function ignorePanClick(event: MouseEvent<HTMLDivElement>) {
+    if (!suppressClick.current && event.button !== 1) return;
+    event.preventDefault();
+    event.stopPropagation();
+    suppressClick.current = false;
+  }
+
+  const zoomAtPointer = useEffectEvent((event: WheelEvent, element: HTMLDivElement) => {
+    if (!viewport || event.deltaY === 0) return;
+    event.preventDefault();
+    if (pan.current || !viewport.canNavigate()) return;
+    const { left, top, width, height } = element.getBoundingClientRect();
+    if (!width || !height) return;
+    const x = (event.clientX - left) / width - 0.5;
+    const y = (event.clientY - top) / height - 0.5;
+    const pixels = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? height : 1);
+    viewport.onViewChange((view) => {
+      const zoom = Math.max(1, Math.min(MAX_PLAN_ZOOM, view.zoom * Math.exp(-pixels * 0.002)));
+      if (zoom === view.zoom) return view;
+      const shift = 1 / view.zoom - 1 / zoom;
+      return { zoom, center: boundedCenter(view.center[0] + x * shift, view.center[1] + y * shift) };
+    });
+  });
+
+  useEffect(() => {
+    const element = plan.current;
+    if (!navigationReady || !element) return;
+    const wheel = (event: WheelEvent) => zoomAtPointer(event, element);
+    function holdSpace(event: KeyboardEvent) {
+      if (event.code !== "Space" || event.altKey || event.ctrlKey || event.metaKey ||
+          (!pointerOver.current && document.activeElement !== element)) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select"))) return;
+      event.preventDefault();
+      space.current = true;
+      setSpaceHeld(true);
+    }
+    function releaseSpace(event?: KeyboardEvent) {
+      if (event && event.code !== "Space") return;
+      if (event && space.current) event.preventDefault();
+      space.current = false;
+      setSpaceHeld(false);
+    }
+    function blur() {
+      releaseSpace();
+      const gesture = pan.current;
+      pan.current = null;
+      setGrabbing(false);
+      if (gesture && element?.hasPointerCapture(gesture.pointer)) element.releasePointerCapture(gesture.pointer);
+    }
+
+    element.addEventListener("wheel", wheel, { passive: false });
+    window.addEventListener("keydown", holdSpace);
+    window.addEventListener("keyup", releaseSpace);
+    window.addEventListener("blur", blur);
+    return () => {
+      element.removeEventListener("wheel", wheel);
+      window.removeEventListener("keydown", holdSpace);
+      window.removeEventListener("keyup", releaseSpace);
+      window.removeEventListener("blur", blur);
+      pointerOver.current = false;
+      blur();
+    };
+  }, [navigationReady]);
 
   useEffect(() => {
     if (!resolvedImageUrl) return;
@@ -75,7 +175,6 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
     };
   }, [resolvedImageUrl, source.sha256]);
 
-  const ready = !!image?.url && image.url === verifiedUrl;
   const error = imageLoadError || image?.error || (dimensionError && "Image dimensions do not match this draft.");
   const imageMarkup = !error && image?.url && (
     <>
@@ -109,15 +208,26 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
       {error && <><p role="alert" className="p-2 text-sm text-amber-200">{error}</p>{fallback}</>}
       {!error && !image?.url && <p role="status" className="p-2 text-sm text-slate-300">Verifying original floor plan image…</p>}
       {!error && image?.url && (
-        <div className={`relative mx-auto ${viewport ? "touch-none overflow-hidden" : ""} ${viewport?.panning ? "cursor-grab active:cursor-grabbing" : ""}`}
+        <div
+          ref={viewport ? plan : undefined}
+          className={`relative mx-auto ${viewport ? "touch-none overflow-hidden" : ""} ${grab ? grabbing ? "cursor-grabbing" : "cursor-grab" : ""}`}
           style={{ width: `min(100%, calc(70dvh * ${source.width / source.height}))` }}
           aria-label={viewport ? "Plan viewport" : undefined}
-          onPointerDownCapture={viewport ? startPan : undefined} onPointerMove={viewport ? movePan : undefined}
-          onLostPointerCapture={viewport ? () => { pan.current = null; } : undefined}>
+          tabIndex={viewport ? 0 : undefined}
+          onPointerEnter={viewport ? () => { pointerOver.current = true; } : undefined}
+          onPointerLeave={viewport ? () => { pointerOver.current = false; } : undefined}
+          onPointerDownCapture={viewport ? startPan : undefined}
+          onPointerMoveCapture={viewport ? movePan : undefined}
+          onPointerUpCapture={viewport ? finishPan : undefined}
+          onPointerCancelCapture={viewport ? finishPan : undefined}
+          onLostPointerCapture={viewport ? finishPan : undefined}
+          onClickCapture={viewport ? ignorePanClick : undefined}
+          onAuxClickCapture={viewport ? ignorePanClick : undefined}
+        >
           {viewport ? (
             <div className="relative" style={{
-              transform: `translate(${viewport.offset[0]}px, ${viewport.offset[1]}px) scale(${viewport.zoom})`,
-              pointerEvents: viewport.panning ? "none" : undefined,
+              transform: `translate(${(0.5 - viewport.view.center[0]) * viewport.view.zoom * 100}%, ${(0.5 - viewport.view.center[1]) * viewport.view.zoom * 100}%) scale(${viewport.view.zoom})`,
+              pointerEvents: grab ? "none" : undefined,
             }}>{imageMarkup}</div>
           ) : imageMarkup}
         </div>

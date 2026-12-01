@@ -345,3 +345,98 @@ it("locates verified issue walls, previews changes and applies only the selected
   expect(screen.getByText("1 unresolved issue · 1 safe repair")).toBeVisible();
   expect(screen.queryByLabelText("Proposed wall first")).toBeNull();
 });
+
+function navigationViewport() {
+  const viewport = screen.getByLabelText("Plan viewport") as HTMLDivElement;
+  const overlay = screen.getByLabelText("Geometry overlay");
+  viewport.getBoundingClientRect = () => new DOMRect(20, 40, 500, 400);
+  viewport.setPointerCapture = vi.fn();
+  const view = () => {
+    const [x, y, zoom] = overlay.parentElement!.style.transform.match(/-?[\d.]+/g)!.map(Number);
+    return { zoom, center: [0.5 - x / zoom / 100, 0.5 - y / zoom / 100] };
+  };
+  return { viewport, overlay, view };
+}
+
+it("plan navigation pans at fit zoom and consumes temporary pan gestures before editing", async () => {
+  const { changed } = open();
+  await loadPlan();
+  const { viewport, overlay, view } = navigationViewport();
+  const start = { pointerId: 1, clientX: 270, clientY: 240 };
+  const end = { ...start, clientX: 770, clientY: 640 };
+  const drag = (target: Element, mouseButton: number) => {
+    fireEvent.pointerDown(target, { ...start, button: mouseButton });
+    expect(viewport).toHaveClass("cursor-grabbing");
+    fireEvent.pointerMove(viewport, end);
+    fireEvent.pointerUp(viewport, { ...end, button: mouseButton });
+  };
+
+  fireEvent.click(button("Pan"));
+  expect(viewport).toHaveClass("cursor-grab");
+  drag(viewport, 0);
+  expect(view()).toEqual({ zoom: 1, center: [0, 0] });
+  expect(button("Fit to screen")).toBeEnabled();
+  fireEvent.click(button("Fit to screen"));
+  expect(view()).toEqual({ zoom: 1, center: [0.5, 0.5] });
+
+  fireEvent.click(button("Select / drag"));
+  fireEvent.click(button("Add wall"));
+  drag(overlay, 1);
+  fireEvent(overlay, new MouseEvent("auxclick", { button: 1, bubbles: true }));
+  expect(screen.getByText(/Select the wall's start point/)).toBeVisible();
+  expect(view()).toEqual({ zoom: 1, center: [0, 0] });
+
+  fireEvent.click(button("Fit to screen"));
+  fireEvent.pointerOver(viewport);
+  fireEvent.keyDown(window, { code: "Space" });
+  expect(viewport).toHaveClass("cursor-grab");
+  drag(overlay, 0);
+  fireEvent.click(overlay, { clientX: 270, clientY: 240 });
+  fireEvent.keyUp(window, { code: "Space" });
+  expect(viewport).not.toHaveClass("cursor-grab");
+  expect(viewport).not.toHaveClass("cursor-grabbing");
+  expect(screen.getByText(/Select the wall's start point/)).toBeVisible();
+  expect(changed).not.toHaveBeenCalled();
+});
+
+it("plan navigation anchors wheel zoom at the pointer and keeps position for button zoom", async () => {
+  open();
+  await loadPlan();
+  const { viewport, view } = navigationViewport();
+  const pointer = [0.2, -0.2];
+  fireEvent.wheel(viewport, { clientX: 370, clientY: 160, deltaY: -240 });
+  const zoomed = view();
+  expect(zoomed.zoom).toBeGreaterThan(1);
+  expect(zoomed.center[0] + pointer[0] / zoomed.zoom).toBeCloseTo(0.7);
+  expect(zoomed.center[1] + pointer[1] / zoomed.zoom).toBeCloseTo(0.3);
+  fireEvent.click(button("Zoom in"));
+  expect(view().zoom).toBeCloseTo(zoomed.zoom * 1.5);
+  expect(view().center[0]).toBeCloseTo(zoomed.center[0]);
+  expect(view().center[1]).toBeCloseTo(zoomed.center[1]);
+  fireEvent.click(button("Zoom out"));
+  expect(view().zoom).toBeCloseTo(zoomed.zoom);
+  fireEvent.click(button("Fit to screen"));
+  expect(view()).toEqual({ zoom: 1, center: [0.5, 0.5] });
+});
+
+it("plan navigation centres the located wall and follows next and previous issues", async () => {
+  open({
+    ...geometry, doors: [], windows: [], scale: { calibrated: true, metersPerPixel: 0.02 },
+    walls: [
+      { id: "north-a", start: [5, 15], end: [20, 15], thicknessPx: 6 },
+      { id: "north-b", start: [21, 15], end: [45, 15], thicknessPx: 6 },
+      { id: "south-a", start: [50, 60], end: [70, 60], thicknessPx: 6 },
+      { id: "south-b", start: [71, 60], end: [96, 60], thicknessPx: 6 },
+    ],
+  }, { wallId: "north-b" });
+  await loadPlan();
+  const { view } = navigationViewport();
+  expect(view().center[0]).toBeCloseTo(0.33);
+  expect(view().center[1]).toBeCloseTo(15 / 80);
+  fireEvent.click(button("Next issue"));
+  expect(view().center[0]).toBeCloseTo(0.6);
+  expect(view().center[1]).toBeCloseTo(0.75);
+  fireEvent.click(button("Previous issue"));
+  expect(view().center[0]).toBeCloseTo(0.125);
+  expect(view().center[1]).toBeCloseTo(15 / 80);
+});
