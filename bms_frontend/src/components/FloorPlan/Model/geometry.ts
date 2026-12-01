@@ -15,6 +15,16 @@ export type ModelBox = {
   wallId?: string;
 };
 
+export type GeometryIssueType = "endpoint" | "gap" | "alignment" | "fragment" | "duplicate" | "junction" | "opening" | "invalid";
+export type GeometryIssue = {
+  id: string;
+  type: GeometryIssueType;
+  severity: "error" | "warning";
+  wallIds: readonly string[];
+  endpoints?: readonly { wallId: string; edge: "start" | "end" }[];
+  message: string;
+};
+
 export type BuildingScene = {
   source?: GeometryDocument["source"];
   bounds: {
@@ -33,7 +43,7 @@ export type BuildingScene = {
   ceilingHeight?: number;
   wallMesh?: WallMesh;
   floorMesh?: ReturnType<typeof buildFloorMesh>;
-  issues?: readonly string[];
+  issues?: readonly GeometryIssue[];
   invalidElementIds?: readonly string[];
 };
 
@@ -285,7 +295,7 @@ function pointSegmentDistance(point: PlanPoint, segment: Segment) {
   return Math.hypot(along - Math.max(0, Math.min(length, along)), offset);
 }
 
-function segmentIntersection(a: Segment, b: Segment) {
+export function segmentIntersection(a: Segment, b: Segment) {
   const ax = a.end[0] - a.start[0], ay = a.end[1] - a.start[1];
   const bx = b.end[0] - b.start[0], by = b.end[1] - b.start[1];
   const denominator = ax * by - ay * bx;
@@ -419,6 +429,29 @@ export function geometryEditIssue(previous: GeometryDocument, next: GeometryDocu
         const old = oldWalls.get(wall.id);
         return !old || !prior || !cutsOpening(old, prior);
       })) return `This edit would block the opening ${opening.id}.`;
+    }
+  }
+}
+
+// Automatic repairs have tighter opening protection than deliberate edits.
+export function repairOpeningIssue(changes: readonly { before: GeometryWall; after?: GeometryWall }[],
+  openings: readonly GeometryDocument["doors"][number][]) {
+  for (const { before, after } of changes) {
+    for (const opening of openings) {
+      if (!after) {
+        if (opening.wallRefs.includes(before.id)) return `Wall ${before.id} anchors opening ${opening.id}.`;
+        continue;
+      }
+      const margin = Math.max(before.thicknessPx, after.thicknessPx) / 2 + 2;
+      const movingOpeningEdge = (["start", "end"] as const).some((edge) =>
+        sourceDistance(before[edge], after[edge]) > EPSILON &&
+        Math.min(pointSegmentDistance(before[edge], opening), pointSegmentDistance(after[edge], opening)) <= margin);
+      const length = lengthOf(opening);
+      const inset = Math.min(length / 4, margin);
+      const interior = { start: pointAlong(opening, inset, length), end: pointAlong(opening, length - inset, length) };
+      if (movingOpeningEdge || cutsOpening(after, opening) || segmentDistance(after, interior) < margin - 2) {
+        return `Repair affects opening ${opening.id}.`;
+      }
     }
   }
 }
@@ -653,7 +686,7 @@ function validPlanElements(plan: BuildingPlan, invalid: Set<string>) {
   return { ...plan, floor: verifiedFloor, rooms: verifiedRooms, walls: [...byId.values()], openings: verifiedOpenings };
 }
 
-function joinRenderWalls(walls: readonly PlanWall[], openings: readonly PlanOpening[], issues: string[]) {
+function joinRenderWalls(walls: readonly PlanWall[], openings: readonly PlanOpening[], issues: GeometryIssue[]) {
   const near = 2;
   const meetsOpening = (point: PlanPoint) =>
     openings.some((opening) => pointSegmentDistance(point, opening) <= near);
@@ -699,7 +732,13 @@ function joinRenderWalls(walls: readonly PlanWall[], openings: readonly PlanOpen
         candidates.push(pointAlong({ start: anchor, end: point }, sourceDistance(anchor, intersection) + extension, length));
       }
       if (candidates.length && candidates.every((next) => sourceDistance(next, candidates[0]) <= 0.1)) return candidates[0];
-      if (gap || candidates.length > 1) issues.push(`Review the junction at wall ${wall.id}.`);
+      if (gap || candidates.length > 1) {
+        const edge = point === wall.start ? "start" : "end";
+        issues.push({
+          id: JSON.stringify(["render-junction", wall.id, edge]), type: "junction", severity: "warning",
+          wallIds: [wall.id], endpoints: [{ wallId: wall.id, edge }], message: `Review the junction at wall ${wall.id}.`,
+        });
+      }
       return point;
     }
     const start = join(wall.start, wall.end), end = join(wall.end, wall.start);
@@ -781,7 +820,7 @@ export function buildScene(sourcePlan: BuildingPlan, tolerant = false, invalidId
   const wallById = new Map(plan.walls.map((wall) => [wall.id, wall]));
   const scale = plan.metersPerPixel ?? previewScale(plan, wallById);
   const wallHeight = plan.wallHeightMeters;
-  const issues: string[] = [];
+  const issues: GeometryIssue[] = [];
   const renderWalls = joinRenderWalls(plan.walls, plan.openings, issues);
 
   const walls: ModelBox[] = [];
@@ -815,8 +854,12 @@ export function buildScene(sourcePlan: BuildingPlan, tolerant = false, invalidId
       }
     }
     if (conflicts.length) {
-      issues.push(`Walls ${conflicts.join(", ")} cross opening ${opening.id ?? opening.kind}.`);
-      invalid.add(opening.id ?? opening.kind);
+      const id = opening.id ?? opening.kind;
+      issues.push({
+        id: JSON.stringify(["opening", id]), type: "opening", severity: "error", wallIds: conflicts,
+        message: `Walls ${conflicts.join(", ")} cross opening ${id}.`,
+      });
+      invalid.add(id);
       continue;
     }
     for (const { wallId, interval } of affected) {
@@ -883,7 +926,7 @@ export function buildScene(sourcePlan: BuildingPlan, tolerant = false, invalidId
       wallMesh: buildWallMesh(ownedFirst),
       floorMesh: buildFloorMesh(floor, rooms),
       ceilingHeight: wallHeight,
-      issues: [...new Set(issues)],
+      issues,
       invalidElementIds: [...invalid],
       worldUnitsPerSourcePixel: scale,
       estimatedScale: plan.metersPerPixel === null,

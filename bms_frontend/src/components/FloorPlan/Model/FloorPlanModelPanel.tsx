@@ -8,6 +8,7 @@ import { onSessionLoss } from "@/keycloak";
 import FloorPlanGeometryEditor from "./FloorPlanGeometryEditor";
 import { buildGeometryScene, changedWallIds, isModelReviewed, PROVISIONAL_OPENING_HEIGHTS,
   type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
+import { diagnoseGeometry, geometryIssueLabels, type RepairIssue } from "./geometryRepair";
 import type { EquipmentEditing } from "./EquipmentPlacementEditor";
 import {
   errorStatus, readModelRevisions, useDraftCorrections, useFloorPlanModel, type FloorPlanModelReader, type ModelAudience,
@@ -74,9 +75,45 @@ function validationMessage(error: unknown) {
   }
 }
 
+function GeometryDiagnostics({ issues, onLocate, onRepair }: {
+  issues: readonly RepairIssue[];
+  onLocate?: (issue: RepairIssue, wallId: string) => void;
+  onRepair?: () => void;
+}) {
+  if (!issues.length) return null;
+  return (
+    <details className="rounded-lg border border-white/15 bg-slate-950 px-3 py-2 text-sm text-slate-200">
+      <summary className="cursor-pointer font-medium">{issues.length} geometry {issues.length === 1 ? "issue" : "issues"}</summary>
+      <div className="mt-2 space-y-3">
+        {onRepair && <BmsButton type="button" size="sm" variant="secondary" onClick={onRepair}>Repair Geometry</BmsButton>}
+        {(["error", "warning"] as const).map((severity) => {
+          const matches = issues.filter((issue) => issue.severity === severity);
+          if (!matches.length) return null;
+          const types = [...new Set(matches.map(({ type }) => type))];
+          return <section key={severity} aria-label={severity === "error" ? "Errors" : "Warnings"}>
+            <h3 className="font-semibold">{severity === "error" ? "Errors" : "Warnings"} ({matches.length})</h3>
+            {types.map((type) => <details className="mt-1 pl-3" key={type}>
+              <summary className="cursor-pointer">{geometryIssueLabels[type]} ({matches.filter((issue) => issue.type === type).length})</summary>
+              <ul className="mt-1 space-y-1">
+                {matches.filter((issue) => issue.type === type).map((issue) => <li key={issue.id} className="flex flex-wrap items-center gap-x-2">
+                  <span>{issue.message}</span>
+                  {onLocate && issue.wallIds.map((id) => <BmsButton key={id} type="button" size="sm" variant="secondary"
+                    aria-label={`Locate and Repair ${id}`} onClick={() => onLocate(issue, id)}>Locate and Repair {id}</BmsButton>)}
+                </li>)}
+              </ul>
+            </details>)}
+          </section>;
+        })}
+      </div>
+    </details>
+  );
+}
+
 function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUrl, children, equipment, equipmentPreview, equipmentEditing }: Props) {
   const { working, stage, setAttemptedGeometry, clear } = useDraftCorrections(scope, audience);
   const [selectedView, setSelectedView] = useState<ModelView | null>(working ? "editor" : null);
+  const [repairTarget, setRepairTarget] = useState<{ issueId?: string; wallId?: string }>();
+  const [repairNotice, setRepairNotice] = useState("");
   const [editorCycle, setEditorCycle] = useState(0);
   const [verifiedSource, setVerifiedSource] = useState<string>();
   const [saving, setSaving] = useState(false);
@@ -119,6 +156,16 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const view = selectedView ?? (model.autoPreview ? "model" : "plan");
   const scene = view === "latest" ? newestBase?.scene : view === "published" ? model.published?.scene : draftScene;
   const showModel = !!scene && (view === "model" || view === "published" || view === "latest");
+  const editorGeometry = working?.geometry ?? base?.geometry;
+  const editorScene = working ? workingScene : base?.scene;
+  const visibleGeometry = view === "published" ? model.published?.geometry :
+    view === "latest" ? newestBase?.geometry : working?.geometry ?? model.draft?.geometry ??
+      (previewOnPublishedGeometry ? model.published?.geometry : undefined);
+  const mountedWallIds = useMemo(() => equipment?.placements.flatMap((item) =>
+    item.mountingMode === "WALL" && item.wallId ? [item.wallId] : []) ?? [], [equipment]);
+  const editorIssues = useMemo(() => diagnoseGeometry(editorGeometry, editorScene, mountedWallIds), [editorGeometry, editorScene, mountedWallIds]);
+  const visibleIssues = useMemo(() => visibleGeometry === editorGeometry && scene === editorScene ? editorIssues :
+    diagnoseGeometry(visibleGeometry, scene, mountedWallIds), [visibleGeometry, scene, editorGeometry, editorScene, editorIssues, mountedWallIds]);
   const planSource = (currentBase?.scene ?? model.scene)?.source;
   const editing = audience === "admin" && (view === "published" || view === "model" && previewOnPublishedGeometry)
     ? equipmentEditing : undefined;
@@ -142,6 +189,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
 
   const previewAvailable = !!draftScene;
   const saveUnconfirmed = !!working?.attemptedGeometry;
+  const canRepair = canEdit && !saving && !saveUnconfirmed && !hasConflict && !model.busy && !model.problem && !model.draftProblem;
   const workingValid = !!workingScene && !workingScene.invalidElementIds?.length;
   const canSave = !!working && canEdit && !saveUnconfirmed && workingValid && verified && !model.busy &&
     !model.problem && !model.draftProblem && !hasConflict;
@@ -158,6 +206,18 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     });
     return () => { abort(); unsubscribe(); };
   }, []);
+
+  function openRepairs(issue?: RepairIssue, wallId?: string) {
+    if (!canRepair) return;
+    const match = issue && editorIssues.find(({ id }) => id === issue.id);
+    if (issue && visibleGeometry !== editorGeometry && !match) {
+      setRepairNotice("This issue belongs to another revision. Open Repair Geometry to inspect the current editable revision.");
+      return;
+    }
+    setRepairNotice("");
+    setRepairTarget({ issueId: match?.id ?? issue?.id, wallId: wallId ?? match?.wallIds[0] ?? issue?.wallIds[0] });
+    setSelectedView("editor");
+  }
 
   function recordGeometry(next: GeometryDocument) {
     if (!base || saving || saveUnconfirmed) return;
@@ -348,7 +408,11 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           </BmsButton>
           {canEdit && (
             <BmsButton type="button" size="sm" variant={view === "editor" ? "primary" : "secondary"}
-              aria-pressed={view === "editor"} onClick={() => setSelectedView("editor")}>
+              aria-pressed={view === "editor"} onClick={() => {
+                setRepairTarget(undefined);
+                setRepairNotice("");
+                setSelectedView("editor");
+              }}>
               <Pencil size={16} aria-hidden /> Edit geometry
             </BmsButton>
           )}
@@ -415,6 +479,10 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             imageUrl={imageUrl}
             geometry={working?.geometry ?? base.geometry}
             busy={saving || saveUnconfirmed}
+            repairDisabled={!canRepair}
+            repairIssues={editorIssues}
+            repairTarget={repairTarget}
+            repairBaseline={editorScene}
             onChange={recordGeometry}
             onVerification={(ready) => setVerifiedSource(ready ? sourceKey : undefined)}
             undo={activeHistory?.past.length ? () => restoreGeometry("undo") : undefined}
@@ -475,8 +543,6 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
               (item.widthMeters == null || item.heightMeters == null || item.depthMeters == null)) && <li>Equipment without custom dimensions uses subtype estimates.</li>}
             {!!staleWallEquipment?.length && <li>Stale wall references: {staleWallEquipment.map((item) => item.itemName).join(", ")}.</li>}
             {scene.reviewRequired && <li>Manual review required.</li>}
-            {!!scene.invalidElementIds?.length && <li>Invalid geometry: {scene.invalidElementIds.join(", ")}.</li>}
-            {scene.issues?.map((issue) => <li key={issue}>{issue}</li>)}
             <li>{scene.estimatedScale ? "Uncalibrated scale. Estimated preview proportions." : "Calibrated plan scale."}</li>
             {(scene.frames.length > 0 || scene.glazing.length > 0) && (
               scene.estimatedScale ? <li>Opening heights are estimated.</li> : (
@@ -487,6 +553,9 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
               )
             )}
           </ul>
+          <GeometryDiagnostics issues={visibleIssues} onLocate={canRepair ? openRepairs : undefined}
+            onRepair={canRepair ? () => openRepairs() : undefined} />
+          {repairNotice && <p role="status" className="text-sm text-amber-200">{repairNotice}</p>}
           <ViewerBoundary onReturnToPlan={() => setSelectedView(working ? "editor" : "plan")}>
             <Suspense fallback={<p role="status" className="p-4 text-slate-300">Loading 3D viewer…</p>}>
               <BuildingModelViewer scene={scene} equipment={displayedEquipment}

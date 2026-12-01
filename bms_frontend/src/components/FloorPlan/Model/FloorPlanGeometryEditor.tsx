@@ -5,8 +5,9 @@ import { useProtectedImageUrl } from "@/hooks/useProtectedImageUrl";
 import {
   calibrateScale, disconnectedWallEndpoints, elementNeedsReview, geometryEditIssue, isSimpleSourcePolygon,
   joinGeometryWalls, placeGeometryOpening, reopenGeometryReview, snapWallPoint, sourceDistance,
-  type GeometryDocument, type OpeningLayer, type SnapGuide, type SourcePoint,
+  type BuildingScene, type GeometryDocument, type OpeningLayer, type SnapGuide, type SourcePoint,
 } from "./geometry";
+import { applyGeometryRepairs, diagnoseGeometry, type RepairIssue } from "./geometryRepair";
 import FloorPlanModelReviewPanel from "./FloorPlanModelReviewPanel";
 import { pointInSourceImage } from "./sourcePlanImage";
 import RegisteredPlan from "./RegisteredPlan";
@@ -46,7 +47,9 @@ function pointList(points: SourcePoint[]) {
   return points.map(([x, y]) => `${x},${y}`).join(" ");
 }
 
-export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onChange, onVerification, undo, redo }: {
+export default function FloorPlanGeometryEditor({
+  imageUrl, geometry, busy, onChange, onVerification, undo, redo, repairIssues, repairTarget, repairDisabled, repairBaseline,
+}: {
   imageUrl: string;
   geometry: GeometryDocument;
   busy: boolean;
@@ -54,10 +57,20 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
   onVerification: (verified: boolean) => void;
   undo?: () => void;
   redo?: () => void;
+  repairIssues?: readonly RepairIssue[];
+  repairTarget?: { issueId?: string; wallId?: string };
+  repairDisabled?: boolean;
+  repairBaseline?: BuildingScene;
 }) {
   const { resolvedImageUrl, imageLoadError } = useProtectedImageUrl(imageUrl);
   const [verified, setVerified] = useState(false);
-  const [selection, setSelection] = useState<Selection>({ layer: "buildingBoundary", index: 0 });
+  const [selection, setSelection] = useState<Selection>(() => {
+    const index = geometry.walls.findIndex(({ id }) => id === repairTarget?.wallId);
+    return index === -1 ? { layer: "buildingBoundary", index: 0 } : { layer: "walls", index };
+  });
+  const [showRepairs, setShowRepairs] = useState(!!repairTarget);
+  const [focusedIssue, setFocusedIssue] = useState(repairTarget?.issueId);
+  const [repairSelection, setRepairSelection] = useState<{ document: GeometryDocument; ids: ReadonlySet<string> }>();
   const [reviewSelection, setReviewSelection] = useState<Set<string>>(() => new Set());
   const [pick, setPick] = useState<Pick>();
   const [calibration, setCalibration] = useState<[SourcePoint, SourcePoint]>();
@@ -84,6 +97,49 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
     selection.layer === "rooms" ? rooms[selection.index] : undefined;
   const selected = selectedWall ?? selectedOpening ?? surface;
   const wallUsed = !!selectedWall && [...doors, ...windows].some((opening) => opening.wallRefs.includes(selectedWall.id));
+  const issues = useMemo(() => repairIssues ?? diagnoseGeometry(geometry), [geometry, repairIssues]);
+  const focusedIndex = issues.findIndex(({ id }) => id === focusedIssue);
+  const issueIndex = Math.max(0, focusedIndex);
+  const activeIssue = issues[issueIndex];
+  const safeIssues = issues.filter((issue) => issue.repair);
+  const highlightedWallIds = showRepairs ? activeIssue?.wallIds ?? [] : [];
+  const selectedIds = repairSelection?.document === geometry ? repairSelection.ids : undefined;
+  const repairPreview = showRepairs ? safeIssues.flatMap((issue) => (issue.repair ?? []).map((change) => ({
+    ...change, key: JSON.stringify([issue.id, change.before.id]), selected: selectedIds?.has(issue.id),
+  }))) : [];
+  const retainedDuplicates = showRepairs ? safeIssues.filter(({ type }) => type === "duplicate").flatMap(({ wallIds, repair }) =>
+    walls.filter(({ id }) => wallIds.includes(id) && !repair?.some(({ before }) => before.id === id))) : [];
+  const canApplyRepair = !disabled && !repairDisabled && !pick && !dragPreview;
+
+  function focusIssue(issue?: RepairIssue) {
+    setFocusedIssue(issue?.id);
+    const index = walls.findIndex(({ id }) => issue?.wallIds.includes(id));
+    setSelection(index < 0 ? { layer: "buildingBoundary", index: 0 } : { layer: "walls", index });
+  }
+
+  function toggleRepair(id: string, checked: boolean) {
+    const ids = new Set(selectedIds);
+    if (checked) ids.add(id);
+    else ids.delete(id);
+    setRepairSelection({ document: geometry, ids });
+  }
+
+  function applyRepairs(batch: readonly RepairIssue[]) {
+    if (!canApplyRepair) return;
+    const result = applyGeometryRepairs(geometry, batch, repairBaseline);
+    if (!result.geometry) {
+      setProblem(result.error ?? "The repairs could not be applied.");
+      return;
+    }
+    setProblem("");
+    setReviewSelection(new Set());
+    setRepairSelection(undefined);
+    const id = batch[0]?.repair?.find(({ after }) => after)?.after?.id ?? batch[0]?.wallIds[0];
+    const index = result.geometry.walls.findIndex((wall) => wall.id === id);
+    setSelection(index < 0 ? { layer: "buildingBoundary", index: 0 } : { layer: "walls", index });
+    onChange(result.geometry);
+  }
+
   const points = surface?.polygon ?? (visualWall ? [visualWall.start, visualWall.end] :
     selectedOpening ? [selectedOpening.start, selectedOpening.end] : []);
 
@@ -326,6 +382,7 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
     cancelPick();
     setSelection({ layer: "buildingBoundary", index: 0 });
     setReviewSelection(new Set());
+    setRepairSelection(undefined);
     setCalibration(undefined);
     setProblem("");
     action();
@@ -407,6 +464,39 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
         <BmsButton type="button" size="sm" variant="secondary" disabled={disabled || !!dragPreview || !redo}
           onClick={() => restoreHistory(redo)}>Redo</BmsButton>
       </div>
+      {!!issues.length && <BmsButton type="button" size="sm" variant="secondary" aria-expanded={showRepairs}
+        disabled={!verified} onClick={() => {
+          if (!showRepairs) focusIssue(activeIssue);
+          setShowRepairs((value) => !value);
+        }}>Repair Geometry</BmsButton>}
+      {showRepairs && verified && <section aria-label="Geometry repairs"
+        className="space-y-2 rounded-lg border border-white/15 bg-slate-950 p-3 text-sm text-slate-200">
+        <p role="status">{issues.length} unresolved {issues.length === 1 ? "issue" : "issues"} · {safeIssues.length} safe {safeIssues.length === 1 ? "repair" : "repairs"}</p>
+        {activeIssue && <div className="flex flex-wrap items-center gap-2">
+          <BmsButton type="button" size="sm" variant="secondary" disabled={issueIndex === 0 || !!pick}
+            onClick={() => focusIssue(issues[issueIndex - 1])}>Previous issue</BmsButton>
+          <BmsButton type="button" size="sm" variant="secondary" disabled={issueIndex === issues.length - 1 || !!pick}
+            onClick={() => focusIssue(issues[issueIndex + 1])}>Next issue</BmsButton>
+          <span>{issueIndex + 1} of {issues.length}. {activeIssue.message}
+            {!activeIssue.repair && " Manual review required."}</span>
+        </div>}
+        {!!safeIssues.length && <>
+          <p>Orange shows current walls. Green shows proposed walls.</p>
+          <div className="max-h-36 space-y-1 overflow-auto">
+            {safeIssues.map((issue) => <label key={issue.id} className="flex items-center gap-2">
+              <input type="checkbox" checked={selectedIds?.has(issue.id) ?? false} disabled={!canApplyRepair}
+                onChange={(event) => toggleRepair(issue.id, event.target.checked)} />
+              {issue.message}
+            </label>)}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <BmsButton type="button" size="sm" variant="secondary" disabled={!canApplyRepair || !selectedIds?.size}
+              onClick={() => applyRepairs(safeIssues.filter(({ id }) => selectedIds?.has(id)))}>Apply Selected Repairs</BmsButton>
+            <BmsButton type="button" size="sm" disabled={!canApplyRepair}
+              onClick={() => applyRepairs(safeIssues)}>Apply All Safe Repairs</BmsButton>
+          </div>
+        </>}
+      </section>}
       <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(16rem,21rem)]">
         <RegisteredPlan
           resolvedImageUrl={resolvedImageUrl}
@@ -455,6 +545,20 @@ export default function FloorPlanGeometryEditor({ imageUrl, geometry, busy, onCh
                     className="cursor-pointer" onClick={() => select({ layer, index })} />}
                 </g>;
               }))}
+              <g pointerEvents="none">
+                {walls.filter(({ id }) => highlightedWallIds.includes(id)).map((wall) =>
+                  <polyline key={wall.id} aria-label={`Issue wall ${wall.id}`} points={pointList([wall.start, wall.end])}
+                    fill="none" stroke="#f59e0b" strokeWidth={9} strokeOpacity={0.65} vectorEffect="non-scaling-stroke" />)}
+                {retainedDuplicates.map((wall) => <polyline key={wall.id} aria-label={`Retained wall ${wall.id}`}
+                  points={pointList([wall.start, wall.end])} fill="none" stroke="#4ade80" strokeWidth={3}
+                  strokeDasharray="5 3" vectorEffect="non-scaling-stroke" />)}
+                {repairPreview.map(({ before, after, key, selected }) => <g key={key}>
+                  <polyline aria-label={`Current wall ${before.id}`} points={pointList([before.start, before.end])}
+                    fill="none" stroke="#fb923c" strokeWidth={6} vectorEffect="non-scaling-stroke" />
+                  {after && <polyline aria-label={`Proposed wall ${after.id}`} points={pointList([after.start, after.end])}
+                    fill="none" stroke="#4ade80" strokeWidth={selected ? 5 : 3} strokeDasharray="5 3" vectorEffect="non-scaling-stroke" />}
+                </g>)}
+              </g>
               {!dragPreview && disconnected.map(([x, y], index) => (
                 <circle key={index} cx={x} cy={y} r={radius * 0.7} fill="#fb923c" pointerEvents="none">
                   <title>Disconnected wall endpoint</title>

@@ -34,12 +34,12 @@ const geometry: GeometryDocument = {
   reviewConfirmed: true,
 };
 
-function open(initial = geometry) {
+function open(initial = geometry, repairTarget?: { issueId?: string; wallId?: string }) {
   const verification = vi.fn();
   const changed = vi.fn<(document: GeometryDocument) => void>();
   function Harness() {
     const [document, setDocument] = useState(initial);
-    return <FloorPlanGeometryEditor imageUrl="/plan/file" geometry={document} busy={false}
+    return <FloorPlanGeometryEditor imageUrl="/plan/file" geometry={document} busy={false} repairTarget={repairTarget}
       onChange={(next) => { changed(next); setDocument(next); }} onVerification={verification} />;
   }
   render(<Harness />);
@@ -312,4 +312,36 @@ it("requires an explicit join after the drawing shows the proposed merged segmen
   expect(changed).not.toHaveBeenCalled();
   fireEvent.click(button("Confirm join"));
   expect(current()?.walls).toMatchObject([{ id: "keep", start: [8, 20], end: [95, 20] }]);
+});
+
+it("locates verified issue walls, previews changes and applies only the selected repair", async () => {
+  const repairPlan: GeometryDocument = {
+    ...geometry, source: { ...geometry.source, width: 500, height: 400 },
+    scale: { calibrated: true, metersPerPixel: 0.02 }, doors: [], windows: [],
+    walls: [
+      { id: "first", start: [15, 20], end: [34, 20], thicknessPx: 6 },
+      { id: "second", start: [35, 20], end: [75, 20], thicknessPx: 6 },
+      { id: "third", start: [20, 60], end: [30, 60], thicknessPx: 6 },
+      { id: "fourth", start: [31, 60], end: [70, 60], thicknessPx: 6 },
+    ],
+  };
+  const { current, changed } = open(repairPlan, { wallId: "second" });
+  expect(screen.queryByLabelText("Issue wall second")).toBeNull();
+  await loadPlan(500, 400);
+  expect(screen.getByLabelText("Element")).toHaveValue("walls:1");
+  expect(screen.getByLabelText("Issue wall second")).toBeVisible();
+  expect(screen.getByLabelText("Current wall first")).toHaveAttribute("points", "15,20 34,20");
+  expect(screen.getByLabelText("Proposed wall first")).toHaveAttribute("points", "15,20 34.5,20");
+  fireEvent.click(button("Next issue"));
+  expect(screen.getByLabelText("Issue wall third")).toBeVisible();
+  fireEvent.click(button("Previous issue"));
+  expect(screen.getByLabelText("Issue wall first")).toBeVisible();
+  expect(button("Apply Selected Repairs")).toBeDisabled();
+  fireEvent.click(screen.getByRole("checkbox", { name: /Walls first and second/ }));
+  fireEvent.click(button("Apply Selected Repairs"));
+  expect(changed).toHaveBeenCalledTimes(1);
+  expect(current()?.walls[0].end).toEqual([34.5, 20]);
+  expect(current()?.walls[2]).toBe(repairPlan.walls[2]);
+  expect(screen.getByText("1 unresolved issue · 1 safe repair")).toBeVisible();
+  expect(screen.queryByLabelText("Proposed wall first")).toBeNull();
 });

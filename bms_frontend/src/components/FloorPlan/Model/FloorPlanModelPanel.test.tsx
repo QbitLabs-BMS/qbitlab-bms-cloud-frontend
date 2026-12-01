@@ -9,6 +9,8 @@ import type { FloorPlanPlacement } from "../types/floorplan.types";
 import UserViewFloorPlan from "@/components/Buildings/FloorPlans/UserViewFloorPlan";
 import ViewFloorPlan from "../ViewFloorPlan";
 import FloorPlanModelPanel from "./FloorPlanModelPanel";
+import { applyGeometryRepairs } from "./geometryRepair";
+import type FloorPlanGeometryEditor from "./FloorPlanGeometryEditor";
 import type RegisteredPlan from "./RegisteredPlan";
 import { decodeFloorPlanDraft, InvalidModelGeometryError, reopenGeometryReview, type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
 import { discardDraftCorrections, type FloorPlanModelReader, type ModelAudience } from "./useFloorPlanModel";
@@ -30,15 +32,15 @@ vi.mock("./BuildingModelViewer", () => ({
 }));
 
 vi.mock("./FloorPlanGeometryEditor", () => ({
-  default: ({ geometry, onChange, onVerification, undo, redo }: {
-    geometry: GeometryDocument;
-    onChange: (geometry: GeometryDocument) => void;
-    onVerification: (ready: boolean) => void;
-    undo?: () => void;
-    redo?: () => void;
-  }) => (
+  default: ({ geometry, onChange, onVerification, undo, redo, repairTarget, repairIssues, repairBaseline }:
+    ComponentProps<typeof FloorPlanGeometryEditor>) => (
     <div>
       <output aria-label="Editor wall height">{geometry.wallHeightMeters}</output>
+      {repairTarget && <output aria-label="Located wall">{repairTarget.wallId}</output>}
+      <button type="button" onClick={() => {
+        const result = applyGeometryRepairs(geometry, repairIssues?.filter(({ repair }) => repair) ?? [], repairBaseline);
+        if (result.geometry) onChange(result.geometry);
+      }}>Apply repairs in test</button>
       <button type="button" disabled={!undo} onClick={undo}>Undo test edit</button>
       <button type="button" disabled={!redo} onClick={redo}>Redo test edit</button>
       <button type="button" onClick={() => onVerification(true)}>Verify source in test</button>
@@ -822,6 +824,56 @@ it("disables publication for a reviewed draft with invalid rendered elements", a
   render(view(reader, "admin"));
   expect(await screen.findByRole("button", { name: "Publish model" })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "3D Draft" }));
-  expect(await screen.findByText("Invalid geometry: bow-tie.")).toBeVisible();
+  fireEvent.click(await screen.findByText("1 geometry issue"));
+  fireEvent.click(screen.getByText("Invalid geometry (1)"));
+  expect(screen.getByText("Invalid geometry: bow-tie.")).toBeVisible();
+  expect(reader.publishDraft).not.toHaveBeenCalled();
+});
+
+it("locates a published issue and stages an undoable repair without changing the publication or equipment", async () => {
+  const geometry = reviewedGeometry({
+    ...testDraft.geometry,
+    scale: { calibrated: true, metersPerPixel: 0.02 }, doors: [], windows: [],
+    walls: [
+      { id: "west", start: [10, 15], end: [35, 15], thicknessPx: 9 },
+      { id: "east", start: [36, 15], end: [80, 15], thicknessPx: 9 },
+    ],
+  });
+  const published = decodeFloorPlanDraft({ ...modelPayload, geometry });
+  const reader = { ...createReader(), getPublishedRevision: vi.fn().mockResolvedValue(published),
+    correctDraft: vi.fn(), publishDraft: vi.fn() };
+  reader.getStatus.mockResolvedValue({ state: "DRAFT", sourceRevision: 1, recognitionEnabled: true, canGenerate: false });
+  reader.getDraft.mockRejectedValue({ status: 404 });
+  const placement: FloorPlanPlacement = {
+    itemId: "ac", itemType: "HVAC", itemName: "Repair AC", x: 30, y: 25, locked: true,
+    coordinateFrame: "SOURCE_IMAGE_PERCENT_V1", sourceRevision: 1, alignmentStatus: "CURRENT_SOURCE",
+    mountingMode: "WALL", wallId: "east", wallModelRevisionId: published.revisionId,
+    widthMeters: 1.2, depthMeters: 0.3, rotationDegrees: 35, mountingElevationMeters: 2.1, wallReferenceStatus: "CURRENT",
+  };
+  render(<FloorPlanModelPanel scope={scope} audience="admin" reader={reader} imageUrl="image"
+    equipment={{ placements: [placement], hvacs: [] }}>2D plan</FloorPlanModelPanel>);
+  const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  fireEvent.click(await screen.findByRole("button", { name: "Published 3D model" }));
+  const count = await screen.findByText("1 geometry issue");
+  expect(count.closest("details")).not.toHaveAttribute("open");
+  fireEvent.click(count);
+  fireEvent.click(screen.getByText("Small gaps (1)"));
+  const pose = (await screen.findByLabelText("Repair AC")).textContent;
+  click("Locate and Repair east");
+  expect(screen.getByLabelText("Located wall")).toHaveTextContent("east");
+  click("Verify source in test");
+  click("Apply repairs in test");
+  expect(screen.getByText(/Draft changes affect the mounting walls for Repair AC/)).toBeVisible();
+  click("Undo test edit");
+  expect(screen.queryByText(/Draft changes affect the mounting walls/)).toBeNull();
+  click("Redo test edit");
+  click("Preview in 3D");
+  expect(await screen.findByText("Preview of unsaved geometry corrections.")).toBeVisible();
+  expect(screen.queryByText("1 geometry issue")).toBeNull();
+  expect(screen.getByLabelText("Repair AC")).toHaveTextContent(pose!);
+  click("Published 3D model");
+  expect(await screen.findByText("1 geometry issue")).toBeVisible();
+  expect(viewedGeometry.mock.lastCall?.[0]).toBe(published.scene);
+  expect(reader.correctDraft).not.toHaveBeenCalled();
   expect(reader.publishDraft).not.toHaveBeenCalled();
 });
