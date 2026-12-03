@@ -2,6 +2,7 @@ import type { EquipmentSubtype, HvacUnitType } from "@/utils/hvacEquipment";
 import type { CanonicalHvacProtocol } from "@/utils/hvacProtocol";
 import type { Key } from "react";
 import { api }  from "./http";
+import { buildingsApi } from "./buildings";
 import { BACKEND_URL as API_BASE_URL } from "@/utils/config";
 import type { BmsUserResponse, CreateBmsUserRequest } from "@/types/userManagement";
 import { keycloak } from "@/keycloak";
@@ -1130,6 +1131,27 @@ export type ComplianceEvidenceReportRequest = {
 };
 
 
+function serializeFloorPlanPlacement({
+    itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision, alignmentConfirmed,
+    rotationDegrees, mountingElevationMeters, widthMeters, heightMeters, depthMeters,
+    mountingMode, wallId, wallModelRevisionId,
+}: UpsertFloorPlanPlacementRequest) {
+    if (typeof locked !== "boolean") throw new Error("Placement lock state must be a boolean.");
+    if (rotationDegrees != null && (!Number.isFinite(rotationDegrees) || rotationDegrees < 0 || rotationDegrees >= 360)) {
+        throw new Error("Rotation must be at least 0° and below 360°.");
+    }
+    if (mountingElevationMeters != null && (!Number.isFinite(mountingElevationMeters) || mountingElevationMeters < 0 || mountingElevationMeters > 100)) {
+        throw new Error("Mounting elevation must be between 0 and 100 m.");
+    }
+    if ([widthMeters, heightMeters, depthMeters].some((value) =>
+        value != null && (!Number.isFinite(value) || value <= 0 || value > 100))) {
+        throw new Error("Equipment dimensions must be above 0 and at most 100 m.");
+    }
+    return { itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision,
+        alignmentConfirmed: alignmentConfirmed === true ? true : undefined, rotationDegrees, mountingElevationMeters,
+        widthMeters, heightMeters, depthMeters, mountingMode, wallId, wallModelRevisionId };
+}
+
 export const BmsApi = {
 
     //getMyTenants: async () => await api<Page<TenantDto>>("/api/tenants/search"),
@@ -1335,9 +1357,18 @@ export const BmsApi = {
     },
 
     getFloorPlansByTenantSite: async (tenantId: string, siteId: string) => {
-        return await api<FloorPlanDto[]>(
-            `/api/tenants/${tenantId}/sites/${siteId}/floor-plans`
-        );
+        const [plans, buildings] = await Promise.all([
+            api<FloorPlanDto[]>(`/api/tenants/${tenantId}/sites/${siteId}/floor-plans`),
+            buildingsApi.list({ tenantId, siteId }).catch((error: unknown) => {
+                if (typeof error === "object" && error && "status" in error && error.status === 404) return null;
+                throw error;
+            }),
+        ]);
+        // V27 lists original combined drawings in the legacy endpoint as well.
+        // Its building catalog covers registered floors and all unassigned single-floor plans.
+        if (buildings === null) return plans;
+        const floors = new Set(buildings.flatMap(building => building.levels.map(level => level.floorPlanId)));
+        return plans.filter(plan => floors.has(plan.floorPlanId ?? plan.id ?? null));
     },
 
     getFloorPlanById: async (
@@ -1410,26 +1441,7 @@ export const BmsApi = {
         floorPlanId: string,
         placements: UpsertFloorPlanPlacementRequest[]
     ) => {
-        const requests = placements.map(({
-            itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision, alignmentConfirmed,
-            rotationDegrees, mountingElevationMeters, widthMeters, heightMeters, depthMeters,
-            mountingMode, wallId, wallModelRevisionId,
-        }) => {
-            if (typeof locked !== "boolean") throw new Error("Placement lock state must be a boolean.");
-            if (rotationDegrees != null && (!Number.isFinite(rotationDegrees) || rotationDegrees < 0 || rotationDegrees >= 360)) {
-                throw new Error("Rotation must be at least 0° and below 360°.");
-            }
-            if (mountingElevationMeters != null && (!Number.isFinite(mountingElevationMeters) || mountingElevationMeters < 0 || mountingElevationMeters > 100)) {
-                throw new Error("Mounting elevation must be between 0 and 100 m.");
-            }
-            if ([widthMeters, heightMeters, depthMeters].some((value) =>
-                value != null && (!Number.isFinite(value) || value <= 0 || value > 100))) {
-                throw new Error("Equipment dimensions must be above 0 and at most 100 m.");
-            }
-            return { itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision,
-                alignmentConfirmed: alignmentConfirmed === true ? true : undefined, rotationDegrees, mountingElevationMeters,
-                widthMeters, heightMeters, depthMeters, mountingMode, wallId, wallModelRevisionId };
-        });
+        const requests = placements.map(serializeFloorPlanPlacement);
         return await api<FloorPlanPlacement[]>(
             `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/placements`,
             {
@@ -1443,6 +1455,17 @@ export const BmsApi = {
     },
 
     
+    moveFloorPlanPlacement: (tenantId: string, siteId: string, sourceFloorPlanId: string,
+        targetFloorPlanId: string, placement: UpsertFloorPlanPlacementRequest) =>
+        api<FloorPlanPlacement>(
+            `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${sourceFloorPlanId}/placements/${placement.itemId}/move`,
+            {
+                method: "POST",
+                body: JSON.stringify({ targetFloorPlanId, placement: serializeFloorPlanPlacement(placement) }),
+                handle403Redirect: false,
+            },
+        ),
+
     unlockStaleFloorPlanPlacement: (tenantId: string, siteId: string, floorPlanId: string, itemId: string, itemType: string) =>
         api<FloorPlanPlacement>(
             `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/placements/${itemId}/unlock-stale?${new URLSearchParams({ itemType })}`,

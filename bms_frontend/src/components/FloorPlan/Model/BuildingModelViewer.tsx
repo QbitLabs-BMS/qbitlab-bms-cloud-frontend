@@ -4,11 +4,12 @@ import {
   isStaleWall, mountingSide, normalizedDegrees, projectEquipment, snapToWall, wallFitMessage, wallMountIssue, worldToPlacement,
   type EquipmentLayer, type ProjectedEquipment,
 } from "@/components/Equipment/equipmentPlacement";
-import { OrbitControls, TransformControls } from "@react-three/drei";
+import { Html, OrbitControls, TransformControls } from "@react-three/drei";
 import { createRoot, events, extend, useFrame, useThree, type RootStore, type ThreeEvent } from "@react-three/fiber";
 import { Box, Layers, Maximize, Minimize, RotateCcw, Square } from "lucide-react";
 import {
   Component,
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -112,7 +113,17 @@ function SceneMesh({ positions, color, roughness = 0.8, opacity = 1, renderOrder
   );
 }
 
-function visibleBounds(scene: BuildingScene, equipment: readonly ProjectedEquipment[]) {
+export type ViewerFloor = {
+  id: string;
+  label: string;
+  estimated?: boolean;
+  scene: BuildingScene;
+  equipment: readonly ProjectedEquipment[];
+  position: [number, number, number];
+  rotation: number;
+};
+
+function localBounds(scene: BuildingScene, equipment: readonly ProjectedEquipment[]) {
   const bounds = new Box3();
   function include(positions: readonly number[]) {
     for (let index = 0; index < positions.length; index += 3) {
@@ -132,17 +143,30 @@ function visibleBounds(scene: BuildingScene, equipment: readonly ProjectedEquipm
     bounds.expandByPoint(point.set(x - dx, y - height / 2, z - dz));
     bounds.expandByPoint(point.set(x + dx, y + height / 2, z + dz));
   }
-  return bounds.isEmpty() ? new THREE.Sphere(new Vector3(...scene.bounds.center), scene.bounds.radius)
-    : bounds.getBoundingSphere(new THREE.Sphere());
+  if (bounds.isEmpty()) {
+    const center = new Vector3(...scene.bounds.center);
+    const radius = new Vector3().setScalar(scene.bounds.radius);
+    bounds.set(center.clone().sub(radius), center.add(radius));
+  }
+  return bounds;
 }
 
-function CameraNavigation({ bounds, preset, scene }: {
+function visibleBounds(floors: readonly ViewerFloor[]) {
+  const bounds = new Box3();
+  for (const floor of floors) {
+    const matrix = new THREE.Matrix4().makeRotationY(floor.rotation).setPosition(...floor.position);
+    bounds.union(localBounds(floor.scene, floor.equipment).applyMatrix4(matrix));
+  }
+  return bounds.getBoundingSphere(new THREE.Sphere());
+}
+
+function CameraNavigation({ bounds, preset, fitKey }: {
   bounds: THREE.Sphere;
   preset: CameraPreset;
-  scene: BuildingScene;
+  fitKey: BuildingScene | readonly ViewerFloor[];
 }) {
   const controls = useRef<ComponentRef<typeof OrbitControls>>(null);
-  const fit = useRef<{ scene: BuildingScene; preset: CameraPreset } | null>(null);
+  const fit = useRef<{ key: typeof fitKey; preset: CameraPreset } | null>(null);
   const viewportWidth = useThree((state) => state.size.width);
   const viewportHeight = useThree((state) => state.size.height);
   const invalidate = useThree((state) => state.invalidate);
@@ -162,12 +186,12 @@ function CameraNavigation({ bounds, preset, scene }: {
     const orbit = controls.current;
     const camera = orbit?.object;
     if (!orbit || !(camera instanceof PerspectiveCamera) || !viewportWidth || !viewportHeight) return;
-    if (fit.current?.scene === scene && fit.current?.preset === preset) {
+    if (fit.current?.key === fitKey && fit.current?.preset === preset) {
       updateClipping();
       invalidate();
       return;
     }
-    fit.current = { scene, preset };
+    fit.current = { key: fitKey, preset };
     const halfFov = Math.atan(Math.tan(camera.fov * Math.PI / 360) * Math.min(1, viewportWidth / viewportHeight));
     const distance = 1.12 * Math.max(0.01, bounds.radius) / Math.sin(halfFov);
     const direction = preset.view === "top" ? new Vector3(0, 1, 0.001) : new Vector3(1, 1, 1);
@@ -179,7 +203,7 @@ function CameraNavigation({ bounds, preset, scene }: {
     orbit.update();
     updateClipping();
     invalidate();
-  }, [bounds, invalidate, preset, scene, updateClipping, viewportWidth, viewportHeight]);
+  }, [bounds, fitKey, invalidate, preset, updateClipping, viewportWidth, viewportHeight]);
 
   return <OrbitControls ref={controls} makeDefault enableDamping={false} screenSpacePanning
     onChange={updateClipping} minPolarAngle={0.001} maxPolarAngle={Math.PI / 2 - 0.025} />;
@@ -333,16 +357,20 @@ function EditableEquipment({ item, tool, onCommit }: {
   );
 }
 
-export default function BuildingModelViewer({ scene, equipment, published, editing, onReturnToPlan }: {
+export default function BuildingModelViewer({ scene, floors, alignmentPreview = false, equipment, published, editing, onReturnToPlan }: {
   scene: BuildingScene;
+  floors?: readonly ViewerFloor[];
+  alignmentPreview?: boolean;
   equipment?: EquipmentLayer;
   published?: FloorPlanDraft;
   editing?: EquipmentEditing;
   onReturnToPlan: () => void;
 }) {
   const container = useRef<HTMLDivElement>(null);
-  const [preset, setPreset] = useState<CameraPreset>({ view: "isometric" });
-  const [transparent, setTransparent] = useState(false);
+  // SceneCanvas mounts its Three scene after this viewport has been attached.
+  const floorLabels = useRef<HTMLDivElement>(null!);
+  const [preset, setPreset] = useState<CameraPreset>({ view: alignmentPreview ? "top" : "isometric" });
+  const [transparent, setTransparent] = useState(alignmentPreview);
   const [failure, setFailure] = useState<GraphicsFailure>();
   const onGraphicsFailure = useCallback((reason: GraphicsFailure) => setFailure(reason), []);
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
@@ -351,8 +379,12 @@ export default function BuildingModelViewer({ scene, equipment, published, editi
   const [selectedId, setSelectedId] = useState("");
   const [tool, setTool] = useState<EquipmentTool>("move");
   const [wallPickError, setWallPickError] = useState("");
-  const equipmentItems = useMemo(() => projectEquipment(scene, equipment), [scene, equipment]);
-  const bounds = useMemo(() => visibleBounds(scene, equipmentItems), [scene, equipmentItems]);
+  const renderFloors = useMemo<readonly ViewerFloor[]>(() => floors ?? [{
+    id: "single-floor", label: "", scene, equipment: projectEquipment(scene, equipment),
+    position: [0, 0, 0], rotation: 0,
+  }], [equipment, floors, scene]);
+  const equipmentItems = renderFloors.flatMap(floor => floor.equipment);
+  const bounds = useMemo(() => visibleBounds(renderFloors), [renderFloors]);
   const selection = equipmentItems.find((item) => item.id === selectedId);
   const mount = selection?.placement.mountingMode;
   const stale = selection && isStaleWall(selection.placement, published);
@@ -519,6 +551,7 @@ export default function BuildingModelViewer({ scene, equipment, published, editi
       <div className={fullscreen ? "flex min-h-0 flex-1 flex-col lg:flex-row" : "flex flex-col lg:flex-row"}>
         <div
           className={fullscreen ? "relative min-h-0 flex-1" : "relative h-[clamp(19rem,60dvh,46rem)] min-w-0 lg:flex-1"}
+          ref={floorLabels}
           aria-label="Interactive 3D building model"
         >
           {failure ? unavailable : (
@@ -526,17 +559,32 @@ export default function BuildingModelViewer({ scene, equipment, published, editi
               <color attach="background" args={["#0b1423"]} />
               <hemisphereLight args={["#ecf6ff", "#475569", 2.2]} />
               <directionalLight position={[6, 11, 5]} intensity={2.0} color="#eff6ff" />
-              {scene.floorMesh?.map((surface, index) =>
-                <SceneMesh key={`${index}:${surface.id}`} positions={surface.positions} color={surface.room ? "#526a83" : "#33465e"} roughness={0.92} />)}
-              {scene.wallMesh && <SceneMesh positions={scene.wallMesh.positions} color="#a5bcd0"
-                opacity={transparent ? 0.23 : 1} renderOrder={2} onClick={canPickWall ? pickWall : undefined} />}
-              <ModelBoxes boxes={scene.frames} color="#64748b" />
-              <ModelBoxes boxes={scene.glazing} color="#64cef5" opacity={0.42} renderOrder={1} />
-              {equipmentItems.map((item) => item.id === selectedId && canTransform
-                ? <EditableEquipment key={item.id} item={item} tool={tool} onCommit={commitTransform} />
-                : <EquipmentModel key={item.id} item={item} selected={item.id === selectedId}
-                    onSelect={() => selectEquipment(item.id)} />)}
-              <CameraNavigation bounds={bounds} preset={preset} scene={scene} />
+              {renderFloors.map((floor, floorIndex) => {
+                const layer = <>
+                  {floor.scene.floorMesh?.map((surface, index) => (
+                    <SceneMesh key={`${index}:${surface.id}`} positions={surface.positions}
+                      color={alignmentPreview ? ["#5288b5", "#439e91", "#aa8554", "#936cad"][floorIndex % 4]
+                        : surface.room ? "#526a83" : "#33465e"}
+                      opacity={alignmentPreview ? 0.45 : 1} roughness={0.92} />
+                  ))}
+                  {floor.scene.wallMesh && <SceneMesh positions={floor.scene.wallMesh.positions} color="#a5bcd0"
+                    opacity={transparent ? 0.23 : 1} renderOrder={2} onClick={canPickWall ? pickWall : undefined} />}
+                  <ModelBoxes boxes={floor.scene.frames} color="#64748b" />
+                  <ModelBoxes boxes={floor.scene.glazing} color="#64cef5" opacity={0.42} renderOrder={1} />
+                  {floor.equipment.map(item => item.id === selectedId && canTransform
+                    ? <EditableEquipment key={item.id} item={item} tool={tool} onCommit={commitTransform} />
+                    : <EquipmentModel key={item.id} item={item} selected={item.id === selectedId}
+                        onSelect={() => selectEquipment(item.id)} />)}
+                  {floor.label && <Html portal={floorLabels} zIndexRange={[4, 1]} position={[floor.scene.bounds.center[0], floor.scene.bounds.center[1] * 2 + 0.2, floor.scene.bounds.center[2]]}
+                    center style={{ pointerEvents: "none", whiteSpace: "nowrap" }}>
+                    <span className="rounded bg-slate-950/90 px-2 py-1 text-xs text-white">{floor.label}{floor.estimated && " · Estimated"}</span>
+                  </Html>}
+                </>;
+                return floors
+                  ? <group key={floor.id} name={floor.label} position={floor.position} rotation-y={floor.rotation}>{layer}</group>
+                  : <Fragment key={floor.id}>{layer}</Fragment>;
+              })}
+              <CameraNavigation bounds={bounds} preset={preset} fitKey={floors ?? scene} />
             </SceneCanvas>
           )}
           {selection && !failure && !editing && (

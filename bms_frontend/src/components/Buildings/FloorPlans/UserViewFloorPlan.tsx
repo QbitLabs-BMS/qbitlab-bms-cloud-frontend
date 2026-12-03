@@ -1,3 +1,5 @@
+import BuildingWorkspace from "@/components/FloorPlan/BuildingWorkspace";
+import { actionClass } from "@/components/FloorPlan/FloorPlanUploadValidation";
 import { lifecycleStatusLabel, mergeFloorPlanHvacs, useHvacLifecycleRefresh, withoutLiveReadings } from "@/utils/hvacLifecycle";
 import EquipmentIcon from "@/components/Equipment/EquipmentIcon";
 import EquipmentDetails from "@/components/Equipment/EquipmentDetails";
@@ -31,6 +33,7 @@ export default function UserViewFloorPlan() {
 
 function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: string }) {
   const navigate = useNavigate();
+  const [showBuilding, setShowBuilding] = useState(false);
   const loadGeneration = useRef(0);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -260,6 +263,24 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
     );
   }
 
+  const buildingButton = (
+    <button type="button" className={actionClass} onClick={() => setShowBuilding(true)}>Buildings and floors</button>
+  );
+
+  if (showBuilding) return (
+    <div className="space-y-4">
+      <button type="button" className={actionClass} onClick={() => {
+        setShowBuilding(false);
+        void loadData(selectedFloorPlanId);
+      }}>Back to single-floor view</button>
+      <BuildingWorkspace scope={{ tenantId, siteId }} administrator={false} selectedPlanId={selectedFloorPlanId}
+        hvacs={hvacs} onOpenFloor={id => {
+          setShowBuilding(false);
+          void loadData(id);
+        }} />
+    </div>
+  );
+
   if (!selectedFloorPlanId || !selectedFloorPlan || !floorPlanImageUrl) {
     return (
       <div className="space-y-6">
@@ -267,6 +288,7 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
           <BackButton label={sitesParent(tenantId).label} onClick={() => navigate(sitesParent(tenantId).path)} />
         </div>
 
+        {buildingButton}
         <BmsCard variant="section" className="p-6">
           <h1 className="text-3xl font-bold text-white">View Floor Plan</h1>
           <p className="mt-2 text-slate-400">
@@ -279,6 +301,7 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
 
   return (
     <div className="space-y-6">
+      {buildingButton}
       <div>
         <BackButton label={sitesParent(tenantId).label} onClick={() => navigate(sitesParent(tenantId).path)} />
       </div>

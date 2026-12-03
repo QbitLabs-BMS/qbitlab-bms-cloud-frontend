@@ -1,3 +1,6 @@
+import BuildingWorkspace from "./BuildingWorkspace";
+import { buildingError, canManageBuildings } from "@/api/buildings";
+import { actionClass } from "./FloorPlanUploadValidation";
 import { hvacOperationError, mergeFloorPlanHvacs, useHvacLifecycleRefresh } from "@/utils/hvacLifecycle";
 import { hasNavigationRole } from "@/utils/siteNavigation";
 import { canConfigureEquipment, equipmentSubtype } from "@/utils/hvacEquipment";
@@ -64,6 +67,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const preferredFloorPlanId = searchParams.get("floorPlanId");
+  const [showBuilding, setShowBuilding] = useState(searchParams.get("view") === "buildings");
 
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -388,8 +392,12 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
         applyServerPlacement(change);
       }
       setFailedChange(null);
-    } catch {
+    } catch (error) {
       if (!isCurrent()) return;
+      if (mode === "submit" && typeof error === "object" && error && "status" in error && error.status === 409) {
+        setPlacementError(buildingError(error, "The placement conflicts with an existing floor assignment."));
+        return;
+      }
       setFailedChange(change);
       const submitError = change.recoverStale ? "Failed to unlock stale placement." : change.requested ? "Failed to save floor plan placement." : "Failed to remove floor plan placement.";
       setPlacementError(mode === "submit" ? submitError : "Could not resolve the placement change. Try again.");
@@ -600,6 +608,27 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     );
   }
 
+  const buildingButton = (
+    <button type="button" className={actionClass} disabled={placementControlsDisabled} onClick={() => {
+      if (drafts.length && !window.confirm("Discard unsaved equipment edits and open the building workspace?")) return;
+      setShowBuilding(true);
+    }}>Buildings and floors</button>
+  );
+
+  if (showBuilding) return (
+    <div className="space-y-4">
+      <button type="button" className={actionClass} onClick={() => {
+        setShowBuilding(false);
+        void loadData(selectedFloorPlanId);
+      }}>Back to single-floor view</button>
+      <BuildingWorkspace scope={{ tenantId, siteId }} administrator={canManageBuildings()} selectedPlanId={selectedFloorPlanId}
+        hvacs={displayHvacs} onOpenFloor={id => {
+          setShowBuilding(false);
+          void loadData(id);
+        }} />
+    </div>
+  );
+
   if (!selectedFloorPlanId || !selectedFloorPlan || !floorPlanImageUrl) {
     return (
       <div className="space-y-6">
@@ -614,6 +643,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
           </button>
         </div>
 
+        {buildingButton}
         <div className={`${glassCard} p-6`}>
           <h1 className="text-3xl font-bold text-white">View Floor Plan</h1>
           <p className="mt-2 text-slate-400">
@@ -627,6 +657,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
   return (
     <>
       <div className="space-y-6">
+        {buildingButton}
         <div>
           <button
             type="button"

@@ -70,6 +70,10 @@ function rasterDisplayParts(bytes: Uint8Array<ArrayBuffer>, mime: string): BlobP
 
 export async function verifiedSourceRaster(wrapper: string, expectedSha256: string): Promise<Blob> {
   const { bytes, mime } = readEmbeddedRaster(wrapper);
+  return verifyRasterBytes(bytes, mime, expectedSha256);
+}
+
+async function verifyRasterBytes(bytes: Uint8Array<ArrayBuffer>, mime: string, expectedSha256: string) {
   if (!globalThis.crypto?.subtle) {
     throw new Error("A secure browser context is required to verify the source image.");
   }
@@ -79,6 +83,44 @@ export async function verifiedSourceRaster(wrapper: string, expectedSha256: stri
     throw new Error("The original image does not match this draft. Reload the current draft before editing.");
   }
   return new Blob(rasterDisplayParts(bytes, mime), { type: mime });
+}
+
+export function rasterType(bytes: Uint8Array) {
+  if (hasBytes(bytes, 0, PNG_SIGNATURE)) return "image/png";
+  if (hasBytes(bytes, 0, [255, 216, 255])) return "image/jpeg";
+  throw new Error("Choose a PNG or JPEG image.");
+}
+
+function rasterDimensions(bytes: Uint8Array<ArrayBuffer>, mime: string) {
+  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (mime === "image/png" && bytes.length >= 24 && data.getUint32(12) === 0x49484452) {
+    return { width: data.getUint32(16), height: data.getUint32(20) };
+  }
+  if (mime !== "image/jpeg") return;
+  for (let offset = 2; offset + 4 <= bytes.length && bytes[offset] === 255;) {
+    let markerIndex = offset + 1;
+    while (bytes[markerIndex] === 255) markerIndex++;
+    const marker = bytes[markerIndex];
+    if (marker === 0xda || marker === 0xd9 || markerIndex + 2 >= bytes.length) break;
+    const length = data.getUint16(markerIndex + 1);
+    if (length < 2 || markerIndex + 1 + length > bytes.length) break;
+    if (length >= 8 && marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+      return { width: data.getUint16(markerIndex + 6), height: data.getUint16(markerIndex + 4) };
+    }
+    offset = markerIndex + 1 + length;
+  }
+}
+
+export function inspectRaster(bytes: Uint8Array<ArrayBuffer>) {
+  const mime = rasterType(bytes);
+  const parts = rasterDisplayParts(bytes, mime);
+  const display = new Blob(parts, { type: mime });
+  return { mime, display, dimensions: rasterDimensions(bytes, mime), hasOrientationMetadata: display.size !== bytes.byteLength };
+}
+
+export async function originalSourceRaster(file: Blob, expectedSha256: string) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return verifyRasterBytes(bytes, rasterType(bytes), expectedSha256);
 }
 
 export function pointInSourceImage(

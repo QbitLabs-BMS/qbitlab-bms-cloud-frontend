@@ -14,6 +14,7 @@ type ApiOptions = {
   requireHttps?: boolean;
   signal?: AbortSignal;
   expectedStatus?: number;
+  responseType?: "blob";
 };
 
 type ApiError = {
@@ -39,6 +40,7 @@ export async function api<T>(
     requireHttps = false,
     signal,
     expectedStatus,
+    responseType,
     ...rest
   } = options;
 
@@ -156,6 +158,8 @@ export async function api<T>(
   if (res.status === 204) {
     return undefined as T;
   }
+
+  if (responseType === "blob") return (await res.blob()) as T;
 
   const contentType = res.headers.get("Content-Type") ?? "";
 

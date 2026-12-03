@@ -1,3 +1,7 @@
+import { BrowserRouter, Route, Routes } from "react-router-dom";
+import ViewFloorPlan from "@/components/FloorPlan/ViewFloorPlan";
+import UserViewFloorPlan from "@/components/Buildings/FloorPlans/UserViewFloorPlan";
+import UploadFloorPlanPage from "@/components/FloorPlan/UploadFloorPlanPage";
 import { useState } from "react";
 import { _roots } from "@react-three/fiber";
 import { Box3, Raycaster, Vector3 } from "three";
@@ -20,6 +24,7 @@ raster.height = 600;
 const drawing = raster.getContext("2d")!;
 drawing.fillStyle = "#e2e8f0";
 drawing.fillRect(0, 0, raster.width, raster.height);
+if (mode.has("buildings-assets")) drawing.lineWidth = 6;
 drawing.strokeRect(50, 70, 800, 470);
 const png = raster.toDataURL("image/png");
 const bytes = Uint8Array.from(atob(png.split(",")[1]), (character) => character.charCodeAt(0));
@@ -30,6 +35,8 @@ const wrapper = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000"
 const imageUrl = URL.createObjectURL(new Blob([wrapper], { type: "image/svg+xml" }));
 keycloak.updateToken = async () => false;
 keycloak.token = "local-rendering-fixture";
+keycloak.authenticated = true;
+keycloak.hasRealmRole = role => role === (location.pathname.endsWith("/user") ? "TECHNICIAN" : "BMS_ADMIN");
 const boundary = [[50, 70], [850, 70], [850, 540], [50, 540]];
 const geometry: GeometryDocument = {
   schemaVersion: "1.0",
@@ -149,6 +156,34 @@ Object.assign(window, {
     state.invalidate();
   },
   auditDropType: floorPlanEquipmentDragType,
+  auditAssets: { geometry, sha256, png, wrapper },
+  auditReadBuilding(names: string[]) {
+    const state = sceneState();
+    if (!state || state.gl.info.render.calls === 0) return;
+    const { scene, camera, gl } = state;
+    scene.updateMatrixWorld(true);
+    camera.updateMatrixWorld(true);
+    const groups = names.flatMap(name => {
+      const group = scene.getObjectByName(name);
+      if (!group) return [];
+      const points = [[0, 0, 0], [2, 0, 0], [0, 0, 3]].map(value =>
+        group.localToWorld(new Vector3(...value)).toArray());
+      const box = new Box3().setFromObject(group, true);
+      const corners = [];
+      for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) {
+        corners.push(new Vector3(x, y, z).project(camera).toArray());
+      }
+      const equipment: { id: string; elevation: number }[] = [];
+      group.traverse(object => {
+        if (object.name.startsWith("equipment:")) equipment.push({ id: object.name, elevation: new Box3().setFromObject(object, true).min.y });
+      });
+      return [{ name, points, corners, equipment }];
+    });
+    const context = gl.getContext();
+    const debug = context.getExtension("WEBGL_debug_renderer_info");
+    return { groups, canvasCount: _roots.size, drawCalls: gl.info.render.calls,
+      renderer: debug && context.getParameter(debug.UNMASKED_RENDERER_WEBGL) };
+  },
 });
 
 function Fixture() {
@@ -187,4 +222,11 @@ function Fixture() {
   </main>;
 }
 
-createRoot(document.getElementById("root")!).render(<Fixture />);
+createRoot(document.getElementById("root")!).render(
+  <BrowserRouter><Routes>
+    <Route path="/audit" element={<Fixture />} />
+    <Route path="/audit/:tenantId/:siteId/admin" element={<main className="p-5"><ViewFloorPlan /></main>} />
+    <Route path="/audit/:tenantId/:siteId/user" element={<main className="p-5"><UserViewFloorPlan /></main>} />
+    <Route path="/audit/:tenantId/:siteId/upload" element={<UploadFloorPlanPage />} />
+  </Routes></BrowserRouter>,
+);

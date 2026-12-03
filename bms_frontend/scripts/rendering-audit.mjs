@@ -6,6 +6,7 @@ import { chromium } from "playwright";
 import { createServer } from "vite";
 
 const baseline = process.argv.includes("--baseline");
+const buildings = process.argv.includes("--buildings");
 const output = resolve(process.env.RENDERING_AUDIT_OUTPUT ?? "/tmp/qbitlabs-rendering-audit");
 await mkdir(output, { recursive: true });
 const cacheDir = await mkdtemp(resolve(tmpdir(), "qbitlabs-rendering-vite-"));
@@ -24,7 +25,7 @@ const server = await createServer({
     },
   }],
   resolve: { alias: { "@": resolve("src") } },
-  define: { global: "window" },
+  define: { global: "window", ...(buildings ? { "import.meta.env.VITE_API_BASE_URL": "window.location.origin" } : {}) },
   server: { host: "127.0.0.1", port: 0, hmr: false, watch: null },
 });
 
@@ -77,6 +78,9 @@ try {
     actual.forEach((value, index) => assert.ok(Math.abs(value - expected[index]) < 1e-7,
       `Expected ${actual} to match ${expected}`));
   }
+  if (buildings) {
+    await buildingAcceptance({ page, origin, button, networkWrites, errors });
+  } else {
   const notes = {};
   let adminImage;
   for (const [name, query] of [["calibrated", ""], ["uncalibrated", "?uncalibrated"]]) {
@@ -248,6 +252,7 @@ try {
       "initialization failure/retry", "zero writes"];
     await writeFile(resolve(output, "results.json"), JSON.stringify(notes, null, 2) + "\n");
   }
+  }
   console.log(output);
 } catch (error) {
   if (browser) {
@@ -263,4 +268,410 @@ try {
   await browser?.close();
   await server.close();
   await rm(cacheDir, { recursive: true, force: true });
+}
+
+async function buildingAcceptance({ page, origin, button, networkWrites, errors }) {
+  page.setDefaultTimeout(20_000);
+  const capture = name => page.screenshot({ path: resolve(output, `${name}.png`), fullPage: true, timeout: 30_000 });
+  await page.goto(origin + "/audit?buildings-assets");
+  await page.waitForFunction(() => window.auditAssets);
+  const assets = await page.evaluate(() => window.auditAssets);
+  const raw = Buffer.from(assets.png.split(",")[1], "base64");
+  const uuid = number => `00000000-0000-4000-8000-${String(number).padStart(12, "0")}`;
+  const tenant = uuid(20), site = uuid(21), tower = uuid(22), legacy = uuid(23), drawingId = uuid(24);
+  const siteApi = `/api/tenants/${tenant}/sites/${site}`;
+  const planPath = id => `${siteApi}/floor-plans/${id}`;
+  const towerPath = `${siteApi}/buildings/${tower}`;
+  const modelRevision = uuid(90);
+  const levels = [
+    { name: "Basement", levelType: "BASEMENT", levelNumber: -1, elevationMeters: -3.2, floorPlanId: uuid(31) },
+    { name: "Ground", levelType: "GROUND", levelNumber: 0, elevationMeters: 0, floorPlanId: uuid(32), offsetXMeters: 1 },
+    { name: "Upper", levelType: "UPPER", levelNumber: 1, elevationMeters: 3.4, floorPlanId: uuid(33), offsetXMeters: 12, offsetYMeters: 2, orientationDegrees: 90 },
+    { name: "Terrace", levelType: "TERRACE", levelNumber: 2, elevationMeters: 6.8, floorPlanId: uuid(34), alignmentStatus: "ESTIMATED" },
+    { name: "East level", levelType: "UPPER", levelNumber: 3, elevationMeters: 9.8, floorPlanId: uuid(35) },
+    { name: "West level", levelType: "UPPER", levelNumber: 4, elevationMeters: 12.8, floorPlanId: uuid(36) },
+    { name: "Roof", levelType: "ROOF", levelNumber: 5, elevationMeters: 15.8, floorPlanId: null },
+    { name: "Annex", levelType: "UPPER", levelNumber: 6, elevationMeters: 18.8, floorPlanId: null },
+  ].map((level, index) => ({
+    levelId: uuid(100 + index), levelKey: `L${index}`, floorToFloorHeightMeters: 3.2, defaultWallHeightMeters: 3.15,
+    offsetXMeters: 0, offsetYMeters: 0, orientationDegrees: 0, alignmentStatus: "CALIBRATED", ...level,
+  }));
+  const legacyLevel = { ...levels[1], levelId: uuid(109), floorPlanId: uuid(39), name: "Legacy workshop", alignmentStatus: "ESTIMATED" };
+  const published = level => ({
+    geometry: level.name === "Terrace" ? { ...assets.geometry, scale: { metersPerPixel: null } } : assets.geometry,
+    sourceRevision: 1, sourceSha256: assets.sha256, revisionNo: 1, revisionId: modelRevision,
+  });
+  const entries = (items = levels) => items.map(level => {
+    const modelStatus = !level.floorPlanId ? "MISSING" : level.name === "East level" || level.name === "Roof" || level.name === "Annex" ? "UNPUBLISHED" :
+      level.name === "West level" ? "STALE" : "PUBLISHED";
+    const ready = modelStatus === "PUBLISHED";
+    return { level, modelStatus, modelUrl: ready ? planPath(level.floorPlanId) + "/model/published" : null,
+      publishedRevisionId: ready ? modelRevision : null, publishedRevisionNo: ready ? 1 : null,
+      sourceRevision: level.floorPlanId ? 1 : null, sourceSha256: level.floorPlanId ? assets.sha256 : null,
+      publishedWallHeightMeters: ready ? 3.15 : null };
+  });
+  const movable = uuid(50), locked = uuid(51), basement = uuid(52), decommissioned = uuid(53);
+  const hvacs = [movable, locked, basement, decommissioned].map((hvacId, index) => ({
+    hvacId, tenantId: tenant, siteId: site, hvacName: ["Ground AHU", "Locked unit", "Basement unit", "Retired unit"][index],
+    visualEquipmentSubtype: "AIR_HANDLING_UNIT", lifecycleStatus: index === 3 ? "DECOMMISSIONED" : "ACTIVE",
+  }));
+  const placement = (hvacId, elevation, locked = false) => ({
+    itemId: hvacId, itemType: "HVAC", itemName: hvacs.find(hvac => hvac.hvacId === hvacId).hvacName,
+    x: 20, y: 35, locked, coordinateFrame: "SOURCE_IMAGE_PERCENT_V1", sourceRevision: 1,
+    alignmentStatus: "CURRENT_SOURCE", rotationDegrees: 15, widthMeters: 0.85,
+    mountingElevationMeters: elevation, mountingMode: null,
+  });
+  const placements = new Map([[levels[0].floorPlanId, [placement(basement, 0.35)]],
+    [levels[1].floorPlanId, [placement(movable, 0.6), placement(locked, 0, true), placement(decommissioned, 0)]]]);
+  const savedBuildings = [];
+  const drawings = [];
+  const mutations = [];
+  let conflict = true;
+  let regionConflict = true;
+  const building = () => ({ buildingId: tower, tenantId: tenant, siteId: site, name: "Fixture tower", virtual: false, levels });
+  const virtual = { buildingId: legacy, tenantId: tenant, siteId: site, name: "Legacy workshop", virtual: true, levels: [legacyLevel] };
+  const upload = (id, name) => ({ floorPlanId: id, name, sourceRevision: 1, sha256: assets.sha256 });
+
+  await page.route(url => url.origin === origin && url.pathname.startsWith("/api/"), async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    const method = request.method();
+    const json = (data, status = 200) => route.fulfill({ json: data, status });
+    assert.equal(request.headers().authorization, "Bearer local-rendering-fixture");
+    if (method !== "GET") mutations.push({ method, path, body: request.headers()["content-type"]?.includes("json") ? request.postDataJSON() : undefined });
+    if (path.endsWith("/hvacs/floor-plan-details")) return json([]);
+    if (path.endsWith("/hvacs")) return json(hvacs);
+    if (path === siteApi + "/buildings" && method === "GET") {
+      const legacyAssigned = savedBuildings.some(item => item.levels.some(level => level.floorPlanId === legacyLevel.floorPlanId));
+      return json([...(legacyAssigned ? [] : [virtual]), building(), ...savedBuildings]);
+    }
+    if (path === siteApi + "/buildings" && method === "POST") {
+      const saved = { ...building(), buildingId: uuid(72), name: request.postDataJSON().name, levels: [] };
+      savedBuildings.push(saved);
+      return json(saved);
+    }
+    const disposablePath = `${siteApi}/buildings/${uuid(72)}`;
+    if (path === disposablePath && method === "PATCH") {
+      savedBuildings[0].name = request.postDataJSON().name;
+      return json(savedBuildings[0]);
+    }
+    if (path === disposablePath) return json(savedBuildings[0]);
+    if (path === disposablePath + "/model") return json({ buildingId: uuid(72), levels: entries(savedBuildings[0].levels) });
+    if (path === disposablePath + "/levels" && method === "POST") {
+      const { alignmentConfirmed, ...fields } = request.postDataJSON();
+      assert.equal(alignmentConfirmed, false);
+      assert.equal(fields.elevationMeters, -3.2);
+      assert.equal(fields.levelNumber, -1);
+      const saved = { ...fields, levelId: uuid(73) };
+      savedBuildings[0].levels.push(saved);
+      return json(saved);
+    }
+    if (path === `${disposablePath}/levels/${uuid(73)}` && method === "PATCH") {
+      const { alignmentConfirmed, ...fields } = request.postDataJSON();
+      assert.equal(alignmentConfirmed, false);
+      assert.equal(fields.orientationDegrees, 90);
+      assert.equal(fields.offsetXMeters, 4);
+      assert.equal(fields.floorPlanId, legacyLevel.floorPlanId);
+      const saved = { ...fields, levelId: uuid(73) };
+      savedBuildings[0].levels[0] = saved;
+      return json(saved);
+    }
+    if (path === towerPath) return json(building());
+    if (path === towerPath + "/model") return json({ buildingId: tower, name: "Fixture tower", levels: entries() });
+    if (path === `${siteApi}/buildings/${legacy}/model`) return json({ buildingId: legacy, levels: entries([legacyLevel]) });
+    if (path === towerPath + "/drawings" && method === "GET") return json(drawings);
+    if (path === towerPath + "/drawings" && method === "POST") {
+      assert.match(request.headers()["content-type"], /^multipart\/form-data/);
+      assert.match(request.postData(), /name="name"\r\n\r\nComposite/);
+      drawings.push({ drawingId, name: "Composite", sourceRevision: 1, sourceSha256: assets.sha256,
+        originalFileUrl: planPath(drawingId) + "/original-file", regions: [] });
+      return json(upload(drawingId, "Composite"));
+    }
+    if (path === `${towerPath}/drawings/${drawingId}/regions` && method === "POST") {
+      if (regionConflict) { regionConflict = false; return json({ message: "The drawing revision changed." }, 409); }
+      const { levelId, expectedSourceRevision, confirmed, ...rectangle } = request.postDataJSON();
+      assert.equal(expectedSourceRevision, 1);
+      assert.equal(confirmed, true);
+      const level = levels.find(level => level.levelId === levelId);
+      level.floorPlanId = uuid(37);
+      const region = { ...rectangle, floorPlanId: level.floorPlanId, parentDrawingId: drawingId, parentSourceRevision: 1,
+        parentSourceSha256: assets.sha256, cropToParentTransform: {
+          translateXPixels: rectangle.x, translateYPixels: rectangle.y, scaleX: 1, scaleY: 1,
+        }, floorPlan: upload(level.floorPlanId, level.name) };
+      drawings[0].regions.push({ ...region, floorPlan: null });
+      return json(region);
+    }
+    if (path === `${towerPath}/levels/${levels[7].levelId}/floor-plan` && method === "POST") {
+      assert.match(request.postData(), /name="file"; filename="readable.png"/);
+      levels[7].floorPlanId = uuid(38);
+      return json(upload(levels[7].floorPlanId, "Annex"));
+    }
+      if (path === siteApi + "/floor-plans") return json([...drawings.map(drawing => ({
+      floorPlanId: drawing.drawingId, name: drawing.name, siteId: site,
+    })), ...[legacyLevel, ...levels].filter(level => level.floorPlanId)
+      .map(level => ({ floorPlanId: level.floorPlanId, name: level.name, siteId: site }))]);
+    if (path.endsWith("/original-file")) return route.fulfill({ body: raw, contentType: "image/png" });
+    const floor = [...levels, legacyLevel].find(level => level.floorPlanId && path.startsWith(planPath(level.floorPlanId) + "/"));
+    if (floor) {
+      const suffix = path.slice(planPath(floor.floorPlanId).length);
+      if (suffix === "/file") return route.fulfill({ body: assets.wrapper, contentType: "image/svg+xml" });
+      if (suffix === "/model/published") return json(published(floor));
+      if (suffix === "/model/draft") return json({ ...published(floor), revisionId: uuid(91), revisionNo: 2 });
+      if (suffix === "/model/status" || suffix === "/model/generation/status") return json({ floorPlanId: floor.floorPlanId,
+        sourceRevision: 1, recognitionEnabled: true, state: "DRAFT" });
+      if (suffix === "/placements") return json(placements.get(floor.floorPlanId) ?? []);
+      if (suffix === `/placements/${movable}/move` && method === "POST") {
+        if (conflict) { conflict = false; return json({ message: "Move rejected by fixture." }, 409); }
+        const { targetFloorPlanId, placement: target } = request.postDataJSON();
+        assert.equal(targetFloorPlanId, levels[2].floorPlanId);
+        assert.equal(target.alignmentConfirmed, true);
+        assert.equal(target.sourceRevision, 1);
+        assert.equal(target.mountingElevationMeters, 0.6);
+        const { alignmentConfirmed, ...saved } = target;
+        const response = { ...saved, alignmentStatus: "CURRENT_SOURCE" };
+        placements.set(floor.floorPlanId, placements.get(floor.floorPlanId).filter(item => item.itemId !== movable));
+        placements.set(targetFloorPlanId, [response]);
+        return json(response);
+      }
+    }
+    throw new Error(`Unexpected fixture request ${method} ${path}`);
+  });
+
+  const names = ["Basement", "Ground", "Upper", "Terrace"];
+  const floorApi = page.getByRole("region", { name: "Buildings and floors" });
+  const choose = (name, value) => page.getByLabel(name, { exact: true }).selectOption(value);
+  const snapshot = async expected => {
+    await page.waitForFunction(({ names, expected }) => window.auditReadBuilding(names)?.groups.length === expected, { names, expected });
+    return page.evaluate(names => window.auditReadBuilding(names), names);
+  };
+  const vector = (actual, expected) => actual.forEach((value, index) => assert.ok(Math.abs(value - expected[index]) < 0.001, `${actual} ≠ ${expected}`));
+  const fit = ({ groups }) => assert.ok(groups.every(group => group.corners.every(point => point.every(value => Math.abs(value) <= 1))));
+  const admin = origin + `/audit/${tenant}/${site}/admin`;
+  const user = origin + `/audit/${tenant}/${site}/user`;
+  await page.goto(admin);
+  await button("Buildings and floors").click();
+  await page.getByRole("option", { name: "Legacy workshop · Legacy floor plan" }).waitFor({ state: "attached" });
+  await button("Open Legacy workshop").click();
+  await button("Published 3D model").click();
+  await page.waitForFunction(() => window.auditReadScene()?.drawCalls > 0);
+  await capture("legacy-floor");
+  await button("Buildings and floors").click();
+  await choose("Building", tower);
+  for (const status of ["Missing floor plan", "Unpublished", "Stale"]) await floorApi.getByText(status, { exact: true }).first().waitFor();
+  await button("Building 3D").click();
+  const assembled = await snapshot(4);
+  const upper = assembled.groups.find(group => group.name === "Upper");
+  vector(upper.points[0], [12, 3.4, -2]);
+  vector(upper.points[1], [12, 3.4, -4]);
+  vector(upper.points[2], [15, 3.4, -2]);
+  vector(assembled.groups.find(group => group.name === "Basement").points[0], [0, -3.2, 0]);
+  assert.ok(Math.abs(assembled.groups.find(group => group.name === "Basement").equipment[0].elevation + 2.85) < 0.001);
+  assert.ok(Math.abs(assembled.groups.find(group => group.name === "Ground").equipment.find(item => item.id.endsWith(movable)).elevation - 0.6) < 0.001);
+  assert.equal(assembled.groups.flatMap(group => group.equipment).some(item => item.id.endsWith(decommissioned)), false);
+  assert.equal(assembled.canvasCount, 1);
+  fit(assembled);
+  await page.getByText("Terrace · Estimated", { exact: true }).waitFor();
+  await page.getByText("Estimated alignment.", { exact: false }).waitFor();
+  await capture("building-assembled");
+  await button("Transparent walls").click();
+  await button("Exploded view").click();
+  await page.waitForFunction(names => window.auditReadBuilding(names)?.groups.find(item => item.name === "Upper")?.points[0][1] > 4, names);
+  const exploded = await snapshot(4);
+  fit(exploded);
+  await capture("building-exploded");
+  await choose("Visible floors", levels[2].levelId);
+  const isolated = await snapshot(1);
+  vector(isolated.groups[0].points[0], upper.points[0]);
+  await choose("Visible floors", "");
+  await button("Alignment preview").click();
+  await snapshot(4);
+  await capture("building-alignment");
+  assert.deepEqual(mutations, []);
+  assert.deepEqual(networkWrites, []);
+
+  await button("Floors").click();
+  await button("Register building").click();
+  await page.getByLabel("Building name").fill("Disposable building");
+  await button("Create building").click();
+  await page.getByText("Add a level to link or upload a floor plan.").waitFor();
+  await button("Rename building").click();
+  await page.getByLabel("Building name").fill("Disposable building renamed");
+  await button("Save building name").click();
+  await page.getByRole("option", { name: "Disposable building renamed" }).waitFor({ state: "attached" });
+  await button("Add level").click();
+  await page.getByLabel("Level name").fill("Storage");
+  await choose("Level type", "BASEMENT");
+  await page.getByLabel("Level order").fill("-1");
+  await page.getByLabel("Elevation (m)", { exact: true }).fill("-3.2");
+  await button("Save level").click();
+  await button("Edit Storage").click();
+  await page.getByLabel("Horizontal X offset (m)").fill("4");
+  await page.getByLabel("Counterclockwise orientation (°)").fill("90");
+  await choose("Existing floor plan", legacyLevel.floorPlanId);
+  await button("Save level").click();
+  await button("Open Storage").waitFor();
+  await choose("Building", tower);
+
+  await button("Combined drawings").click();
+  await page.getByLabel("Drawing name").fill("Composite");
+  const uploadInput = page.getByLabel("PNG or JPEG file");
+  await uploadInput.setInputFiles({ name: "wrong.gif", mimeType: "image/gif", buffer: Buffer.from("GIF89a") });
+  await page.getByRole("status").getByText("FAIL", { exact: true }).waitFor();
+  assert.ok(await button("Upload combined drawing").isDisabled());
+  await uploadInput.setInputFiles({ name: "damaged.png", mimeType: "image/png", buffer: raw.subarray(0, 12) });
+  await page.getByText("The browser could not decode", { exact: false }).waitFor();
+  const largeHeader = Buffer.from(raw);
+  largeHeader.writeUInt32BE(10_001, 16);
+  await uploadInput.setInputFiles({ name: "oversize.png", mimeType: "image/png", buffer: largeHeader });
+  await page.getByText("The image exceeds 10,000 pixels", { exact: false }).waitFor();
+  await uploadInput.setInputFiles({ name: "readable.png", mimeType: "image/png", buffer: raw });
+  await page.getByRole("status").getByText("CONDITIONAL", { exact: false }).waitFor();
+  await page.getByLabel("This is a combined drawing.", { exact: false }).check();
+  await button("Upload combined drawing").click();
+  const drawingViewport = page.getByLabel("Drawing viewport");
+  const original = drawingViewport.getByRole("img", { name: "Original floor plan" });
+  await original.waitFor();
+  await drawingViewport.evaluate(element => element.scrollIntoView({ block: "center" }));
+  const viewport = await drawingViewport.boundingBox();
+  await page.mouse.move(viewport.x + viewport.width * 0.45, viewport.y + viewport.height * 0.45);
+  const projection = async ([x, y]) => original.evaluate((image, [x, y]) => {
+    const box = image.getBoundingClientRect();
+    return [box.left + x / image.naturalWidth * box.width, box.top + y / image.naturalHeight * box.height];
+  }, [x, y]);
+  const anchoredBefore = await projection([427.5, 270]);
+  await page.mouse.wheel(0, -245);
+  await page.waitForFunction(() => document.querySelector('[aria-label="Drawing viewport"] img').getBoundingClientRect().width >
+    document.querySelector('[aria-label="Drawing viewport"]').getBoundingClientRect().width * 1.2);
+  const anchoredAfter = await projection([427.5, 270]);
+  assert.ok(Math.hypot(anchoredAfter[0] - anchoredBefore[0], anchoredAfter[1] - anchoredBefore[1]) < 2);
+  await page.keyboard.down("Space");
+  await page.mouse.down();
+  await page.mouse.move(viewport.x + viewport.width * 0.42, viewport.y + viewport.height * 0.43, { steps: 6 });
+  await page.mouse.up();
+  await page.keyboard.up("Space");
+  const panned = await projection([427.5, 270]);
+  assert.ok(Math.hypot(panned[0] - anchoredAfter[0], panned[1] - anchoredAfter[1]) > 5);
+  const intended = [[320.4, 245.4], [540.5, 388.5]];
+  await original.evaluate(image => {
+    window.auditCropPoints = [];
+    image.addEventListener("click", event => {
+      const box = image.getBoundingClientRect();
+      window.auditCropPoints.push([(event.clientX - box.left) * image.naturalWidth / box.width,
+        (event.clientY - box.top) * image.naturalHeight / box.height]);
+    });
+  });
+  await page.mouse.click(...await projection(intended[0]));
+  await page.getByText("First corner selected.", { exact: false }).waitFor();
+  await page.mouse.click(...await projection(intended[1]));
+  await page.getByLabel("Selected region").waitFor();
+  const [first, last] = await page.evaluate(() => window.auditCropPoints);
+  [first, last].forEach((clicked, index) => clicked.forEach((value, axis) =>
+    assert.ok(Math.abs(value - intended[index][axis]) < 1)));
+  const crop = { x: Math.floor(first[0]), y: Math.floor(first[1]),
+    width: Math.ceil(last[0]) - Math.floor(first[0]), height: Math.ceil(last[1]) - Math.floor(first[1]) };
+  for (const [field, value] of Object.entries({ Left: crop.x, Top: crop.y, Width: crop.width, Height: crop.height })) {
+    assert.equal(await page.getByLabel(field, { exact: true }).inputValue(), String(value));
+  }
+  const cropLabel = `Roof · ${crop.x}, ${crop.y} · ${crop.width} × ${crop.height} px`;
+  async function confirmCrop() {
+    await choose("Assign region to floor", levels[6].levelId);
+    await page.getByLabel("I confirm this rectangle", { exact: false }).check();
+    await button("Confirm floor region").click();
+  }
+  await confirmCrop();
+  await page.getByText("Review the refreshed regions", { exact: false }).waitFor();
+  await confirmCrop();
+  await page.getByLabel("Confirmed regions").getByText(cropLabel).waitFor();
+  await page.screenshot({ path: resolve(output, "drawing-crop.png"), fullPage: true });
+  await page.reload();
+  await button("Buildings and floors").waitFor();
+  assert.equal(await page.getByRole("option", { name: "Composite", exact: true }).count(), 0);
+  await button("Buildings and floors").click();
+  await page.getByRole("option", { name: "Fixture tower" }).waitFor({ state: "attached" });
+  await choose("Building", tower);
+  await button("Combined drawings").click();
+  await page.getByLabel("Confirmed regions").getByText(cropLabel).waitFor();
+  for (const [field, value] of [["Left", "321"], ["Top", "246"], ["Width", "10"], ["Height", "10"]]) {
+    await page.getByLabel(field, { exact: true }).fill(value);
+  }
+  await page.getByText("This rectangle overlaps", { exact: false }).waitFor();
+  assert.ok(await button("Confirm floor region").isDisabled());
+
+  await button("Floors").click();
+  await button("Upload to Annex").click();
+  await page.getByLabel("Floor plan name").fill("Annex plan");
+  const lowQuality = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 180;
+    canvas.height = 110;
+    const context = canvas.getContext("2d");
+    context.fillStyle = "#ddd";
+    context.fillRect(0, 0, 180, 110);
+    return canvas.toDataURL().split(",")[1];
+  });
+  await uploadInput.setInputFiles({ name: "faint.png", mimeType: "image/png", buffer: Buffer.from(lowQuality, "base64") });
+  await page.getByText("Low contrast.", { exact: false }).waitFor();
+  await page.getByText("Lines may be blurred", { exact: false }).waitFor();
+  await page.getByText("low resolution", { exact: false }).waitFor();
+  await page.getByLabel("This image contains one floor.", { exact: false }).check();
+  assert.equal(await button("Upload floor plan").isEnabled(), true);
+  await uploadInput.setInputFiles({ name: "readable.png", mimeType: "image/png", buffer: raw });
+  await page.getByLabel("A known measurement is available", { exact: false }).check();
+  await page.getByRole("status").getByText("PASS", { exact: false }).waitFor();
+  await page.getByLabel("This image contains one floor.", { exact: false }).check();
+  await button("Upload floor plan").click();
+  await button("Open Annex").waitFor();
+
+  await button("Floors").click();
+  await button("Move equipment from Ground").click();
+  await page.getByRole("option", { name: "Locked unit · Locked" }).waitFor({ state: "attached" });
+  await choose("Equipment to move", locked);
+  await choose("Target floor", levels[2].levelId);
+  await page.getByText("Unlock this placement", { exact: false }).waitFor();
+  assert.equal(await button("Move equipment").count(), 0);
+  await choose("Equipment to move", movable);
+  const target = page.getByLabel("Target floor viewport").getByRole("img", { name: "Original floor plan" });
+  await target.waitFor();
+  await target.click({ position: { x: 120, y: 110 } });
+  const agree = page.getByLabel("I confirm the equipment position", { exact: false });
+  await agree.check();
+  await button("Move equipment").click();
+  await page.getByText("The original placement is still on the source floor.", { exact: false }).waitFor();
+  assert.equal(placements.get(levels[1].floorPlanId).some(item => item.itemId === movable), true);
+  assert.equal(placements.get(levels[2].floorPlanId), undefined);
+  await agree.check();
+  await button("Move equipment").click();
+  await page.getByText("Equipment moved to Upper.", { exact: true }).waitFor();
+  assert.equal(placements.get(levels[1].floorPlanId).some(item => item.itemId === movable), false);
+  await button("Building 3D").click();
+  const moved = await snapshot(4);
+  assert.ok(Math.abs(moved.groups.find(group => group.name === "Upper").equipment[0].elevation - 4.0) < 0.001);
+
+  const finalWrites = networkWrites.length;
+  await button("Floors").click();
+  await button("Open Ground").click();
+  await button("Edit geometry").click();
+  await page.getByLabel("Plan viewport").waitFor();
+  await page.goto(user);
+  await button("Buildings and floors").click();
+  await page.getByRole("option", { name: "Fixture tower" }).waitFor({ state: "attached" });
+  await choose("Building", tower);
+  assert.equal(await button("Add level").count(), 0);
+  await button("Building 3D").click();
+  const publishedUser = await snapshot(4);
+  assert.deepEqual(publishedUser.groups.map(({ points, equipment }) => ({ points, equipment })),
+    moved.groups.map(({ points, equipment }) => ({ points, equipment })));
+  await capture("building-user");
+  assert.equal(networkWrites.length, finalWrites);
+  assert.deepEqual(mutations.map(item => item.method), ["POST", "PATCH", "POST", "PATCH",
+    "POST", "POST", "POST", "POST", "POST", "POST"]);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(mutations.filter(item => item.path.endsWith("/regions")).map(item =>
+    Object.fromEntries(Object.keys(crop).map(key => [key, item.body[key]]))), [crop, crop]);
+  await writeFile(resolve(output, "buildings-results.json"), JSON.stringify({
+    renderer: assembled.renderer, initialDrawCalls: assembled.drawCalls, floors: assembled.groups.map(item => item.name),
+    tallestCameraFit: true, legacyAndUserViews: true, pixelCrop: crop,
+    intentionalWrites: mutations.map(({ path, method }) => ({ path, method })),
+    unintendedWrites: 0, browserErrors: errors,
+  }, null, 2) + "\n");
 }

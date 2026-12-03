@@ -21,10 +21,12 @@ function readSourceImage(imageUrl: string, sha256: string, signal: AbortSignal) 
   });
 }
 
-export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, source, onReady, children, imageRef, onPick, fallback, viewport }: {
+export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, source, verifiedRaster, viewportLabel = "Plan viewport", onReady, children, imageRef, onPick, fallback, viewport }: {
   resolvedImageUrl: string | null;
   imageLoadError: string | null;
-  source: GeometryDocument["source"];
+  source: Pick<GeometryDocument["source"], "width" | "height" | "sha256">;
+  verifiedRaster?: Blob;
+  viewportLabel?: string;
   onReady?: (ready: boolean) => void;
   children: ReactNode | ((ready: boolean) => ReactNode);
   fallback?: ReactNode;
@@ -38,8 +40,8 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
     onViewChange: Dispatch<SetStateAction<PlanView>>;
   };
 }) {
-  const [result, setResult] = useState<{ wrapperUrl: string; sha256: string; url?: string; error?: string }>();
-  const image = result?.wrapperUrl === resolvedImageUrl && result.sha256 === source.sha256 ? result : undefined;
+  const [result, setResult] = useState<{ wrapperUrl: string | null; raster?: Blob; sha256: string; url?: string; error?: string }>();
+  const image = result?.wrapperUrl === resolvedImageUrl && result?.raster === verifiedRaster && result?.sha256 === source.sha256 ? result : undefined;
   const [verifiedUrl, setVerifiedUrl] = useState<string>();
   const [dimensionError, setDimensionError] = useState(false);
   const plan = useRef<HTMLDivElement>(null);
@@ -152,18 +154,20 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
   }, [navigationReady]);
 
   useEffect(() => {
-    if (!resolvedImageUrl) return;
+    if (!resolvedImageUrl && !verifiedRaster) return;
     const controller = new AbortController();
     let objectUrl: string | undefined;
-    void readSourceImage(resolvedImageUrl, source.sha256, controller.signal).then((blob) => {
+    const raster = verifiedRaster ? Promise.resolve(verifiedRaster) : readSourceImage(resolvedImageUrl!, source.sha256, controller.signal);
+    void raster.then((blob) => {
       if (controller.signal.aborted) return;
       objectUrl = URL.createObjectURL(blob);
       setDimensionError(false);
-      setResult({ wrapperUrl: resolvedImageUrl, sha256: source.sha256, url: objectUrl });
+      setResult({ wrapperUrl: resolvedImageUrl, raster: verifiedRaster, sha256: source.sha256, url: objectUrl });
     }).catch((error: unknown) => {
       if (!controller.signal.aborted) {
         setResult({
           wrapperUrl: resolvedImageUrl,
+          raster: verifiedRaster,
           sha256: source.sha256,
           error: error instanceof Error ? error.message : "Could not verify the source image.",
         });
@@ -173,7 +177,7 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [resolvedImageUrl, source.sha256]);
+  }, [resolvedImageUrl, source.sha256, verifiedRaster]);
 
   const error = imageLoadError || image?.error || (dimensionError && "Image dimensions do not match this draft.");
   const imageMarkup = !error && image?.url && (
@@ -212,7 +216,7 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
           ref={viewport ? plan : undefined}
           className={`relative mx-auto ${viewport ? "touch-none overflow-hidden" : ""} ${grab ? grabbing ? "cursor-grabbing" : "cursor-grab" : ""}`}
           style={{ width: `min(100%, calc(70dvh * ${source.width / source.height}))` }}
-          aria-label={viewport ? "Plan viewport" : undefined}
+          aria-label={viewport ? viewportLabel : undefined}
           tabIndex={viewport ? 0 : undefined}
           onPointerEnter={viewport ? () => { pointerOver.current = true; } : undefined}
           onPointerLeave={viewport ? () => { pointerOver.current = false; } : undefined}
