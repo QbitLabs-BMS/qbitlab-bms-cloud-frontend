@@ -367,7 +367,8 @@ export default function HvacPointMappingPanel({
       if (generation !== loadGeneration.current) return;
       const selected = canonicalProtocol(currentProtocol);
       const device = devices.find(d => d.externalDeviceId === mapping.externalDeviceId);
-      const hvac = hvacs.find(h => h.hvacId === mapping.hvacId);
+      const hvac = hvacs.find(h => h.hvacId === mapping.hvacId && h.lifecycleStatus !== "DECOMMISSIONED" &&
+        (!h.tenantId || h.tenantId === tenantId) && (!h.siteId || h.siteId === siteId));
       if (!selected || selected !== canonicalProtocol(hvac?.protocol) || selected !== canonicalProtocol(device?.protocol) || (parent && (selected !== canonicalProtocol(parent.protocol) || parent.externalDeviceId !== mapping.externalDeviceId || parent.hvacId !== mapping.hvacId || parent.tenantId !== tenantId || parent.siteId !== siteId))) throw new Error("Configuration Review Required: persisted device, HVAC and point mapping protocols must agree before saving.");
       const saved = await BmsApi.upsertHvacPointMapping(
         tenantId,

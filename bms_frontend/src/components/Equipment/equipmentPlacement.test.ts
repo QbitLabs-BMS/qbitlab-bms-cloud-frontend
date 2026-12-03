@@ -58,7 +58,7 @@ describe("equipment placement projection", () => {
       wallModelRevisionId: "00000000-0000-4000-8000-000000000002", rotationDegrees: 75,
     };
     expect(isStaleWall(stale, model)).toBe(true);
-    const [projected] = projectEquipment(model.scene, { placements: [stale], hvacs: [] });
+    const [projected] = projectEquipment(model.scene, { placements: [stale], hvacs: [{ hvacId: "ac" }] });
     expect(projected.position).toEqual([5, 1.8, 5]);
     expect(projected.rotationY).toBeCloseTo(-75 * Math.PI / 180);
   });
@@ -92,8 +92,19 @@ it("uses scene ceiling height when an elevation is absent and retains a saved el
       { ...placement, mountingElevationMeters: null },
       { ...placement, itemId: "saved", mountingMode: "CEILING", mountingElevationMeters: 1.6 },
     ],
-    hvacs: [{ hvacId: "ac", visualEquipmentSubtype: "CEILING_CASSETTE" }],
+    hvacs: [{ hvacId: "ac", visualEquipmentSubtype: "CEILING_CASSETTE" }, { hvacId: "saved" }],
   });
   expect(defaultMounted.position[1]).toBeCloseTo(2.6);
   expect(savedMounted.position[1]).toBe(1.6);
+});
+
+it("projects deactivated equipment at its saved pose and excludes decommissioned and deleted equipment", () => {
+  const inactive = { ...placement, itemId: "inactive", mountingMode: "CEILING" } as const;
+  const equipment = projectEquipment(model.scene, {
+    placements: [placement, inactive, { ...placement, itemId: "deleted" }],
+    hvacs: [{ hvacId: "ac", lifecycleStatus: "DECOMMISSIONED" }, { hvacId: "inactive", lifecycleStatus: "INACTIVE" }],
+  });
+  expect(equipment.map(item => item.id)).toEqual(["inactive"]);
+  expect(equipment[0].placement).toBe(inactive);
+  expect(equipment[0].position).toEqual([5, 1.8, 5]);
 });

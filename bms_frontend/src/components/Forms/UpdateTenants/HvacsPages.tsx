@@ -11,7 +11,7 @@ import {
   Wind,
 } from "lucide-react";
 
-import { BmsConfirmDeleteModal, BmsEntityCard } from "@/components/UI";
+import { BmsButton, BmsConfirmDeleteModal, BmsEntityCard } from "@/components/UI";
 
 import UpdateHvacModal, { type EditHvacForm } from "./UpdateHvacModal";
 import ConfirmDeleteHvacModal from "./ConfirmDeleteHvacModal";
@@ -19,7 +19,7 @@ import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
 import BackButton from "@/components/common/BackButton";
 
 import { hasNavigationRole } from "@/utils/siteNavigation";
-import { hvacOperationError, lifecycleActions, lifecycleLabels } from "@/utils/hvacLifecycle";
+import { canDeleteHvac, hvacOperationError, lifecycleActions, lifecycleLabels, lifecycleStatusLabel, publishHvacLifecycleChange, useHvacLifecycleRefresh } from "@/utils/hvacLifecycle";
 import type { HvacLifecycleAction, HvacLifecycleStatus } from "@/types/hvac";
 
 type UnitType = EditHvacRequest["unitType"];
@@ -79,7 +79,7 @@ const HvacsPages: FC = () => {
 function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: string }) {
   const nav = useNavigate();
 
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const selectedHvacId = searchParams.get("hvacId");
   const canManage = hasNavigationRole("ADMIN", "BMS_ADMIN");
   const rootLifecycleOnly = !canManage && hasNavigationRole("ROOT_ADMIN");
@@ -94,13 +94,14 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
   const [hvacForm, setHvacForm] =
     useState<EditHvacForm>(EMPTY_HVAC_FORM);
 
-  const [openDeleteHvac, setOpenDeleteHvac] = useState(false);
-  const [hvacToDelete, setHvacToDelete] = useState<HvacDto | null>(null);
+  const [deleteSelection, setDeleteSelection] = useState<string[]>([]);
+  const [deleteRequest, setDeleteRequest] = useState<{ assets: HvacDto[]; bulk: boolean } | null>(null);
+  const [eligibility, setEligibility] = useState<"checking" | "eligible" | "blocked">("checking");
   const [deletingHvac, setDeletingHvac] = useState(false);
   const [deleteHvacError, setDeleteHvacError] = useState<string | null>(null);
   const [deleteHvacSuccess, setDeleteHvacSuccess] = useState(false);
-
-  const [filter, setFilter] = useState(searchParams.get("history") === "true" ? "DECOMMISSIONED" : "current");
+  const eligibilityVersion = useRef(0);
+  const historical = searchParams.get("history") === "true";
   const [transition, setTransition] = useState<{ hvac: HvacDto; action: HvacLifecycleAction } | null>(null);
   const [changing, setChanging] = useState(false);
   const [transitionError, setTransitionError] = useState<string | null>(null);
@@ -109,22 +110,16 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
   const loadVersion = useRef(0);
   const editRequest = useRef(0);
   const mutation = useRef(false);
-  const historical = filter === "DECOMMISSIONED";
-  const historyView = useRef(historical);
-  historyView.current = historical;
 
   const loadHvacs = useCallback(async () => {
     if (!mounted.current) return;
     const version = ++loadVersion.current;
-    const includeHistory = historyView.current;
-    const isCurrent = () => mounted.current && version === loadVersion.current && includeHistory === historyView.current;
+    const isCurrent = () => mounted.current && version === loadVersion.current;
 
     setLoading(true);
     setError(null);
     try {
-      const data = await (includeHistory
-        ? BmsApi.getHvacsByTenantSite(tenantId, siteId, true)
-        : BmsApi.getHvacsByTenantSite(tenantId, siteId));
+      const data = await BmsApi.getHvacsByTenantSite(tenantId, siteId, true);
       if (!isCurrent()) return;
       const scopedHvacs = Array.isArray(data) ? data.filter(hvac =>
         (!hvac.tenantId || hvac.tenantId === tenantId) && (!hvac.siteId || hvac.siteId === siteId)
@@ -142,11 +137,26 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
     mounted.current = true;
     void loadHvacs();
     return () => { mounted.current = false; loadVersion.current += 1; };
-  }, [loadHvacs, historical]);
+  }, [loadHvacs]);
+  useHvacLifecycleRefresh(loadHvacs, tenantId, siteId);
 
-  const visibleHvacs = hvacs.filter(hvac => filter === "current"
-    ? hvac.lifecycleStatus !== "DECOMMISSIONED"
-    : hvac.lifecycleStatus === filter);
+  const currentHvacs = hvacs.filter(hvac => hvac.lifecycleStatus !== "DECOMMISSIONED");
+  const decommissionedHvacs = hvacs.filter(hvac => hvac.lifecycleStatus === "DECOMMISSIONED");
+  const visibleHvacs = historical ? decommissionedHvacs : currentHvacs;
+  const selectedForDeletion = visibleHvacs.filter(hvac =>
+    deleteSelection.includes(getHvacId(hvac)) && canDeleteHvac(hvac.protocol)
+  );
+
+  function showHistory(show: boolean) {
+    setDeleteSelection([]);
+    setSearchParams(previous => {
+      const next = new URLSearchParams(previous);
+      next.delete("hvacId");
+      if (show) next.set("history", "true");
+      else next.delete("history");
+      return next;
+    });
+  }
 
   const selectedHistoricalAsset = rootLifecycleOnly && historical && !loading && !error
     ? visibleHvacs.find(hvac => getHvacId(hvac) === selectedHvacId) : undefined;
@@ -154,7 +164,7 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
   async function confirmLifecycle() {
     if (!transition || mutation.current) return;
     const { hvac, action } = transition;
-    if (!lifecycleActions(hvac.lifecycleStatus, hvac.protocol).includes(action)) return;
+    if (!lifecycleActions(hvac.lifecycleStatus).includes(action)) return;
     mutation.current = true;
     setChanging(true);
     setTransitionError(null);
@@ -162,17 +172,20 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
     try {
       const hvacId = getHvacId(hvac);
       const result = await BmsApi.changeHvacLifecycle(tenantId, siteId, hvacId, action);
-      const expected = { deactivate: "INACTIVE", reactivate: "ACTIVE", decommission: "DECOMMISSIONED" }[action];
-      if (!mounted.current) return;
-      if (result.tenantId !== tenantId || result.siteId !== siteId || result.hvacId !== hvacId ||
+      const expected = { deactivate: "INACTIVE", reactivate: "ACTIVE", decommission: "DECOMMISSIONED", recommission: "ACTIVE" }[action];
+      if (!result || result.tenantId !== tenantId || result.siteId !== siteId || result.hvacId !== hvacId ||
           result.lifecycleStatus !== expected) {
+        if (!mounted.current) return;
         setTransitionError("The lifecycle result could not be verified. Close this dialog and review the refreshed equipment list before retrying.");
         await loadHvacs();
         return;
       }
-      setNotice(`${getHvacName(hvac)} lifecycle status is now ${result.lifecycleStatus}.`);
-      setTransition(null);
-      await loadHvacs();
+      if (mounted.current) {
+        setNotice(`${getHvacName(hvac)} is now ${lifecycleStatusLabel(result.lifecycleStatus)}.`);
+        setTransition(null);
+        setDeleteSelection([]);
+      }
+      publishHvacLifecycleChange({ tenantId, siteId, hvacIds: [hvacId], status: result.lifecycleStatus });
     } catch (error) {
       if (mounted.current) setTransitionError(hvacOperationError(error, "The lifecycle change could not be confirmed. Refresh the equipment list before retrying."));
     } finally {
@@ -215,38 +228,63 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
     setHvacForm(EMPTY_HVAC_FORM);
   };
 
-  const onAskDeleteHvac = (hvac: HvacDto) => {
-    setHvacToDelete(hvac);
+  async function askDelete(assets: HvacDto[], bulk: boolean) {
+    if (!assets.length || mutation.current || assets.some(hvac => !getHvacId(hvac) || !canDeleteHvac(hvac.protocol))) return;
+    const version = ++eligibilityVersion.current;
+    setDeleteRequest({ assets, bulk });
+    setEligibility("checking");
     setDeleteHvacError(null);
     setDeleteHvacSuccess(false);
-    setOpenDeleteHvac(true);
-  };
+    setNotice(null);
 
-  const onConfirmDeleteHvac = async () => {
-    if (!hvacToDelete || mutation.current || !hasNavigationRole("ADMIN", "BMS_ADMIN")) return;
+    const blockers = await Promise.all(assets.map(async hvac => {
+      const id = getHvacId(hvac);
+      const name = getHvacName(hvac);
+      try {
+        const result = await BmsApi.getHvacDeletionEligibility(tenantId, siteId, id);
+        if (result?.hvacId !== id || typeof result.eligible !== "boolean") {
+          return `${name}: Deletion eligibility could not be verified.`;
+        }
+        if (result.eligible) return null;
+        return [name, result.blockerCode, result.message, result.resolution].filter(Boolean).join("\n");
+      } catch (error) {
+        return [name, hvacOperationError(error, "Deletion eligibility could not be verified.")].join("\n");
+      }
+    }));
+    if (!mounted.current || eligibilityVersion.current !== version) return;
+    const error = blockers.filter(Boolean).join("\n\n");
+    setDeleteHvacError(error || null);
+    setEligibility(error ? "blocked" : "eligible");
+  }
+
+  async function onConfirmDeleteHvac() {
+    if (!deleteRequest || eligibility !== "eligible" || deleteHvacSuccess || mutation.current ||
+      deleteRequest.assets.some(hvac => !canDeleteHvac(hvac.protocol))) return;
     mutation.current = true;
-
-    const hvacId = (hvacToDelete as any).hvacId ?? (hvacToDelete as any).id;
-
+    const hvacIds = deleteRequest.assets.map(getHvacId);
     setDeletingHvac(true);
     setDeleteHvacError(null);
-    setDeleteHvacSuccess(false);
 
     try {
-      await BmsApi.deleteHvac(tenantId, siteId, hvacId);
+      if (deleteRequest.bulk) await BmsApi.deleteHvacs(tenantId, siteId, hvacIds);
+      else await BmsApi.deleteHvac(tenantId, siteId, hvacIds[0]);
 
-      if (!mounted.current) return;
-      setDeleteHvacSuccess(true);
-      await loadHvacs();
-
-
-    } catch (e: unknown) {
-      if (mounted.current) setDeleteHvacError(hvacOperationError(e, "Delete failed"));
+      if (mounted.current) {
+        setDeleteHvacSuccess(true);
+        setDeleteSelection([]);
+      }
+      publishHvacLifecycleChange({ tenantId, siteId, hvacIds, status: "DELETED" });
+    } catch (error) {
+      if (mounted.current) {
+        setEligibility("blocked");
+        setDeleteHvacError(hvacOperationError(error, "Deletion could not be confirmed. Check the asset before retrying."));
+        await loadHvacs();
+      }
     } finally {
       mutation.current = false;
       if (mounted.current) setDeletingHvac(false);
     }
-  };
+  }
 
   function getHvacId(hvac: HvacDto): string {
     return (hvac as any).hvacId ?? (hvac as any).id ?? "";
@@ -327,16 +365,14 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
               </p>
             </div>
 
-            <label className="flex flex-col gap-2 text-sm text-slate-200">
-              Lifecycle filter
-              <select className="rounded-lg border border-slate-600 bg-slate-900 px-3 py-2"
-                value={filter} onChange={event => setFilter(event.target.value)}>
-                <option value="current">Current equipment</option>
-                <option value="ACTIVE">Active</option>
-                <option value="INACTIVE">Inactive</option>
-                <option value="DECOMMISSIONED">Decommissioned (historical)</option>
-              </select>
-            </label>
+            <div role="group" aria-label="HVAC asset lists" className="flex flex-wrap gap-2">
+              <BmsButton variant={historical ? "secondary" : "primary"} aria-pressed={!historical} onClick={() => showHistory(false)}>
+                HVAC Assets{!loading && !error ? ` (${currentHvacs.length})` : ""}
+              </BmsButton>
+              <BmsButton variant={historical ? "primary" : "secondary"} aria-pressed={historical} onClick={() => showHistory(true)}>
+                Decommissioned Assets{!loading && !error ? ` (${decommissionedHvacs.length})` : ""}
+              </BmsButton>
+            </div>
           </div>
           </div>
         </section>
@@ -359,7 +395,7 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
         </div>
       )}
 
-      {!loading && !error && filter !== "current" && hvacs.some(hvac => hvac.lifecycleLookupError) && (
+      {!loading && !error && historical && hvacs.some(hvac => hvac.lifecycleLookupError) && (
         <ul role="status" className="mb-4 space-y-1 text-sm text-amber-100 [overflow-wrap:anywhere]">
           {hvacs.filter(hvac => hvac.lifecycleLookupError).map(hvac => (
             <li key={getHvacId(hvac)}>{getHvacName(hvac)} lifecycle lookup failed. {hvac.lifecycleLookupError}</li>
@@ -376,14 +412,20 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
 
             <div>
               <h2 className="text-xl font-semibold text-slate-100">
-                No HVAC units found
+                {historical ? "No decommissioned assets" : "No HVAC assets"}
               </h2>
               <p className="mt-1 text-sm text-slate-400">
-                No equipment matches the selected lifecycle filter.
+                {historical ? "Decommissioned equipment will appear here." : "Active and deactivated equipment will appear here."}
               </p>
             </div>
           </div>
         </div>
+      )}
+
+      {!loading && !error && selectedForDeletion.length > 0 && (
+        <BmsButton variant="danger" onClick={() => void askDelete(selectedForDeletion, true)}>
+          Permanently Delete Selected ({selectedForDeletion.length})
+        </BmsButton>
       )}
 
       {!loading && !error && visibleHvacs.length > 0 && (
@@ -392,10 +434,10 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
             const hvacId = getHvacId(hvac);
             const hvacName = getHvacName(hvac);
             const retired = hvac.lifecycleStatus === "DECOMMISSIONED";
-            const statusLabel = hvac.lifecycleStatus ?? "Lifecycle unavailable";
+            const statusLabel = lifecycleStatusLabel(hvac.lifecycleStatus);
             const statusTone = hvac.lifecycleStatus === "ACTIVE" ? "active" : hvac.lifecycleStatus === "INACTIVE" ? "inactive" : "neutral";
-            const lastSeen = getLastSeen(hvac);
-            const temperature = getTemperature(hvac);
+            const lastSeen = hvac.lifecycleStatus === "ACTIVE" ? getLastSeen(hvac) : null;
+            const temperature = hvac.lifecycleStatus === "ACTIVE" ? getTemperature(hvac) : null;
             const selection = `?hvacId=${encodeURIComponent(hvacId)}${retired ? "&history=true" : ""}`;
             const hasPrimaryAction = canViewMonitoring || (retired && rootLifecycleOnly);
             const returnTo = encodeURIComponent(`/admin/tenants/query/${tenantId}/sites/${siteId}/hvacs${selection}`);
@@ -416,6 +458,17 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
                 )}
                 meta={
                   <div className="space-y-2">
+                    {canDeleteHvac(hvac.protocol) && hvacId && (
+                      <label className="flex items-center gap-2 text-slate-300">
+                        <input type="checkbox" aria-label={`Select ${hvacName} for permanent deletion`}
+                          checked={deleteSelection.includes(hvacId)}
+                          onChange={event => {
+                            const checked = event.currentTarget.checked;
+                            setDeleteSelection(previous => checked ? [...previous, hvacId] : previous.filter(id => id !== hvacId));
+                          }} />
+                        Select for permanent deletion
+                      </label>
+                    )}
                     <p className="flex items-center gap-2">
                       <Cpu className="h-4 w-4 text-cyan-300/80" />
                       <span>
@@ -462,7 +515,7 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
                 }
                 actions={[
                   ...(hasPrimaryAction ? [{
-                    label: retired ? "Historical Details" : "Monitoring & Details",
+                    label: retired ? "View History" : "Monitoring & Details",
                     variant: "primary" as const,
                     onClick: () => nav(canViewMonitoring
                       ? `/user/tenants/${tenantId}/sites/${siteId}/hvacs${selection}`
@@ -483,15 +536,15 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
                       onClick: () => nav(`/admin/tenants/${tenantId}/sites/${siteId}/hvac-device-mapping`),
                     },
                   ] : []),
-                  ...lifecycleActions(hvac.lifecycleStatus, hvac.protocol).map(action => ({
+                  ...lifecycleActions(hvac.lifecycleStatus).map(action => ({
                     label: lifecycleLabels[action],
                     variant: action === "reactivate" ? "secondary" as const : "danger" as const,
                     onClick: () => { setTransitionError(null); setTransition({ hvac, action }); },
                   })),
-                  ...(!retired && canManage ? [{
+                  ...(canDeleteHvac(hvac.protocol) && hvacId ? [{
                     label: "Permanently Delete HVAC",
                     variant: "danger" as const,
-                    onClick: () => onAskDeleteHvac(hvac),
+                    onClick: () => void askDelete([hvac], false),
                   }] : []),
                 ]}
               />
@@ -531,10 +584,10 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
           entityLabel="HVAC"
           entityName={getHvacName(transition.hvac)}
           entityId={getHvacId(transition.hvac)}
-          description={transition.action === "reactivate"
-            ? "Reactivation makes this HVAC eligible for new BMS commands, subject to the existing safety and authorization checks."
+          description={transition.action === "reactivate" || transition.action === "recommission"
+            ? "This returns the HVAC to active service after backend configuration and authorization checks."
             : transition.action === "decommission"
-              ? "Decommissioning is irreversible. Historical records are preserved. New BMS control commands will be blocked, and physical equipment will not automatically switch off."
+              ? "Decommissioning removes this HVAC from operational views and preserves historical records and placements. Physical equipment will not automatically switch off."
               : "Deactivation blocks new BMS control commands. Physical equipment will not automatically switch off."}
           confirmLabel={lifecycleLabels[transition.action]}
           deletingLabel="Applying change..."
@@ -545,22 +598,17 @@ function ScopedHvacsPage({ tenantId, siteId }: { tenantId: string; siteId: strin
         />
       )}
 
-      {hvacToDelete && (
+      {deleteRequest && (
         <ConfirmDeleteHvacModal
-          open={openDeleteHvac}
-          tenantId={tenantId}
-          siteId={siteId}
-          hvacId={(hvacToDelete as any).hvacId ?? (hvacToDelete as any).id}
-          hvacName={(hvacToDelete as any).hvacName ?? (hvacToDelete as any).name}
+          assets={deleteRequest.assets.map(hvac => ({ id: getHvacId(hvac), name: getHvacName(hvac) }))}
+          eligibility={eligibility}
           deleting={deletingHvac}
           error={deleteHvacError}
           success={deleteHvacSuccess}
           onClose={() => {
-            if (deletingHvac) return;
-            setOpenDeleteHvac(false);
-            setHvacToDelete(null);
-            setDeleteHvacError(null);
-            setDeleteHvacSuccess(false);
+            if (mutation.current) return;
+            eligibilityVersion.current += 1;
+            setDeleteRequest(null);
           }}
           onConfirmDelete={onConfirmDeleteHvac}
         />

@@ -10,7 +10,7 @@ vi.mock("@/keycloak", () => ({ keycloak: {
   hasRealmRole: (role: string) => auth.roles.includes(role),
 } }));
 vi.mock("@/api/bms", () => ({
-  BmsApi: { getHvacsByTenantSite: vi.fn(), getHvacSiteDetails: vi.fn(), getHvacLifecycle: vi.fn(), changeHvacLifecycle: vi.fn(), deleteHvac: vi.fn() },
+  BmsApi: { getHvacsByTenantSite: vi.fn(), getHvacSiteDetails: vi.fn(), getHvacLifecycle: vi.fn(), changeHvacLifecycle: vi.fn(), deleteHvac: vi.fn(), deleteHvacs: vi.fn(), getHvacDeletionEligibility: vi.fn() },
 }));
 vi.mock("@/components/Hvac/HvacCommandPanel", () => ({ default: ({ historyOnly }: { historyOnly?: boolean }) => historyOnly ? <p>Read-only command history</p> : null }));
 vi.mock("./UpdateHvacModal", () => ({
@@ -23,10 +23,10 @@ const tenantId = "045f186d-dfc5-49a9-861e-97e0fd22a4df";
 const siteId = "2e147972-3dc5-416e-bd34-5893f2a7a800";
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  vi.resetAllMocks();
   auth.authenticated = true;
   auth.roles = ["ADMIN"];
-  vi.mocked(BmsApi.getHvacLifecycle).mockReset();
+  vi.mocked(BmsApi.getHvacDeletionEligibility).mockImplementation(async (_tenant, _site, hvacId) => ({ hvacId, eligible: true }));
   vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([
     { hvacId: "hvac", hvacName: "HVAC-MO", protocol: "SIMULATOR", lifecycleStatus: "ACTIVE" },
   ] as Awaited<ReturnType<typeof BmsApi.getHvacsByTenantSite>>);
@@ -76,14 +76,14 @@ describe("acceptance correction for lifecycle lookup", () => {
     vi.mocked(BmsApi.getHvacLifecycle).mockResolvedValue({ ...lifecycle, lifecycleStatus: status });
     await showListing();
     expect(BmsApi.getHvacLifecycle).toHaveBeenCalledExactlyOnceWith(tenantId, siteId, "hvac");
-    expect(screen.getByText(status)).toBeVisible();
+    expect(screen.getByText(status === "ACTIVE" ? "Active" : "Deactivated")).toBeVisible();
     const menu = openManage();
     expect(menu.getByRole("menuitem", { name: available })).toBeVisible();
     expect(menu.getByRole("menuitem", { name: "Decommission HVAC" })).toBeVisible();
     expect(menu.queryByRole("menuitem", { name: unavailable })).toBeNull();
   });
 
-  it("resolves an invalid listing status without granting BMS_ADMIN Simulator actions", async () => {
+  it("resolves an invalid listing status and keeps Simulator deletion restricted to ROOT_ADMIN", async () => {
     auth.roles = ["BMS_ADMIN"];
     vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([
       { ...listedSimulator, lifecycleStatus: "UNKNOWN" as typeof lifecycle.lifecycleStatus },
@@ -91,14 +91,16 @@ describe("acceptance correction for lifecycle lookup", () => {
     vi.mocked(BmsApi.getHvacLifecycle).mockResolvedValue(lifecycle);
     await showListing();
     expect(BmsApi.getHvacLifecycle).toHaveBeenCalledExactlyOnceWith(tenantId, siteId, "hvac");
-    expect(screen.getByText("ACTIVE")).toBeVisible();
-    expect(openManage().queryByRole("menuitem", { name: /Deactivate|Reactivate|Decommission/ })).toBeNull();
+    expect(screen.getByText("Active")).toBeVisible();
+    const menu = openManage();
+    expect(menu.getByRole("menuitem", { name: "Deactivate HVAC" })).toBeVisible();
+    expect(menu.queryByRole("menuitem", { name: "Permanently Delete HVAC" })).toBeNull();
   });
 
   it("skips the fallback when the listing already has a recognized status", async () => {
     vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ ...listedSimulator, lifecycleStatus: "ACTIVE" }]);
     await showListing();
-    expect(screen.getByText("ACTIVE")).toBeVisible();
+    expect(screen.getByText("Active")).toBeVisible();
     expect(BmsApi.getHvacLifecycle).not.toHaveBeenCalled();
   });
 
@@ -107,14 +109,14 @@ describe("acceptance correction for lifecycle lookup", () => {
     await showListing();
     expect(screen.getByText("Lifecycle unavailable")).toBeVisible();
     expect(screen.getByText("Lifecycle lookup failed. HTTP 403 · Forbidden")).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Manage HVAC-MO" })).toBeNull();
+    expect(openManage().queryByRole("menuitem", { name: "Deactivate HVAC" })).toBeNull();
   });
 
   it("rejects a response for another HVAC", async () => {
     vi.mocked(BmsApi.getHvacLifecycle).mockResolvedValue({ ...lifecycle, hvacId: "different-hvac" });
     await showListing();
     expect(screen.getByText(/response did not match the requested tenant, site, and HVAC/)).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Manage HVAC-MO" })).toBeNull();
+    expect(openManage().queryByRole("menuitem", { name: "Deactivate HVAC" })).toBeNull();
   });
 
   it("discards a delayed lookup after switching sites", async () => {
@@ -126,7 +128,7 @@ describe("acceptance correction for lifecycle lookup", () => {
     fireEvent.click(screen.getByRole("button", { name: "Switch site" }));
     await initialListing;
     await act(async () => complete(lifecycle));
-    expect(screen.getByText("INACTIVE")).toBeVisible();
+    expect(screen.getByText("Deactivated")).toBeVisible();
     expect(openManage().queryByRole("menuitem", { name: "Deactivate HVAC" })).toBeNull();
   });
 });
@@ -138,7 +140,7 @@ describe("HVAC listing navigation", () => {
     expect(screen.queryByRole("button", { name: "Edge Controller" })).toBeNull();
     expect(screen.getByText("SIMULATOR")).toBeVisible();
     expect(openManage().getByRole("menuitem", { name: "Edit HVAC" })).toBeVisible();
-    expect(screen.getByRole("menuitem", { name: "Permanently Delete HVAC" })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: "Permanently Delete HVAC" })).toBeNull();
     expect(screen.getByRole("button", { name: "Monitoring & Details" })).toBeVisible();
   });
   it("returns to the current tenant's sites on direct entry", async () => {
@@ -181,7 +183,7 @@ describe("HVAC listing navigation", () => {
 describe("HVAC asset lifecycle", () => {
   it.each([
     ["ADMIN", "MODBUS_RTU", false],
-    ["BMS_ADMIN", "SIMULATOR", false],
+    ["BMS_ADMIN", "SIMULATOR", true],
     ["BMS_ADMIN", "MODBUS_RTU", true],
     ["ROOT_ADMIN", "SIMULATOR", true],
   ])("applies %s lifecycle permissions for %s", async (role, protocol, allowed) => {
@@ -195,26 +197,27 @@ describe("HVAC asset lifecycle", () => {
     ["ACTIVE", "Deactivate HVAC", "deactivate", "INACTIVE"],
     ["INACTIVE", "Reactivate HVAC", "reactivate", "ACTIVE"],
     ["ACTIVE", "Decommission HVAC", "decommission", "DECOMMISSIONED"],
+    ["DECOMMISSIONED", "Recommission HVAC", "recommission", "ACTIVE"],
   ] as const)("confirms and refreshes %s → %s", async (initial, label, action, result) => {
     auth.roles = ["BMS_ADMIN"];
     const equipment = { hvacId: "hvac", hvacName: "HVAC-MO", protocol: "MODBUS_RTU" };
     vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValueOnce([{ ...equipment, lifecycleStatus: initial }])
       .mockResolvedValue([{ ...equipment, lifecycleStatus: result }]);
     vi.mocked(BmsApi.changeHvacLifecycle).mockResolvedValue({ hvacId: "hvac", tenantId, siteId, lifecycleStatus: result });
-    await showListing();
+    await showListing(initial === "DECOMMISSIONED" ? "?history=true" : "");
     fireEvent.click(openManage().getByRole("menuitem", { name: label }));
     const dialog = within(await screen.findByRole("dialog", { name: label }));
     expect(BmsApi.changeHvacLifecycle).not.toHaveBeenCalled();
-    if (action === "decommission") await waitFor(() => expect(dialog.getByText(/irreversible.*Historical records are preserved/)).toBeVisible());
-    if (action !== "reactivate") await waitFor(() => expect(dialog.getByText(/will not automatically switch off/)).toBeVisible());
+    if (action === "decommission") await waitFor(() => expect(dialog.getByText(/preserves historical records and placements/)).toBeVisible());
+    if (action === "deactivate" || action === "decommission") await waitFor(() => expect(dialog.getByText(/will not automatically switch off/)).toBeVisible());
     fireEvent.click(dialog.getByRole("button", { name: label }));
-    expect(await screen.findByText(`HVAC-MO lifecycle status is now ${result}.`)).toBeVisible();
+    expect(await screen.findByText(`HVAC-MO is now ${result === "ACTIVE" ? "Active" : result === "INACTIVE" ? "Deactivated" : "Decommissioned"}.`)).toBeVisible();
     expect(BmsApi.changeHvacLifecycle).toHaveBeenCalledWith(tenantId, siteId, "hvac", action);
     expect(BmsApi.getHvacsByTenantSite).toHaveBeenCalledTimes(2);
     if (action === "decommission") {
       expect(screen.queryByText("HVAC-MO")).toBeNull();
-      fireEvent.change(screen.getByRole("combobox", { name: "Lifecycle filter" }), { target: { value: "DECOMMISSIONED" } });
-      const details = await screen.findByRole("button", { name: "Historical Details" });
+      fireEvent.click(screen.getByRole("button", { name: /Decommissioned Assets/ }));
+      const details = await screen.findByRole("button", { name: "View History" });
       expect(BmsApi.getHvacsByTenantSite).toHaveBeenLastCalledWith(tenantId, siteId, true);
       expect(openManage().queryByRole("menuitem", { name: "Reactivate HVAC" })).toBeNull();
       fireEvent.click(details);
@@ -224,38 +227,45 @@ describe("HVAC asset lifecycle", () => {
 
   it("gives ROOT_ADMIN-only users lifecycle actions and a restricted historical view", async () => {
     auth.roles = ["ROOT_ADMIN"];
+    vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([
+      { hvacId: "hvac", hvacName: "HVAC-MO", lifecycleStatus: "ACTIVE", protocol: "SIMULATOR" },
+      { hvacId: "history", hvacName: "Historical HVAC", lifecycleStatus: "DECOMMISSIONED" },
+    ]);
     await showListing();
     const menu = openManage();
     expect(menu.getByRole("menuitem", { name: "Deactivate HVAC" })).toBeVisible();
-    for (const name of ["Edit HVAC", "Fault Mapping", "Point & Device Mapping", "Permanently Delete HVAC"]) {
+    expect(menu.getByRole("menuitem", { name: "Permanently Delete HVAC" })).toBeVisible();
+    for (const name of ["Edit HVAC", "Fault Mapping", "Point & Device Mapping"]) {
       expect(menu.queryByRole("menuitem", { name })).toBeNull();
     }
     expect(screen.queryByRole("button", { name: "Monitoring & Details" })).toBeNull();
-    vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "hvac", hvacName: "HVAC-MO", lifecycleStatus: "DECOMMISSIONED" }]);
-    fireEvent.change(screen.getByRole("combobox", { name: "Lifecycle filter" }), { target: { value: "DECOMMISSIONED" } });
-    fireEvent.click(await screen.findByRole("button", { name: "Historical Details" }));
+    fireEvent.click(screen.getByRole("button", { name: /Decommissioned Assets/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "View History" }));
     expect(screen.getByText("Read-only command history")).toBeVisible();
   });
 
   it("describes authority conflicts without automatically retrying", async () => {
     auth.roles = ["ROOT_ADMIN"];
-    vi.mocked(BmsApi.changeHvacLifecycle).mockRejectedValue({ status: 409, body: { message: "Outstanding authority" } });
+    vi.mocked(BmsApi.changeHvacLifecycle).mockRejectedValue({ status: 409, body: { message: "Outstanding authority", resolution: "Wait for the command deadline." } });
     await showListing();
     fireEvent.click(openManage().getByRole("menuitem", { name: "Deactivate HVAC" }));
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Deactivate HVAC" }));
-    await waitFor(() => expect(screen.getByText(/Outstanding authority.*execution deadline/)).toBeVisible());
+    await waitFor(() => expect(screen.getByText(/Outstanding authority Wait for the command deadline./)).toBeVisible());
     expect(BmsApi.changeHvacLifecycle).toHaveBeenCalledTimes(1);
   });
 
   it("preserves permanent deletion dependency conflicts for review", async () => {
-    vi.mocked(BmsApi.deleteHvac).mockRejectedValue({ status: 409, body: { code: "DEPENDENCY_EXISTS", message: "Device mapping remains" } });
+    auth.roles = ["ROOT_ADMIN"];
+    vi.mocked(BmsApi.deleteHvac).mockRejectedValue({ status: 409, body: { code: "COMMAND_AUTHORITY_ACTIVE", message: "Command authority remains", resolution: "Wait for authorization to expire." } });
     await showListing();
     fireEvent.click(openManage().getByRole("menuitem", { name: "Permanently Delete HVAC" }));
-    const dialog = within(screen.getByRole("dialog", { name: "Confirm HVAC Deletion" }));
-    fireEvent.click(dialog.getByRole("button", { name: "Delete HVAC" }));
-    await waitFor(() => expect(dialog.getByText(/DEPENDENCY_EXISTS: Device mapping remains/)).toBeVisible());
+    const dialog = within(screen.getByRole("dialog", { name: "Confirm Permanent HVAC Deletion" }));
+    const confirm = dialog.getByRole("button", { name: "Permanently Delete HVAC" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    await waitFor(() => expect(dialog.getByText(/COMMAND_AUTHORITY_ACTIVE Command authority remains Wait for authorization to expire./)).toBeVisible());
     expect(BmsApi.deleteHvac).toHaveBeenCalledTimes(1);
-    expect(BmsApi.getHvacsByTenantSite).toHaveBeenCalledTimes(1);
+    expect(BmsApi.getHvacsByTenantSite).toHaveBeenCalledTimes(2);
   });
 
   it("keeps a delayed lifecycle result from updating the next site", async () => {
@@ -272,4 +282,49 @@ describe("HVAC asset lifecycle", () => {
     expect(screen.queryByText(/status is now INACTIVE/)).toBeNull();
     expect(BmsApi.getHvacsByTenantSite).toHaveBeenCalledTimes(2);
   });
+});
+
+it("keeps a failed recommission in the historical list with the backend resolution", async () => {
+  auth.roles = ["BMS_ADMIN"];
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "hvac", hvacName: "HVAC-MO", lifecycleStatus: "DECOMMISSIONED" }]);
+  vi.mocked(BmsApi.changeHvacLifecycle).mockRejectedValue({
+    status: 409, body: { code: "POINT_MAPPING_REQUIRED", message: "Point mapping required.", resolution: "Restore the mapping." },
+  });
+  await showListing("?history=true");
+  fireEvent.click(openManage().getByRole("menuitem", { name: "Recommission HVAC" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Recommission HVAC" }));
+  await waitFor(() => expect(screen.getByText("POINT_MAPPING_REQUIRED Point mapping required. Restore the mapping.")).toBeVisible());
+  expect(screen.queryByText("HVAC-MO is now Active.")).toBeNull();
+  expect(screen.getByRole("button", { name: "Decommissioned Assets (1)" })).toHaveAttribute("aria-pressed", "true");
+});
+
+it("checks the entire bulk selection before allowing one bulk request", async () => {
+  auth.roles = ["ROOT_ADMIN"];
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([
+    { hvacId: "hvac", hvacName: "HVAC-MO", lifecycleStatus: "ACTIVE" },
+    { hvacId: "other", hvacName: "Other HVAC", lifecycleStatus: "INACTIVE" },
+  ]);
+  vi.mocked(BmsApi.getHvacDeletionEligibility).mockImplementationOnce(async () => ({
+    hvacId: "hvac", eligible: false, blockerCode: "PHYSICAL_INTENT_ACTIVE", message: "Physical intent is active.", resolution: "Disable physical intent.",
+  }));
+  await showListing();
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select HVAC-MO for permanent deletion" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select Other HVAC for permanent deletion" }));
+  const bulk = screen.getByRole("button", { name: "Permanently Delete Selected (2)" });
+  fireEvent.click(bulk);
+  const dialog = within(screen.getByRole("dialog"));
+  await waitFor(() => expect(dialog.getByText(/PHYSICAL_INTENT_ACTIVE Physical intent is active. Disable physical intent./)).toBeVisible());
+  expect(dialog.getByRole("button", { name: "Permanently Delete HVACs" })).toBeDisabled();
+  fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  fireEvent.click(bulk);
+  const confirm = within(screen.getByRole("dialog")).getByRole("button", { name: "Permanently Delete HVACs" });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([]);
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
+  await waitFor(() => expect(screen.getByText("2 HVAC assets deleted successfully.")).toBeVisible());
+  expect(BmsApi.deleteHvacs).toHaveBeenCalledExactlyOnceWith(tenantId, siteId, ["hvac", "other"]);
+  expect(BmsApi.deleteHvac).not.toHaveBeenCalled();
+  expect(await screen.findByText("No HVAC assets")).toBeVisible();
 });

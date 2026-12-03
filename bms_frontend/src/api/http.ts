@@ -13,6 +13,7 @@ type ApiOptions = {
   handle403Redirect?: boolean;
   requireHttps?: boolean;
   signal?: AbortSignal;
+  expectedStatus?: number;
 };
 
 type ApiError = {
@@ -37,6 +38,7 @@ export async function api<T>(
     handle403Redirect = true,
     requireHttps = false,
     signal,
+    expectedStatus,
     ...rest
   } = options;
 
@@ -145,6 +147,10 @@ export async function api<T>(
       message,
       body: errorBody,
     } as ApiError;
+  }
+
+  if (expectedStatus !== undefined && res.status !== expectedStatus) {
+    throw { status: res.status, message: `Unexpected HTTP ${res.status}. The operation could not be confirmed.` } as ApiError;
   }
 
   if (res.status === 204) {

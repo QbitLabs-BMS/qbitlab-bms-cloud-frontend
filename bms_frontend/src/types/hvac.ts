@@ -12,12 +12,20 @@
 // }
 
 export type HvacLifecycleStatus = "ACTIVE" | "INACTIVE" | "DECOMMISSIONED";
-export type HvacLifecycleAction = "deactivate" | "reactivate" | "decommission";
+export type HvacLifecycleAction = "deactivate" | "reactivate" | "decommission" | "recommission";
 export type HvacLifecycleResponse = {
   hvacId: string;
   tenantId: string;
   siteId: string;
   lifecycleStatus: HvacLifecycleStatus;
+};
+
+export type HvacDeletionEligibility = {
+  hvacId: string;
+  eligible: boolean;
+  blockerCode?: string | null;
+  message?: string | null;
+  resolution?: string | null;
 };
 
 export type HvacSiteDetailsDto = {

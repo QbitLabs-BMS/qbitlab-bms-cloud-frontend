@@ -1,3 +1,4 @@
+import { useHvacLifecycleRefresh } from "@/utils/hvacLifecycle";
 import { canManageDiscoveredDevices } from "@/api/discoveredDevices";
 import { keycloak } from "@/keycloak";
 import { hasNavigationRole } from "@/utils/siteNavigation";
@@ -107,9 +108,11 @@ function ScopedHvacDeviceMapping({ tenantId, siteId }: { tenantId?: string; site
         setDiscoveredDevices([]);
       }
 
+      const safeHvacs = hvacs.status === "fulfilled" && Array.isArray(hvacs.value)
+        ? hvacs.value.filter(hvac => hvac.lifecycleStatus !== "DECOMMISSIONED" &&
+          (!hvac.tenantId || hvac.tenantId === tenantId) && (!hvac.siteId || hvac.siteId === siteId))
+        : [];
       if (hvacs.status === "fulfilled") {
-        const safeHvacs = Array.isArray(hvacs.value) ? hvacs.value.filter(hvac => hvac.lifecycleStatus !== "DECOMMISSIONED" &&
-          (!hvac.tenantId || hvac.tenantId === tenantId) && (!hvac.siteId || hvac.siteId === siteId)) : [];
         setLogicalHvacs(safeHvacs);
         const snapshots = await Promise.all(safeHvacs.map(async (hvac) => {
           try { return [hvac.hvacId, await BmsApi.getHvacPointMapping(tenantId, siteId, hvac.hvacId)] as const; }
@@ -128,7 +131,7 @@ function ScopedHvacDeviceMapping({ tenantId, siteId }: { tenantId?: string; site
 
       if (existingMappings.status === "fulfilled") {
         const safeMappings = Array.isArray(existingMappings.value)
-          ? existingMappings.value
+          ? existingMappings.value.filter(mapping => safeHvacs.some(hvac => hvac.hvacId === mapping.hvacId))
           : [];
         setMappings(safeMappings);
         console.log("[HVAC MAPPING] Existing mappings:", safeMappings);
@@ -180,6 +183,17 @@ function ScopedHvacDeviceMapping({ tenantId, siteId }: { tenantId?: string; site
     void loadAll();
     return () => { mounted.current = false; loadGeneration.current++; };
   }, [loadAll]);
+
+  useHvacLifecycleRefresh(change => {
+    const affected = new Set(change.hvacIds);
+    setSelectedPointMapping(current => current && affected.has(current.hvacId) ? null : current);
+    setPointsToRemove(current => current && affected.has(current.hvacId) ? null : current);
+    if (change.status === "DECOMMISSIONED" || change.status === "DELETED") {
+      setLogicalHvacs(current => current.filter(hvac => !affected.has(hvac.hvacId)));
+      setMappings(current => current.filter(mapping => !affected.has(mapping.hvacId)));
+    }
+    void loadAll();
+  }, tenantId, siteId);
 
   const mappedHvacIds = useMemo(() => {
     return new Set(mappings.map((mapping) => mapping.hvacId));
@@ -422,7 +436,13 @@ function ScopedHvacDeviceMapping({ tenantId, siteId }: { tenantId?: string; site
       setSuccessMessage("Point configuration removed. Review the refreshed mapping, then select Unmap to remove the device mapping.");
       await loadAll();
     } catch (error) {
-      if (mounted.current) setRemovalError(hvacOperationError(error, "Failed to remove point configuration."));
+      if (mounted.current) {
+        const detail = hvacOperationError(error, "Failed to remove point configuration.");
+        const legacyAuthorityConflict = (error as { status?: number } | null)?.status === 409 &&
+          detail === "Command authority outstanding";
+        setRemovalError(legacyAuthorityConflict
+          ? `${detail}. Wait until the command execution deadline has passed, then refresh.` : detail);
+      }
     } finally {
       removalLock.current = false;
       if (mounted.current) setSaving(false);

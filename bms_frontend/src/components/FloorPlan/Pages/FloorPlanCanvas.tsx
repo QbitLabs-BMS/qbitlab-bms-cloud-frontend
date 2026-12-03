@@ -1,3 +1,4 @@
+import { lifecycleStatusLabel } from "@/utils/hvacLifecycle";
 import EquipmentIcon from "@/components/Equipment/EquipmentIcon";
 import EquipmentDetails from "@/components/Equipment/EquipmentDetails";
 import { equipmentSubtype } from "@/utils/hvacEquipment";
@@ -166,7 +167,8 @@ export default function FloorPlanCanvas({
 
   function renderPlacement(placement: FloorPlanPlacement) {
     const hvac = hvacMap.get(placement.itemId);
-    const failed = isFailedHvac(hvac);
+    const inactive = hvac?.lifecycleStatus === "INACTIVE";
+    const failed = !inactive && isFailedHvac(hvac);
     const hvacName =
       hvac?.hvacName ?? hvac?.name ?? placement.itemName ?? "Unnamed HVAC";
 
@@ -221,7 +223,7 @@ export default function FloorPlanCanvas({
                 <button type="button" className="truncate text-xs font-semibold"
                   aria-expanded={infoItemId === placement.itemId || hoveredItemId === placement.itemId}
                   onPointerDown={(event) => event.stopPropagation()}
-                  onClick={() => setInfoItemId((id) => id === placement.itemId ? undefined : placement.itemId)}>{hvacName}</button>
+                  onClick={() => setInfoItemId((id) => id === placement.itemId ? undefined : placement.itemId)}>{hvacName}{inactive && ` · ${lifecycleStatusLabel("INACTIVE")}`}</button>
               </div>
 
               <p

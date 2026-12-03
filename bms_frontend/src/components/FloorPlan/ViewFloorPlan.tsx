@@ -1,3 +1,5 @@
+import { hvacOperationError, mergeFloorPlanHvacs, useHvacLifecycleRefresh } from "@/utils/hvacLifecycle";
+import { hasNavigationRole } from "@/utils/siteNavigation";
 import { canConfigureEquipment, equipmentSubtype } from "@/utils/hvacEquipment";
 import { isAlignedPlacement, isStaleWall, mountingSide, placementSize, snapToWall } from "@/components/Equipment/equipmentPlacement";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -96,18 +98,21 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     );
   }, [floorPlans, selectedFloorPlanId]);
 
-  const displayHvacs = useMemo(() => {
-    const detailsById = new Map(hvacDetails.map((detail) => [detail.hvacId, detail]));
-    return hvacs.map((hvac) => {
-      const detail = detailsById.get(hvac.hvacId);
-      return detail ? { ...hvac, ...detail, hvacId: hvac.hvacId } : hvac;
-    });
-  }, [hvacs, hvacDetails]);
-
+  const displayHvacs = useMemo(() => mergeFloorPlanHvacs(hvacs, hvacDetails, tenantId, siteId),
+    [hvacs, hvacDetails, tenantId, siteId]);
+  const visibleIds = new Set(displayHvacs.map(hvac => hvac.hvacId));
+  const currentPlacements = placements.filter(item => visibleIds.has(item.itemId));
+  const currentDrafts = drafts.filter(item => visibleIds.has(item.itemId));
   const visiblePlacements = [
-    ...placements.map((placement) => drafts.find((draft) => draft.itemId === placement.itemId) ?? placement),
-    ...drafts.filter((draft) => !placements.some((placement) => placement.itemId === draft.itemId)),
+    ...currentPlacements.map(placement => currentDrafts.find(draft => draft.itemId === placement.itemId) ?? placement),
+    ...currentDrafts.filter(draft => !currentPlacements.some(placement => placement.itemId === draft.itemId)),
   ];
+  const lifecycleRead = useRef(0);
+  const pendingLifecycleIds = useRef(new Set<string>());
+  const [showPlacementHistory, setShowPlacementHistory] = useState(false);
+  const [placementHistory, setPlacementHistory] = useState<{ floorPlanId: string; items: FloorPlanPlacement[]; error?: string }>();
+  const [historyRevision, refreshHistory] = useState(0);
+  const canReadHistory = hasNavigationRole("BMS_ADMIN", "ROOT_ADMIN");
   const canAlign = canConfigureEquipment();
   const placementControlsDisabled = placementBusy || failedChange !== null;
 
@@ -202,6 +207,53 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     return () => { loadGeneration.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tenantId, siteId, preferredFloorPlanId]);
+
+  useEffect(() => {
+    if (!showPlacementHistory || !canReadHistory || !tenantId || !siteId || !selectedFloorPlanId) return;
+    let cancelled = false;
+    void Promise.all([
+      BmsApi.getHistoricalFloorPlanPlacements(tenantId, siteId, selectedFloorPlanId),
+      BmsApi.getHvacsByTenantSite(tenantId, siteId, true),
+    ]).then(([items, inventory]) => {
+      if (cancelled) return;
+      const decommissioned = new Set(inventory.filter(hvac => hvac.lifecycleStatus === "DECOMMISSIONED" &&
+        (!hvac.tenantId || hvac.tenantId === tenantId) && (!hvac.siteId || hvac.siteId === siteId)).map(hvac => hvac.hvacId));
+      setPlacementHistory({ floorPlanId: selectedFloorPlanId, items: items.filter(item => decommissioned.has(item.itemId)) });
+    }).catch(error => {
+      if (!cancelled) setPlacementHistory({ floorPlanId: selectedFloorPlanId, items: [],
+        error: hvacOperationError(error, "Historical placements could not be loaded.") });
+    });
+    return () => { cancelled = true; };
+  }, [showPlacementHistory, canReadHistory, tenantId, siteId, selectedFloorPlanId, historyRevision]);
+
+  useHvacLifecycleRefresh(change => {
+    if (!tenantId || !siteId || !selectedFloorPlanId) return;
+    const changed = new Set(change.hvacIds);
+    const generation = loadGeneration.current;
+    const version = ++lifecycleRead.current;
+    for (const id of changed) pendingLifecycleIds.current.add(id);
+    setHvacs(current => current.flatMap(hvac => {
+      if (!changed.has(hvac.hvacId)) return [hvac];
+      return change.status === "INACTIVE" ? [{ ...hvac, lifecycleStatus: "INACTIVE" }] : [];
+    }));
+    setHvacDetails(current => current.filter(hvac => !changed.has(hvac.hvacId)));
+    setPlacementHistory(undefined);
+    refreshHistory(value => value + 1);
+    void Promise.all([
+      BmsApi.getHvacsByTenantSite(tenantId, siteId),
+      BmsApi.getFloorPlanPlacements(tenantId, siteId, selectedFloorPlanId, true),
+    ]).then(([inventory, saved]) => {
+      if (generation !== loadGeneration.current || version !== lifecycleRead.current) return;
+      const ids = new Set(pendingLifecycleIds.current);
+      pendingLifecycleIds.current.clear();
+      setHvacs(current => [...current.filter(hvac => !ids.has(hvac.hvacId)), ...inventory.filter(hvac => ids.has(hvac.hvacId))]);
+      setPlacements(current => [...current.filter(item => !ids.has(item.itemId)), ...saved.filter(item => ids.has(item.itemId))]);
+    }).catch(() => {
+      if (generation === loadGeneration.current && version === lifecycleRead.current) {
+        setPlacementError("Equipment changed. Refresh the floor plan to load current placements.");
+      }
+    });
+  }, tenantId, siteId);
 
   function stagePlacement(next: FloorPlanPlacement) {
     const before = placements.find((item) => item.itemId === next.itemId);
@@ -658,15 +710,29 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
           </div>
         </div>
 
+        {canReadHistory && <section className="mb-4 text-sm text-slate-200">
+          <button type="button" aria-expanded={showPlacementHistory} className="rounded-lg border border-white/20 px-3 py-2"
+            onClick={() => setShowPlacementHistory(value => !value)}>
+            {showPlacementHistory ? "Hide historical placements" : "View historical placements"}
+          </button>
+          {showPlacementHistory && (placementHistory?.floorPlanId !== selectedFloorPlanId || !placementHistory
+            ? <p role="status">Loading historical placements…</p>
+            : placementHistory.error ? <p role="alert">{placementHistory.error}</p>
+            : placementHistory.items.length ? <ul aria-label="Decommissioned equipment placements">
+              {placementHistory.items.map(item => <li key={item.itemId}>
+                {item.itemName} · {item.x}% × {item.y}%{item.mountingMode && ` · ${item.mountingMode.toLowerCase()} mounted`}
+              </li>)}
+            </ul> : <p>No decommissioned equipment placements on this floor plan.</p>)}
+        </section>}
         <FloorPlanModelPanel
           audience="admin"
           scope={{ tenantId, siteId, floorPlanId: selectedFloorPlanId }}
           imageUrl={floorPlanImageUrl}
-          equipment={{ placements, hvacs: displayHvacs }}
-          equipmentPreview={drafts.length ? { placements: visiblePlacements, hvacs: displayHvacs, drafts } : undefined}
+          equipment={{ placements: currentPlacements, hvacs: displayHvacs }}
+          equipmentPreview={currentDrafts.length ? { placements: visiblePlacements, hvacs: displayHvacs, drafts: currentDrafts } : undefined}
           equipmentEditing={canAlign ? {
             disabled: placementControlsDisabled,
-            draftIds: drafts.map((item) => item.itemId),
+            draftIds: currentDrafts.map((item) => item.itemId),
             onChange: stagePlacement,
             onSave: (itemId, locked) => handlePlacementSave(itemId, locked, true),
             onUnlock: (itemId) => handlePlacementSave(itemId, false),
@@ -678,8 +744,8 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
             <FloorPlanToolbar
               floorPlanName={selectedFloorPlan.name}
               selectedItemName={selectedItemName}
-              totalHvacs={hvacs.length}
-              placedHvacs={placements.length}
+              totalHvacs={displayHvacs.length}
+              placedHvacs={currentPlacements.length}
               onClearSelection={() => setSelectedItemId(null)}
             />
 
@@ -689,7 +755,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
               <fieldset disabled={placementControlsDisabled} className="min-w-0">
                 <FloorPlanItemsPanel
                   hvacs={displayHvacs}
-                  placements={placements}
+                  placements={currentPlacements}
                   floorPlanId={selectedFloorPlanId}
                   sourceRevision={source?.revision}
                   onAlignItem={canAlign && source ? setSelectedItemId : undefined}
@@ -712,7 +778,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
                 onDiscardDraft={discardPlacementDraft}
                 hvacs={displayHvacs}
                 placements={visiblePlacements}
-                drafts={drafts}
+                drafts={currentDrafts}
                 placementControlsDisabled={placementControlsDisabled}
                 selectedItemId={selectedItemId}
                 onPlaceItem={handlePlaceItem}

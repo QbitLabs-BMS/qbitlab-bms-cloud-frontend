@@ -1,3 +1,4 @@
+import { lifecycleStatusLabel } from "@/utils/hvacLifecycle";
 import type { HvacDto } from "@/api/bms";
 import { equipmentLabels, equipmentSubtype } from "@/utils/hvacEquipment";
 import { isFailedHvac } from "@/utils/hvac.utils";
@@ -5,8 +6,9 @@ import EquipmentIcon from "./EquipmentIcon";
 
 export default function EquipmentDetails({ hvac, name }: { hvac?: HvacDto; name: string }) {
   const subtype = equipmentSubtype(hvac);
-  const failed = isFailedHvac(hvac);
-  const seen = hvac?.lastSeenAt;
+  const inactive = hvac?.lifecycleStatus === "INACTIVE";
+  const failed = !inactive && isFailedHvac(hvac);
+  const seen = inactive ? undefined : hvac?.lastSeenAt;
   const date = seen ? new Date(seen) : undefined;
 
   return (
@@ -23,8 +25,8 @@ export default function EquipmentDetails({ hvac, name }: { hvac?: HvacDto; name:
           ["Equipment", equipmentLabels[subtype]],
           ["Protocol", hvac?.protocol || "—"],
           ["Unit Type", hvac?.unitType || "—"],
-          ["Status", hvac?.status || "—"],
-          ["Temperature", hvac?.temperature == null ? "—" : `${hvac.temperature.toFixed(1)}°C`],
+          ["Status", inactive ? lifecycleStatusLabel("INACTIVE") : hvac?.status || "—"],
+          ["Temperature", inactive || hvac?.temperature == null ? "—" : `${hvac.temperature.toFixed(1)}°C`],
           ["Last Seen", date && Number.isFinite(date.getTime()) ? date.toLocaleString() : seen || "—"],
         ].map(([label, value]) => (
           <div key={label}>

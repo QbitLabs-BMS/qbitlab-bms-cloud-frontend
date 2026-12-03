@@ -155,8 +155,9 @@ export function projectEquipment(scene: BuildingScene, layer?: EquipmentLayer) {
   if (!source || !layer) return [];
   const byId = new Map(layer.hvacs.map((hvac) => [hvac.hvacId, hvac]));
 
-  return layer.placements.filter((placement) => isAlignedPlacement(placement, source.revision)).map((placement) => {
+  return layer.placements.flatMap(placement => {
     const hvac = byId.get(placement.itemId);
+    if (!hvac || hvac.lifecycleStatus === "DECOMMISSIONED" || !isAlignedPlacement(placement, source.revision)) return [];
     const subtype = equipmentSubtype(hvac);
     const size = placementSize(placement, subtype);
     const ceilingMounted = placement.mountingMode === "CEILING" || placement.mountingMode == null && subtype === "CEILING_CASSETTE";

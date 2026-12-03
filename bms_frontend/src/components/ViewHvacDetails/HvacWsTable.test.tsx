@@ -12,13 +12,14 @@ vi.mock('@stomp/stompjs', () => ({ Client: class {
   activate = vi.fn();
   subscribe(topic: string, callback: any) { this.callbacks[topic] = callback; this.topic = topic; this.callback = callback; return { unsubscribe: this.unsubscribe }; }
 } }));
+import { publishHvacLifecycleChange } from '@/utils/hvacLifecycle';
 import HvacWsTable from './HvacWsTable';
 import { siteAverageTemperature } from '@/utils/siteTemperature';
 vi.mock('@/utils/siteTemperature', async importOriginal => {
  const actual = await importOriginal<typeof import('@/utils/siteTemperature')>();
  return { ...actual, siteAverageTemperature: vi.fn(actual.siteAverageTemperature) };
 });
-beforeEach(() => { vi.mocked(siteAverageTemperature).mockClear(); mocks.clients.length = 0; mocks.auth.authenticated = true; mocks.auth.token = 'fresh'; mocks.auth.updateToken.mockReset().mockResolvedValue(false); mocks.api.mockReset().mockResolvedValue([{ hvacId: 'h', hvacName: 'Simulator', externalDeviceId: 'hvac-1', temperature: 20 }]); });
+beforeEach(() => { vi.mocked(siteAverageTemperature).mockClear(); mocks.clients.length = 0; mocks.auth.authenticated = true; mocks.auth.token = 'fresh'; mocks.auth.updateToken.mockReset().mockResolvedValue(false); mocks.api.mockReset().mockResolvedValue([{ hvacId: 'h', lifecycleStatus: "ACTIVE", hvacName: 'Simulator', externalDeviceId: 'hvac-1', temperature: 20 }]); });
 afterEach(cleanup);
 async function connect(client: any) { await act(async () => { await client.beforeConnect(); client.onConnect(); }); }
 it('refreshes before each CONNECT and subscribes only to the selected site; renders legacy telemetry', async () => {
@@ -96,7 +97,7 @@ it('does not restore old rows under a new site while its request is pending', as
  mocks.api.mockImplementationOnce(() => new Promise(resolve => { resolveNew = resolve; }));
  view.rerender(<HvacWsTable tenantId="t" siteId="new" selectedHvacId="h" onSelectHvac={onSelect} />);
  expect(onSelect).toHaveBeenCalledTimes(1);
- await act(async () => { resolveNew([{ hvacId: 'h', hvacName: 'New Site HVAC', externalDeviceId: 'new-device' }]); });
+ await act(async () => { resolveNew([{ hvacId: 'h', lifecycleStatus: "ACTIVE", hvacName: 'New Site HVAC', externalDeviceId: 'new-device' }]); });
  expect(onSelect).toHaveBeenCalledTimes(2);
  expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ externalDeviceId: 'new-device' }));
 });
@@ -120,7 +121,7 @@ it("rejects identity mismatches, accepts scoped telemetry and clears on logout",
  expect(screen.queryByText("24.4°C")).toBeNull(); expect(screen.getByRole("alert")).toBeInTheDocument();
 });
 it("keeps telemetry attached to its equipment across selection changes", async () => {
- mocks.api.mockResolvedValue([{ hvacId: "h", hvacName: "First", externalDeviceId: "hvac-1" }, { hvacId: "h2", hvacName: "Second", externalDeviceId: "hvac-2" }]);
+ mocks.api.mockResolvedValue([{ hvacId: "h", lifecycleStatus: "ACTIVE", hvacName: "First", externalDeviceId: "hvac-1" }, { hvacId: "h2", lifecycleStatus: "ACTIVE", hvacName: "Second", externalDeviceId: "hvac-2" }]);
  render(<HvacWsTable tenantId="t" siteId="s" />); await screen.findByText("First");
  const client = mocks.clients[0]; await connect(client);
  act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify(pointFrame) }));
@@ -150,7 +151,7 @@ it("preserves custom numeric, boolean and text points across partial batches and
  send({ ...pointFrame, configVersion: 3, readings: [] }); expect(cachedEvents().h.readings).toEqual([]);
 });
 it("excludes stale temperatures while preserving Last Update and clears on disconnect", async () => {
- mocks.api.mockResolvedValue([{ hvacId: "h", hvacName: "Sensor", protocol: "MODBUS_RTU", externalDeviceId: "hvac-1", temperature: null, onState: false, fault: false }]);
+ mocks.api.mockResolvedValue([{ hvacId: "h", lifecycleStatus: "ACTIVE", hvacName: "Sensor", protocol: "MODBUS_RTU", externalDeviceId: "hvac-1", temperature: null, onState: false, fault: false }]);
  render(<HvacWsTable tenantId="t" siteId="s" />); await screen.findByText("Sensor");
  const client = mocks.clients[0]; await connect(client);
  const timestamp = new Date(Date.now() - 120000).toISOString();
@@ -163,7 +164,7 @@ it("excludes stale temperatures while preserving Last Update and clears on disco
 });
 
 it("updates row temperature and Avg Temp from custom probes across versions and disconnects without inferring ON", async () => {
- mocks.api.mockResolvedValue([{ hvacId: "h", hvacName: "Sensor", protocol: "MODBUS_RTU", externalDeviceId: "hvac-1", onState: false }]);
+ mocks.api.mockResolvedValue([{ hvacId: "h", lifecycleStatus: "ACTIVE", hvacName: "Sensor", protocol: "MODBUS_RTU", externalDeviceId: "hvac-1", onState: false }]);
  render(<HvacWsTable tenantId="t" siteId="s" />); await screen.findByText("Sensor");
  const client = mocks.clients[0]; await connect(client);
  const row = () => within(screen.getByText("Sensor").closest("tr")!);
@@ -194,7 +195,7 @@ it("updates row temperature and Avg Temp from custom probes across versions and 
 
 it("excludes decommissioned equipment from live rows and URL-based operational selection", async () => {
   mocks.api.mockResolvedValue([
-    { hvacId: "h", hvacName: "Current Unit", externalDeviceId: "device", lifecycleStatus: "ACTIVE" },
+    { hvacId: "h", lifecycleStatus: "ACTIVE", hvacName: "Current Unit", externalDeviceId: "device" },
     { hvacId: "retired", hvacName: "Retired Unit", externalDeviceId: "old-device", lifecycleStatus: "DECOMMISSIONED" },
   ]);
   const onSelectHvac = vi.fn();
@@ -202,4 +203,32 @@ it("excludes decommissioned equipment from live rows and URL-based operational s
   expect(await screen.findByText("Current Unit")).toBeVisible();
   expect(screen.queryByText("Retired Unit")).toBeNull();
   expect(onSelectHvac).not.toHaveBeenCalled();
+});
+
+it("clears deactivated and deleted readings and rejects late frames", async () => {
+  render(<HvacWsTable tenantId="t" siteId="s" />);
+  await screen.findByText("Simulator");
+  const client = mocks.clients[0];
+  await connect(client);
+  const point = client.callbacks["/topic/tenants/t/sites/s/hvac-points"];
+  const send = () => {
+    point({ body: JSON.stringify(pointFrame) });
+    client.callback({ body: JSON.stringify({ deviceId: "hvac-1", temperature: 99 }) });
+  };
+  act(send);
+  expect(screen.getByText("24.4°C")).toBeVisible();
+  mocks.api.mockResolvedValue([{ hvacId: "h", lifecycleStatus: "INACTIVE", unitName: "Simulator", externalDeviceId: "hvac-1", temperature: 33 }]);
+  act(() => publishHvacLifecycleChange({ tenantId: "t", siteId: "s", hvacIds: ["h"], status: "INACTIVE" }));
+  await screen.findByText("Deactivated");
+  act(send);
+  expect(screen.queryByText(/24.4|33.00|99.00/)).toBeNull();
+  expect(cachedEvents()).toEqual({});
+  mocks.api.mockImplementation((path: string) => Promise.resolve(path.includes("/query/") ? [] : [
+    { hvacId: "h", lifecycleStatus: "ACTIVE", unitName: "Simulator", externalDeviceId: "hvac-1", temperature: 33 },
+  ]));
+  act(() => publishHvacLifecycleChange({ tenantId: "t", siteId: "s", hvacIds: ["h"], status: "DELETED" }));
+  await screen.findByText("No mapped HVAC devices found for this site.");
+  act(send);
+  expect(screen.queryByText("Simulator")).toBeNull();
+  expect(cachedEvents()).toEqual({});
 });

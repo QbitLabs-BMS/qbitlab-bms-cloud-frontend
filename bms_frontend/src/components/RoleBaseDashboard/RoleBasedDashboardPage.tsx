@@ -1,3 +1,4 @@
+import { useHvacLifecycleRefresh } from "@/utils/hvacLifecycle";
 import {
   SiteHealthBarChart,
   FailedHvacsBarChart,
@@ -1395,10 +1396,14 @@ export default function RoleBasedDashboardPage() {
   const [data, setData] = useState<DashboardOverviewResponse | null>(null);
   const [layout, setLayout] = useState<WidgetLayoutItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [overviewRevision, refreshOverview] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [customizeOpen, setCustomizeOpen] = useState(false);
 
+  useHvacLifecycleRefresh(() => refreshOverview(revision => revision + 1));
+
+  const preferencesLoaded = useRef(false);
   const drawerOpenedByDragRef = useRef(false);
 
   const theme = useMemo(() => getTimeTheme(), []);
@@ -1470,6 +1475,12 @@ export default function RoleBasedDashboardPage() {
         setLoading(true);
         setError(null);
 
+        if (preferencesLoaded.current) {
+          const overviewResponse = await BmsApi.getDashboardOverview();
+          if (!cancelled) setData(overviewResponse);
+          return;
+        }
+
         const [overviewResponse, preferenceResponse] = await Promise.all([
           BmsApi.getDashboardOverview(),
           (BmsApi as unknown as DashboardPreferenceApi).getDashboardPreference(
@@ -1483,6 +1494,7 @@ export default function RoleBasedDashboardPage() {
           preferenceResponse.layoutJson
         ) as DashboardLayoutPayload;
 
+        preferencesLoaded.current = true;
         setData(overviewResponse);
         setLayout(
           normalizeLayout(preferenceLayout.widgets ?? [], overviewResponse.role)
@@ -1507,7 +1519,7 @@ export default function RoleBasedDashboardPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [overviewRevision]);
 
   async function saveLayout(nextLayout: WidgetLayoutItem[]) {
     const normalized = nextLayout.map((item, index) => ({

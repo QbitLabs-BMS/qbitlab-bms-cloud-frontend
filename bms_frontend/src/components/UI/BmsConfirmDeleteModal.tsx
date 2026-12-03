@@ -22,6 +22,7 @@ type BmsConfirmDeleteModalProps = {
   description: ReactNode;
 
   deleting?: boolean;
+  confirmDisabled?: boolean;
   error?: string | null;
   success?: boolean;
   successMessage?: ReactNode;
@@ -45,6 +46,7 @@ export function BmsConfirmDeleteModal({
   icon,
   description,
   deleting = false,
+  confirmDisabled = false,
   error,
   success,
   successMessage = "Deleted successfully.",
@@ -185,7 +187,7 @@ export function BmsConfirmDeleteModal({
                     className="mb-4 flex items-start gap-3 whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl border border-rose-300/20 bg-rose-400/10 px-4 py-3 text-sm font-medium text-rose-100"
                   >
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span>{error}</span>
+                    <span className="whitespace-pre-line">{error}</span>
                   </motion.div>
                 )}
 
@@ -249,7 +251,7 @@ export function BmsConfirmDeleteModal({
                       variant="danger"
                       size="md"
                       onClick={() => onConfirmDelete()}
-                      disabled={deleting}
+                      disabled={deleting || confirmDisabled}
                     >
                       {deleting ? deletingLabel : confirmLabel}
                     </BmsButton>

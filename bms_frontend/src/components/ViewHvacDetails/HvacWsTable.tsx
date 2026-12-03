@@ -24,10 +24,11 @@ import type { HvacCurrentState, HvacSiteDetailsDto } from "../../types/hvac";
 import { api } from "@/api/http";
 import { keycloak, onSessionLoss } from "@/keycloak";
 
-import type { HvacDto } from "@/api/bms";
+import { BmsApi, type HvacDto } from "@/api/bms";
 import { POINT_STALE_MS, readingValue } from "@/utils/hvacPointTelemetry";
 import type { HvacPointTelemetry } from "@/types/hvac";
 import { selectTemperatureReading, siteAverageTemperature } from "@/utils/siteTemperature";
+import { lifecycleStatusLabel, useHvacLifecycleRefresh, withoutLiveReadings } from "@/utils/hvacLifecycle";
 import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
 
 function resolveExternalDeviceId(row: any): string | undefined {
@@ -106,6 +107,8 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
   const scopeRef = useRef({ tenantId, siteId });
   scopeRef.current = { tenantId, siteId };
   const generationRef = useRef(0);
+  const requestRef = useRef(0);
+  const liveAfter = useRef(new Map<string, number>());
   const blockedRef = useRef(false);
   const [blocked, setBlocked] = useState(false);
 
@@ -133,7 +136,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
           .trim()
           .toLowerCase();
 
-        if (!externalKey) {
+        if (!externalKey || mappedRow.lifecycleStatus !== "ACTIVE") {
           return mappedRow;
         }
 
@@ -161,11 +164,9 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
 
   const updateRows = useCallback(
     (updater: (current: HvacSiteDetailsDto[]) => HvacSiteDetailsDto[]) => {
-      setRows((current) => {
-        const next = updater(current);
-        rowsRef.current = next;
-        return next;
-      });
+      const next = updater(rowsRef.current);
+      rowsRef.current = next;
+      setRows(next);
     },
     []
   );
@@ -174,7 +175,8 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
     async (showInitialLoader = false) => {
       if (!tenantId || !siteId || blockedRef.current || !keycloak.authenticated) return;
       const generation = generationRef.current;
-      const isCurrent = () => generation === generationRef.current && !blockedRef.current && keycloak.authenticated &&
+      const request = ++requestRef.current;
+      const isCurrent = () => request === requestRef.current && generation === generationRef.current && !blockedRef.current && keycloak.authenticated &&
         scopeRef.current.tenantId === tenantId && scopeRef.current.siteId === siteId;
 
       try {
@@ -184,12 +186,38 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
 
         setError(null);
 
-        const data = await api<HvacSiteDetailsDto[]>(
-          `/api/tenants/${tenantId}/sites/${siteId}/hvacs/details`
-        );
+        const [data, inventory] = await Promise.all([
+          api<HvacSiteDetailsDto[]>(`/api/tenants/${tenantId}/sites/${siteId}/hvacs/details`),
+          BmsApi.getHvacsByTenantSite(tenantId, siteId, false, false),
+        ]);
 
         if (!isCurrent()) return;
-        const mappedRows = Array.isArray(data) ? data.filter(row => row.lifecycleStatus !== "DECOMMISSIONED" && (!row.tenantId || row.tenantId === tenantId) && (!row.siteId || row.siteId === siteId)) : [];
+        const inScope = (row: { tenantId?: string | null; siteId?: string | null }) =>
+          (!row.tenantId || row.tenantId === tenantId) && (!row.siteId || row.siteId === siteId);
+        const byId = new Map(inventory.filter(inScope).map(row => [row.hvacId, row]));
+        const previousById = new Map(rowsRef.current.map(row => [row.hvacId, row]));
+        const mappedRows = data.filter(row => inScope(row) && row.lifecycleStatus !== "DECOMMISSIONED" &&
+          byId.has(row.hvacId) && byId.get(row.hvacId)?.lifecycleStatus !== "DECOMMISSIONED").map(row => {
+          const lifecycleStatus = row.lifecycleStatus === "INACTIVE" ? "INACTIVE" : byId.get(row.hvacId)?.lifecycleStatus;
+          const current = { ...row, lifecycleStatus };
+          if (lifecycleStatus !== "ACTIVE") return withoutLiveReadings(current);
+          const previous = previousById.get(row.hvacId);
+          if (previous && previous.lifecycleStatus !== "ACTIVE" && !liveAfter.current.has(row.hvacId)) {
+            liveAfter.current.set(row.hvacId, Date.now());
+          }
+          const minimum = liveAfter.current.get(row.hvacId);
+          return minimum !== undefined && !(Date.parse(row.telemetryTime ?? "") >= minimum)
+            ? withoutLiveReadings(current) : current;
+        });
+        const activeRows = mappedRows.filter(row => row.lifecycleStatus === "ACTIVE");
+        const activeDevices = new Set(activeRows.map(row => row.externalDeviceId?.trim().toLowerCase()));
+        for (const device of liveByDeviceIdRef.current.keys()) {
+          if (!activeDevices.has(device)) liveByDeviceIdRef.current.delete(device);
+        }
+        setPointEvents(current => {
+          const activeById = new Map(activeRows.map(row => [row.hvacId, row.externalDeviceId]));
+          return Object.fromEntries(Object.entries(current).filter(([id, event]) => activeById.get(id) === event.externalDeviceId));
+        });
         const mergedRows = mergeMappedRowsWithLiveData(mappedRows);
 
         rowsRef.current = mergedRows;
@@ -225,7 +253,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
           setRows([]);
         }
       } finally {
-        if (showInitialLoader && isCurrent()) {
+        if (isCurrent()) {
           setLoading(false);
         }
       }
@@ -241,6 +269,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
    */
   useEffect(() => {
     blockedRef.current = false;
+    liveAfter.current.clear();
     setBlocked(false);
     hasLoadedOnceRef.current = false;
     liveByDeviceIdRef.current = new Map();
@@ -362,7 +391,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
           try {
             const event: HvacPointTelemetry = JSON.parse(message.body);
             const mapped = rowsRef.current.find(row => row.hvacId === event.hvacId && row.externalDeviceId === event.externalDeviceId);
-            if (!mapped || event.tenantId !== tenantId || event.siteId !== siteId ||
+            if (mapped?.lifecycleStatus !== "ACTIVE" || Date.parse(event.timestamp) < (liveAfter.current.get(event.hvacId) ?? 0) || event.tenantId !== tenantId || event.siteId !== siteId ||
               !Number.isSafeInteger(event.configVersion) || event.configVersion < 1 ||
               typeof event.source !== "string" || !Number.isFinite(Date.parse(event.timestamp)) ||
               !Array.isArray(event.readings) || event.readings.some(reading => !reading || typeof reading.pointId !== "string" || typeof reading.pointKey !== "string" || typeof reading.valueType !== "string") || new Set(event.readings.map(reading => reading.pointId)).size !== event.readings.length || Date.parse(event.timestamp) > Date.now() + POINT_STALE_MS) return;
@@ -394,9 +423,15 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
               if (row.tenantId && row.tenantId !== tenantId || row.siteId && row.siteId !== siteId) continue;
               const key = (row.deviceId || "").trim().toLowerCase();
 
-              if (key) {
-                nextLiveMap.set(key, row);
-              }
+              const mapped = rowsRef.current.find(candidate => candidate.lifecycleStatus === "ACTIVE" &&
+                candidate.externalDeviceId?.trim().toLowerCase() === key);
+              if (!mapped || !key) continue;
+              const minimum = liveAfter.current.get(mapped.hvacId);
+              const timestamp = Date.parse(row.telemetryTime);
+              if (minimum !== undefined && !(timestamp >= minimum)) continue;
+              const previousTimestamp = Date.parse(nextLiveMap.get(key)?.telemetryTime ?? "");
+              if (Number.isFinite(previousTimestamp) && !(timestamp >= previousTimestamp)) continue;
+              nextLiveMap.set(key, row);
             }
 
             liveByDeviceIdRef.current = nextLiveMap;
@@ -410,7 +445,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                   .trim()
                   .toLowerCase();
 
-                if (!externalKey) {
+                if (!externalKey || mappedRow.lifecycleStatus !== "ACTIVE") {
                   return mappedRow;
                 }
 
@@ -440,7 +475,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
              */
             setSelectedHvac((current: any | null) => {
               if (!isCurrent()) return null;
-              if (!current) return current;
+              if (!current || current.lifecycleStatus !== "ACTIVE") return current;
 
               const currentKey = (
                 current.externalDeviceId ||
@@ -527,6 +562,23 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
     return () => window.removeEventListener("focus", handleFocus);
   }, [loadMappedRows]);
 
+  useHvacLifecycleRefresh(change => {
+    const changed = new Set(change.hvacIds);
+    const now = Date.now();
+    for (const id of changed) liveAfter.current.set(id, now);
+    for (const row of rowsRef.current) {
+      if (!changed.has(row.hvacId)) continue;
+      const key = row.externalDeviceId?.trim().toLowerCase();
+      if (key) liveByDeviceIdRef.current.delete(key);
+    }
+    const remaining = rowsRef.current.filter(row => !changed.has(row.hvacId));
+    rowsRef.current = remaining;
+    setRows(remaining);
+    setPointEvents(current => Object.fromEntries(Object.entries(current).filter(([id]) => !changed.has(id))));
+    setSelectedHvac((current: HvacSiteDetailsDto | null) => current && changed.has(current.hvacId) ? null : current);
+    void loadMappedRows();
+  }, tenantId, siteId);
+
   // Restore Details navigation from already-loaded, authorized rows only.
   // This does not select a command target or change the telemetry lifecycle.
   useEffect(() => {
@@ -535,10 +587,10 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
       return;
     }
     if (!keycloak.authenticated || blockedRef.current || !onSelectHvac) return;
-    const selectionKey = `${tenantId}/${siteId}/${selectedHvacId}`;
-    if (restoredSelectionRef.current === selectionKey) return;
     const row = rowsRef.current.find((candidate) => candidate.hvacId === selectedHvacId);
     if (!row) return;
+    const selectionKey = `${tenantId}/${siteId}/${selectedHvacId}/${row.lifecycleStatus}`;
+    if (restoredSelectionRef.current === selectionKey) return;
     restoredSelectionRef.current = selectionKey;
     onSelectHvac({
       ...row,
@@ -557,7 +609,9 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
   );
 
   const avgTemp = useMemo(
-    () => pointConnected ? siteAverageTemperature(rows, pointEvents, tenantId, siteId, now) : "-",
+    () => pointConnected
+      ? siteAverageTemperature(rows.filter(row => row.lifecycleStatus === "ACTIVE"), pointEvents, tenantId, siteId, now)
+      : "-",
     [rows, pointEvents, tenantId, siteId, now, pointConnected]
   );
 
@@ -694,9 +748,9 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                 rows.map((row, index) => {
                   const externalDeviceId = resolveExternalDeviceId(row);
                   const cached = pointEvents[row.hvacId];
-                  const event = cached?.tenantId === tenantId && cached?.siteId === siteId && cached?.externalDeviceId === row.externalDeviceId ? cached : null;
+                  const event = row.lifecycleStatus === "ACTIVE" && cached?.tenantId === tenantId && cached?.siteId === siteId && cached?.externalDeviceId === row.externalDeviceId ? cached : null;
                   const physical = ["MODBUS_TCP", "MODBUS_RTU", "BACNET"].includes(row.protocol ?? "");
-                  const hasLegacyTelemetry = Boolean(row.telemetryTime) || (!event && !physical);
+                  const hasLegacyTelemetry = row.lifecycleStatus === "ACTIVE" && (Boolean(row.telemetryTime) || (!event && !physical));
                   const temperature = selectTemperatureReading(event, now)?.reading;
                   const lastUpdate = event && (!row.telemetryTime || Date.parse(event.timestamp) > Date.parse(row.telemetryTime)) ? event.timestamp : row.telemetryTime;
                   const isSelected =
@@ -767,6 +821,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                             <p className="text-xs text-slate-500">
                               {row.externalDeviceId || row.hvacId || "No ID"}
                             </p>
+                            {row.lifecycleStatus !== "ACTIVE" && <p className="text-xs text-amber-200">{lifecycleStatusLabel(row.lifecycleStatus)}</p>}
                           </div>
                         </div>
                       </td>

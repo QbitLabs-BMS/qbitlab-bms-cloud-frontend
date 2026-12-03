@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { useEffect, useRef, type ReactNode } from "react";
 import { BmsApi } from "@/api/bms";
+import { publishHvacLifecycleChange } from "@/utils/hvacLifecycle";
 import SiteHvacDetailsPage from "./SiteHvacDetailsPage";
 
 const auth = vi.hoisted(() => ({ authenticated: true, root: false, roles: [] as string[] }));
@@ -28,7 +29,7 @@ vi.mock("@/components/Hvac/HvacAiInsightPanel", () => ({ default: () => <p>AI in
 
 beforeEach(() => {
   vi.clearAllMocks(); auth.authenticated = true; auth.root = false; auth.roles = [];
-  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([]);
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", hvacName: "Selected Unit", lifecycleStatus: "ACTIVE" }]);
   vi.mocked(BmsApi.getReadableSiteEdgeAssignment).mockResolvedValue({
     edgeControllerId: "edge", edgeKey: "key", edgeName: "Edge", siteId: "site",
   } as Awaited<ReturnType<typeof BmsApi.getReadableSiteEdgeAssignment>>);
@@ -176,4 +177,16 @@ it("opens explicitly selected decommissioned history outside the operational tel
   expect(screen.queryByText("Other site HVAC")).toBeNull();
   expect(screen.queryByRole("button", { name: "Select test HVAC" })).toBeNull();
   expect(BmsApi.getHvacsByTenantSite).toHaveBeenLastCalledWith("tenant", "site", true, false);
+});
+
+it("drops an operational selection on decommission and exposes the asset only through history", async () => {
+  auth.roles = ["BMS_ADMIN"];
+  await showSite(["BMS_ADMIN"], "?hvacId=h");
+  expect(await screen.findByText("Maintenance information")).toBeVisible();
+  vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: "h", hvacName: "Selected Unit", lifecycleStatus: "DECOMMISSIONED" }]);
+  act(() => publishHvacLifecycleChange({ tenantId: "tenant", siteId: "site", hvacIds: ["h"], status: "DECOMMISSIONED" }));
+  await vi.waitFor(() => expect(screen.queryByText("Maintenance information")).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "Show decommissioned HVACs" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Historical Details" }));
+  expect(screen.getByText("Read-only command history")).toBeVisible();
 });

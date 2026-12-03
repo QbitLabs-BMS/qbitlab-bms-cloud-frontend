@@ -1,3 +1,4 @@
+import { useHvacLifecycleRefresh } from "@/utils/hvacLifecycle";
 /* eslint-disable react-hooks/exhaustive-deps */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -160,11 +161,20 @@ export default function HvacCommandPanel({
   ]);
 
   const hvacId = selectedHvac?.hvacId;
-  const lifecycleScope = JSON.stringify([tenantId, siteId, edgeControllerId, hvacId, selectedHvac?.protocol, selectedHvac?.externalDeviceId, historyOnly]);
+  const lifecycleScope = JSON.stringify([tenantId, siteId, edgeControllerId, hvacId, selectedHvac?.protocol, selectedHvac?.externalDeviceId, selectedHvac?.lifecycleStatus, historyOnly]);
   const lifecycleScopeRef = useRef(lifecycleScope);
   lifecycleScopeRef.current = lifecycleScope;
   const [lifecycle, setLifecycle] = useState<{ scope: string; status?: HvacLifecycleStatus | null } | null>(null);
   const observedStatus = selectedHvac?.lifecycleStatus;
+  const [lifecycleRefresh, setLifecycleRefresh] = useState(0);
+  const lifecycleMutation = useRef(0);
+  useHvacLifecycleRefresh(change => {
+    if (!hvacId || !change.hvacIds.includes(hvacId)) return;
+    physicalRevision.current += 1;
+    lifecycleMutation.current += 1;
+    setLifecycle(null);
+    if (change.status === "ACTIVE") setLifecycleRefresh(revision => revision + 1);
+  }, tenantId, siteId);
   const lifecycleStatus = observedStatus === "INACTIVE" || observedStatus === "DECOMMISSIONED"
     ? observedStatus : lifecycle?.scope === lifecycleScope ? lifecycle.status : undefined;
   const canSendCommand = hasCommandTarget && !historyOnly && lifecycleStatus === "ACTIVE";
@@ -260,18 +270,20 @@ export default function HvacCommandPanel({
     if (!hvacId || historyOnly) return;
     let cancelled = false;
     const current = generation.current;
+    const mutation = lifecycleMutation.current;
     setLifecycle(null);
     void readLifecycle().catch(() => undefined).then(status => {
-      if (!cancelled && current === generation.current && lifecycleScopeRef.current === lifecycleScope && keycloak.authenticated) {
+      if (!cancelled && mutation === lifecycleMutation.current && current === generation.current && lifecycleScopeRef.current === lifecycleScope && keycloak.authenticated) {
         setLifecycle({ scope: lifecycleScope, status });
       }
     });
     return () => { cancelled = true; };
-  }, [hvacId, historyOnly, lifecycleScope, readLifecycle]);
+  }, [hvacId, historyOnly, lifecycleScope, readLifecycle, lifecycleRefresh]);
 
   async function verifyActiveLifecycle(stillCurrent: () => boolean, setMessage: (message: string) => void) {
+    const mutation = lifecycleMutation.current;
     const status = await readLifecycle().catch(() => undefined);
-    if (!stillCurrent() || lifecycleScopeRef.current !== lifecycleScope) return false;
+    if (mutation !== lifecycleMutation.current || !stillCurrent() || lifecycleScopeRef.current !== lifecycleScope) return false;
     setLifecycle({ scope: lifecycleScope, status });
     if (status === "ACTIVE") return true;
     setMessage(status ? `HVAC lifecycle is ${status}. New BMS commands are disabled.`
@@ -1032,7 +1044,7 @@ export default function HvacCommandPanel({
               min={isSimulator ? MIN_SETPOINT : undefined}
               max={isSimulator ? MAX_SETPOINT : undefined}
               step={isSimulator ? 0.5 : "any"}
-              disabled={!isSimulator && !physicalAvailable}
+              disabled={!canSendCommand || !isSimulator && !physicalAvailable}
               onChange={(event) => {
                 if (!isSimulator) { physicalRevision.current += 1; setBlockingReasons([]); setStatusMessage(null); }
                 setSetpoint(Number(event.target.value));

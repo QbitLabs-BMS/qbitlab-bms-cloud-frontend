@@ -1,3 +1,4 @@
+import { lifecycleStatusLabel, mergeFloorPlanHvacs, useHvacLifecycleRefresh, withoutLiveReadings } from "@/utils/hvacLifecycle";
 import EquipmentIcon from "@/components/Equipment/EquipmentIcon";
 import EquipmentDetails from "@/components/Equipment/EquipmentDetails";
 import { isAlignedPlacement } from "@/components/Equipment/equipmentPlacement";
@@ -41,7 +42,7 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
   const [floorPlanImageUrl, setFloorPlanImageUrl] = useState("");
 
   const [hvacs, setHvacs] = useState<HvacDto[]>([]);
-  const [placements, setPlacements] = useState<FloorPlanPlacement[]>([]);
+  const [savedPlacements, setPlacements] = useState<FloorPlanPlacement[]>([]);
   const [hoveredItemId, setHoveredItemId] = useState<string | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [verifiedPlanKey, setVerifiedPlanKey] = useState<string>();
@@ -61,7 +62,9 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
     return new Map<string, HvacDto>(hvacs.map((hvac) => [hvac.hvacId ?? "", hvac]));
   }, [hvacs]);
 
-  async function loadData(preferredFloorPlanId?: string | null) {
+  const placements = savedPlacements.filter(item => hvacMap.has(item.itemId));
+
+  async function loadData(preferredFloorPlanId?: string | null, background = false) {
     const generation = ++loadGeneration.current;
     if (!tenantId || !siteId) {
       setErrorMessage("Tenant ID or Site ID is missing in the route.");
@@ -69,25 +72,20 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
       return;
     }
 
-    setLoading(true);
+    if (!background) setLoading(true);
     setErrorMessage(null);
 
     try {
       const [plans, details, listed] = await Promise.all([
         BmsApi.getFloorPlansByTenantSite(tenantId, siteId),
-        BmsApi.getHvacFloorPlanDetails(tenantId, siteId),
-        BmsApi.getHvacsByTenantSite(tenantId, siteId, false, false).catch(() => []),
+        BmsApi.getHvacFloorPlanDetails(tenantId, siteId).catch(() => []),
+        BmsApi.getHvacsByTenantSite(tenantId, siteId, false, false),
       ]);
       if (generation !== loadGeneration.current) return;
 
       const safePlans = Array.isArray(plans) ? plans : [];
-      const byId = new Map((Array.isArray(listed) ? listed : []).map((hvac) => [hvac.hvacId, hvac]));
-      for (const hvac of Array.isArray(details) ? details : []) {
-        byId.set(hvac.hvacId, { ...byId.get(hvac.hvacId), ...hvac });
-      }
-
       setFloorPlans(safePlans);
-      setHvacs([...byId.values()]);
+      setHvacs(mergeFloorPlanHvacs(Array.isArray(listed) ? listed : [], Array.isArray(details) ? details : [], tenantId, siteId));
 
       if (safePlans.length === 0) {
         setSelectedFloorPlanId(null);
@@ -142,6 +140,17 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tenantId, siteId]);
 
+  useHvacLifecycleRefresh(change => {
+    const changed = new Set(change.hvacIds);
+    setHvacs(current => current.flatMap(hvac => {
+      if (!changed.has(hvac.hvacId)) return [hvac];
+      return change.status === "INACTIVE"
+        ? [{ ...withoutLiveReadings(hvac), lifecycleStatus: "INACTIVE", status: "INACTIVE" }]
+        : [];
+    }));
+    void loadData(selectedFloorPlanId, Boolean(selectedFloorPlanId));
+  }, tenantId, siteId);
+
   async function handleFloorPlanChange(floorPlanId: string) {
     if (!tenantId || !siteId) return;
     const generation = ++loadGeneration.current;
@@ -188,7 +197,8 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
 
   function renderMarker(placement: FloorPlanPlacement) {
     const hvac = hvacMap.get(placement.itemId);
-    const failed = isFailedHvac(hvac);
+    const inactive = hvac?.lifecycleStatus === "INACTIVE";
+    const failed = !inactive && isFailedHvac(hvac);
     const name = hvac?.hvacName ?? hvac?.name ?? placement.itemName;
     const above = placement.y > 50;
     const offset = `calc(${above ? 100 - placement.y : placement.y}% + 2rem)`;
@@ -204,7 +214,7 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
           style={{ left: `${placement.x}%`, top: `${placement.y}%` }}>
           <EquipmentIcon subtype={equipmentSubtype(hvac)} rotation={placement.rotationDegrees ?? 0} className="size-6 shrink-0 text-cyan-300" />
           <span className={`size-2 shrink-0 rounded-full ${getStatusDotClass(hvac?.status)}`} />
-          <span className="truncate text-xs font-semibold">{name}</span>
+          <span className="truncate text-xs font-semibold">{name}{inactive && ` · ${lifecycleStatusLabel("INACTIVE")}`}</span>
         </button>
         {(selected || (!selectedItemId && hoveredItemId === placement.itemId)) && (
           <BmsCard variant="section" className="pointer-events-none absolute z-20 w-(--floor-details-width) bg-slate-950/95 p-3 [--floor-details-width:min(18rem,calc(100%_-_1rem))]"

@@ -1,3 +1,4 @@
+import { lifecycleStatusLabel, useHvacLifecycleRefresh, withoutLiveReadings } from "@/utils/hvacLifecycle";
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -91,6 +92,13 @@ function ScopedSiteHvacDetails({ tenantId, siteId }: { tenantId?: string; siteId
   const displayedAssets = assets?.historyView === historyView ? assets.records : [];
   const historicalAsset = historyView ? displayedAssets.find(hvac => hvac.hvacId === requestedHvacId) : undefined;
 
+  const [lifecycleRevision, refreshLifecycle] = useState(0);
+  useHvacLifecycleRefresh(() => {
+    setAssets(null);
+    setSelection(null);
+    refreshLifecycle(revision => revision + 1);
+  }, tenantId, siteId);
+
   useEffect(() => {
     if (!tenantId || !siteId) return;
     let cancelled = false;
@@ -106,7 +114,7 @@ function ScopedSiteHvacDetails({ tenantId, siteId }: { tenantId?: string; siteId
       if (!cancelled) setAssets({ historyView, records: [], failed: true });
     });
     return () => { cancelled = true; };
-  }, [tenantId, siteId, historyView]);
+  }, [tenantId, siteId, historyView, lifecycleRevision]);
 
   function showHistory(show: boolean) {
     setSelection(null);
@@ -123,8 +131,13 @@ function ScopedSiteHvacDetails({ tenantId, siteId }: { tenantId?: string; siteId
   const siteName = state?.siteName || "Selected Site";
 
   const [selection, setSelection] = useState<{ tenantId?: string; siteId?: string; hvac: HvacDto } | null>(null);
-  const selectedHvac = historyView ? historicalAsset ?? null : selection?.tenantId === tenantId && selection?.siteId === siteId &&
-    (!requestedHvacId || selection?.hvac.hvacId === requestedHvacId) ? selection?.hvac ?? null : null;
+  const listedSelection = displayedAssets.find(hvac => hvac.hvacId === (requestedHvacId ?? selection?.hvac.hvacId));
+  const selectedHvac = historyView ? historicalAsset ?? null : listedSelection
+    ? listedSelection.lifecycleStatus === "ACTIVE"
+      ? { ...listedSelection, ...(selection?.hvac.hvacId === listedSelection.hvacId ? selection.hvac : {}),
+          lifecycleStatus: listedSelection.lifecycleStatus }
+      : withoutLiveReadings(listedSelection)
+    : null;
 
   function selectHvac(hvac: HvacDto) {
     if (!historyView) setSelection({ tenantId, siteId, hvac });
@@ -378,7 +391,7 @@ function ScopedSiteHvacDetails({ tenantId, siteId }: { tenantId?: string; siteId
                 title={hvac.hvacName ?? hvac.unitName ?? hvac.name ?? "Unnamed HVAC"}
                 icon={<Fan className="h-5 w-5" />}
                 entityId={hvac.hvacId}
-                statusLabel={hvac.lifecycleStatus ?? undefined}
+                statusLabel={lifecycleStatusLabel(hvac.lifecycleStatus)}
                 status={hvac.lifecycleStatus === "ACTIVE" ? "active" : hvac.lifecycleStatus === "INACTIVE" ? "inactive" : "neutral"}
                 className={hvac.hvacId === requestedHvacId ? "ring-2 ring-cyan-300" : undefined}
                 meta={<>{hvac.protocol && <p>Protocol: {hvac.protocol}</p>}{hvac.unitType && <p>Unit type: {hvac.unitType}</p>}</>}
@@ -499,7 +512,7 @@ function ScopedSiteHvacDetails({ tenantId, siteId }: { tenantId?: string; siteId
 
             {/* ================= AI Insight ================= */}
 
-            <ViewportReveal delay={0.05}>
+            {selectedHvac.lifecycleStatus === "ACTIVE" && <ViewportReveal delay={0.05}>
               <div className="min-w-0 max-w-full overflow-x-hidden">
                 <HvacAiInsightPanel
                   tenantId={tenantId}
@@ -507,7 +520,7 @@ function ScopedSiteHvacDetails({ tenantId, siteId }: { tenantId?: string; siteId
                   hvacId={selectedHvac.hvacId}
                 />
               </div>
-            </ViewportReveal>
+            </ViewportReveal>}
 
             {/*
              * Maintenance Workflow is intentionally NOT wrapped in ViewportReveal.

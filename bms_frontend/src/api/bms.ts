@@ -5,7 +5,7 @@ import { api }  from "./http";
 import { BACKEND_URL as API_BASE_URL } from "@/utils/config";
 import type { BmsUserResponse, CreateBmsUserRequest } from "@/types/userManagement";
 import { keycloak } from "@/keycloak";
-import type { HvacLifecycleAction, HvacLifecycleResponse, HvacLifecycleStatus } from "@/types/hvac";
+import type { HvacDeletionEligibility, HvacLifecycleAction, HvacLifecycleResponse, HvacLifecycleStatus } from "@/types/hvac";
 import type { FloorPlanPlacement, UpsertFloorPlanPlacementRequest } from "@/components/FloorPlan/types/floorplan.types";
 
 export type TenantDto = {
@@ -1173,6 +1173,12 @@ export const BmsApi = {
     getHvacLifecycle: async (tenantId: string, siteId: string, hvacId: string) =>
         await api<HvacLifecycleResponse>(`/api/admin/tenants/${tenantId}/sites/${siteId}/hvacs/${hvacId}/lifecycle`, { handle403Redirect: false }),
 
+    getHvacDeletionEligibility: async (tenantId: string, siteId: string, hvacId: string) =>
+        await api<HvacDeletionEligibility>(
+            `/api/admin/tenants/${tenantId}/sites/${siteId}/hvacs/${hvacId}/lifecycle/deletion-eligibility`,
+            { handle403Redirect: false }
+        ),
+
     changeHvacLifecycle: async (tenantId: string, siteId: string, hvacId: string, action: HvacLifecycleAction) =>
         await api<HvacLifecycleResponse>(`/api/admin/tenants/${tenantId}/sites/${siteId}/hvacs/${hvacId}/lifecycle/${action}`, { method: "POST", handle403Redirect: false }),
 
@@ -1255,7 +1261,14 @@ export const BmsApi = {
         await api<void>(`/api/tenants/deleteSite/${tenantId}/sites/${siteId}`, {method: "DELETE"}),
 
     deleteHvac: async (tenantId: string, siteId: string, hvacId: string) =>
-        await api<void>(`/api/tenants/deleteHvac/${tenantId}/sites/${siteId}/hvacs/${hvacId}`, { method: "DELETE", handle403Redirect: false }),
+        await api<void>(`/api/tenants/deleteHvac/${tenantId}/sites/${siteId}/hvacs/${hvacId}`, {
+            method: "DELETE", handle403Redirect: false, expectedStatus: 204,
+        }),
+
+    deleteHvacs: async (tenantId: string, siteId: string, hvacIds: string[]) =>
+        await api<void>(`/api/tenants/deleteHvacs/${tenantId}/sites/${siteId}/hvacs/delete`, {
+            method: "POST", body: JSON.stringify({ hvacIds }), handle403Redirect: false, expectedStatus: 204,
+        }),
 
     deleteTenant: async (tenantId: string) => 
        await api<void>(`/api/tenants/delete/${tenantId}`, {method: "DELETE"}),
@@ -1384,6 +1397,12 @@ export const BmsApi = {
             fresh ? { headers: { "Cache-Control": "no-cache" }, handle403Redirect: false } : undefined
         );
     },
+
+    getHistoricalFloorPlanPlacements: async (tenantId: string, siteId: string, floorPlanId: string) =>
+        await api<FloorPlanPlacement[]>(
+            `/api/tenants/${tenantId}/sites/${siteId}/floor-plans/${floorPlanId}/placements/historical`,
+            { handle403Redirect: false }
+        ),
 
     saveFloorPlanPlacements: async (
         tenantId: string,

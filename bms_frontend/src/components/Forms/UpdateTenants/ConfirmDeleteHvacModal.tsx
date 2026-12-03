@@ -2,54 +2,44 @@ import { Cpu } from "lucide-react";
 import { BmsConfirmDeleteModal } from "@/components/UI";
 
 type ConfirmDeleteHvacModalProps = {
-  open: boolean;
-
-  tenantId: string;
-  siteId: string;
-
-  hvacId: string;
-  hvacName?: string;
-
-  deleting?: boolean;
-  error?: string | null;
-  success?: boolean;
-
+  assets: { id: string; name: string }[];
+  eligibility: "checking" | "eligible" | "blocked";
+  deleting: boolean;
+  error: string | null;
+  success: boolean;
   onClose: () => void;
-  onConfirmDelete: () => Promise<void> | void;
+  onConfirmDelete: () => Promise<void>;
 };
 
-const ConfirmDeleteHvacModal = ({
-  open,
-  hvacId,
-  hvacName,
-  deleting = false,
-  error,
-  success,
-  onClose,
-  onConfirmDelete,
-}: ConfirmDeleteHvacModalProps) => {
+export default function ConfirmDeleteHvacModal({
+  assets, eligibility, deleting, error, success, onClose, onConfirmDelete,
+}: ConfirmDeleteHvacModalProps) {
+  const single = assets.length === 1;
+
   return (
     <BmsConfirmDeleteModal
-      open={open}
-      eyebrow="Delete HVAC"
-      title="Confirm HVAC Deletion"
-      entityLabel="HVAC"
-      entityName={hvacName ?? hvacId}
-      entityIdLabel="HVAC ID"
-      entityId={hvacId}
+      open
+      eyebrow="Permanent Deletion"
+      title="Confirm Permanent HVAC Deletion"
+      entityLabel={single ? "HVAC" : "Selected HVACs"}
+      entityName={assets.map(asset => asset.name).join(", ")}
+      entityIdLabel={single ? "HVAC ID" : "HVAC IDs"}
+      entityId={assets.map(asset => asset.id).join(", ")}
       icon={<Cpu className="h-5 w-5" />}
-      description="Permanent deletion is irreversible and is subject to dependency checks. Use decommissioning to keep the asset and its historical records."
+      description={<>
+        This action is irreversible. HVAC-owned operational and historical records will be permanently deleted.
+        Independent audit and physical execution safety records may be retained.
+        {eligibility === "checking" && <span role="status" className="mt-2 block">Checking deletion eligibility…</span>}
+      </>}
       deleting={deleting}
+      confirmDisabled={eligibility !== "eligible"}
       error={error}
       success={success}
-      successMessage="HVAC deleted successfully."
-      cancelLabel="Cancel"
-      confirmLabel="Delete HVAC"
-      deletingLabel="Deleting..."
+      successMessage={single ? "HVAC deleted successfully." : `${assets.length} HVAC assets deleted successfully.`}
+      confirmLabel={single ? "Permanently Delete HVAC" : "Permanently Delete HVACs"}
+      deletingLabel="Deleting…"
       onClose={onClose}
       onConfirmDelete={onConfirmDelete}
     />
   );
-};
-
-export default ConfirmDeleteHvacModal;
+}
