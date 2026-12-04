@@ -336,6 +336,39 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
       ? "Ready to publish." : "Administrator review is still required."}`);
   }
 
+  async function readLatest(controller: AbortController) {
+    const status = await reader.getStatus(scope, requestSignal(controller));
+    const revisions = await readModelRevisions(scope, status, reader, requestSignal(controller));
+    if (revisions.draftProblem) throw new Error(revisions.draftProblem);
+    return { status, revisions };
+  }
+
+  async function reconcileSave(base: NonNullable<typeof model.draft>, attempted: GeometryDocument, controller: AbortController) {
+    setSaveMessage("Checking the save outcome against the server…");
+    try {
+      const server = await readLatest(controller);
+      if (controller.signal.aborted) return;
+      const { draft, published } = server.revisions;
+      if (draft && server.status.sourceRevision === base.sourceRevision && matchesSavedDraft(draft, base, attempted)) {
+        confirmSave(draft, server);
+        return;
+      }
+      setCheckedLatest(true);
+      const current = draft ?? published;
+      if (!current || isSameDraftRevision(current, base)) {
+        setSaveMessage("The submitted correction is not visible yet. Editing is paused. Check the save outcome again.");
+        return;
+      }
+      setLatest(server);
+      setConflict(true);
+      setSaveMessage("The server revision differs from your save attempt. Editing is paused and your corrections are retained.");
+    } catch {
+      if (!controller.signal.aborted) {
+        setSaveMessage("Could not check the save outcome. Editing is paused and your corrections are retained.");
+      }
+    }
+  }
+
   async function save() {
     if (!working || !canSave || pending.current || !reader.correctDraft) return;
     const controller = new AbortController();
@@ -346,7 +379,8 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     try {
       const saved = await reader.correctDraft(scope, requestSignal(controller), working.base, working.geometry);
       if (controller.signal.aborted) return;
-      confirmSave(saved);
+      if (matchesSavedDraft(saved, working.base, working.geometry)) confirmSave(saved);
+      else await reconcileSave(working.base, working.geometry, controller);
     } catch (error) {
       if (controller.signal.aborted) return;
       const status = errorStatus(error);
@@ -359,9 +393,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           ? "Your session has expired. Sign in before saving."
           : "You don’t have permission to save this draft."));
       } else {
-        const timedOut = error instanceof DOMException && error.name === "TimeoutError";
-        setSaveMessage(timedOut ? "The draft save timed out. Check the save outcome before retrying."
-          : "Could not confirm the draft save. Check the save outcome before retrying.");
+        await reconcileSave(working.base, working.geometry, controller);
       }
     } finally {
       finishRequest(controller);
@@ -403,43 +435,26 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     setSaving(true);
     setSaveMessage("");
     try {
-      const status = await reader.getStatus(scope, requestSignal(controller));
-      const revisions = await readModelRevisions(scope, status, reader, requestSignal(controller));
-      if (controller.signal.aborted) return;
-      if (revisions.draftProblem) throw new Error(revisions.draftProblem);
       if (working.attemptedGeometry) {
-        const { draft, published } = revisions;
-        const current = draft ?? published;
-        if (draft && matchesSavedDraft(draft, working.base, working.attemptedGeometry)) {
-          confirmSave(draft, { revisions, status });
-          return;
-        }
-        if (current && isSameDraftRevision(current, working.base)) {
-          setAttemptedGeometry();
-          setConflict(false);
-          model.adoptRevisions(revisions, status);
-          setSaveMessage("The original revision is still current. Save again to retry.");
-          return;
-        }
-        setConflict(true);
-        setSaveMessage("The server revision differs from your save attempt. Your unsaved corrections are still available.");
+        await reconcileSave(working.base, working.attemptedGeometry, controller);
+        return;
       }
-      setLatest({ revisions, status });
+      const server = await readLatest(controller);
+      if (controller.signal.aborted) return;
+      setLatest(server);
       setCheckedLatest(true);
-      if (!working.attemptedGeometry && (revisions.draft || revisions.published)) setSelectedView("latest");
+      if (server.revisions.draft || server.revisions.published) setSelectedView("latest");
     } catch {
       if (controller.signal.aborted) return;
       setCheckedLatest(true);
-      setSaveMessage(working.attemptedGeometry
-        ? "Could not check the save outcome. Your corrections are still available. Check again before retrying."
-        : "The latest model revisions are unavailable. Your unsaved corrections are still available.");
+      setSaveMessage("The latest model revisions are unavailable. Your unsaved corrections are still available.");
     } finally {
       finishRequest(controller);
     }
   }
 
   function discard() {
-    if (pending.current || !window.confirm("Discard your unsaved geometry corrections?")) return;
+    if (pending.current || saveUnconfirmed || !window.confirm("Discard your unsaved geometry corrections?")) return;
     clear();
     setHistory(undefined);
     setEditorCycle((cycle) => cycle + 1);
@@ -614,8 +629,8 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
               The draft or source changed on the server. Your unsaved corrections remain on the original draft.
             </p>
           )}
-          {saveUnconfirmed && !conflict && (
-            <p className="text-sm text-slate-300">Check the current server revision to resume editing or retry the save.</p>
+          {saveUnconfirmed && !saving && !saveMessage && (
+            <p className="text-sm text-slate-300">Editing is paused while the previous save outcome is unresolved.</p>
           )}
           {working && !workingValid && (
             <p role="alert" className="text-sm text-amber-200">
@@ -627,7 +642,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
               onClick={() => setSelectedView(previewAvailable ? "model" : "published")}>Preview in 3D</BmsButton>
             <BmsButton type="button" size="sm" disabled={!canSave || saving}
               onClick={() => void save()}>{saving ? "Working…" : working && isModelReviewed(working.geometry) ? "Save reviewed draft" : "Save corrected draft"}</BmsButton>
-            {saveUnconfirmed && !conflict && (
+            {saveUnconfirmed && (
               <BmsButton type="button" size="sm" variant="secondary" disabled={saving || model.busy}
                 onClick={() => void reviewLatest()}>Check save outcome</BmsButton>
             )}
@@ -639,7 +654,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
                 }}>Inspect latest draft</BmsButton>
             )}
             {working && (
-              <BmsButton type="button" size="sm" variant="secondary" disabled={saving} onClick={discard}>
+              <BmsButton type="button" size="sm" variant="secondary" disabled={saving || saveUnconfirmed} onClick={discard}>
                 {newestBase ? "Discard edits and use latest draft" : "Discard corrections"}
               </BmsButton>
             )}

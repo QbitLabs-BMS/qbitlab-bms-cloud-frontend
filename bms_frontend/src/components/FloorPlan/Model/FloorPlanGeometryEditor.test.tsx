@@ -59,12 +59,12 @@ function planClick([x, y]: SourcePoint) {
   fireEvent.click(overlay, { clientX: 20 + x * 5, clientY: 40 + y * 5 });
 }
 
-function button(name: string) {
+function button(name: string | RegExp) {
   return screen.getByRole("button", { name });
 }
 
-function select(value: string) {
-  fireEvent.change(screen.getByLabelText("Element"), { target: { value } });
+function select(layer: string, id: string | null = null) {
+  fireEvent.change(screen.getByLabelText("Editing target"), { target: { value: JSON.stringify([layer, id]) } });
 }
 
 beforeEach(() => {
@@ -99,20 +99,23 @@ it("registers source coordinates and creates, edits and removes a wall", async (
   planClick([60, 30]);
   fireEvent.change(screen.getByLabelText("Wall thickness (px)"), { target: { value: "8" } });
   expect(current()?.walls[2]).toMatchObject({ end: [60, 30], thicknessPx: 8 });
-  fireEvent.click(button("Remove wall"));
+  const addedId = current()!.walls[2].id;
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  fireEvent.click(button(/^Remove Wall 3/));
+  expect(confirm).toHaveBeenCalledWith(`Remove Wall 3 (${addedId}) from this draft?`);
   expect(current()?.walls).toHaveLength(2);
-  select("walls:0");
-  expect(button("Remove wall")).toBeDisabled();
+  select("walls", "left");
+  expect(button(/^Remove Wall/)).toBeDisabled();
 });
 
 it("corrects openings and polygons without clearing review flags or creating orphan references", async () => {
   const { current } = open();
   await loadPlan();
-  select("doors:0");
+  select("doors", "Door");
   fireEvent.click(button("Move Start"));
   planClick([31, 10]);
   expect(current()?.doors[0]).toMatchObject({ start: [31, 10], widthPx: 19, uncertain: true, wallRefs: ["left", "right"] });
-  select("windows:0");
+  select("windows", "Window");
   fireEvent.click(button("Move End"));
   planClick([51, 10]);
   expect(current()?.windows[0]).toMatchObject({ end: [51, 10], manualReview: true });
@@ -120,18 +123,18 @@ it("corrects openings and polygons without clearing review flags or creating orp
   planClick([50, 10]);
   planClick([50, 30]);
   const addedId = current()!.walls[2].id;
-  select("windows:0");
+  select("windows", "Window");
   fireEvent.change(screen.getByLabelText("End wall"), { target: { value: addedId } });
   expect(current()?.windows[0].wallRefs).toEqual(["left", addedId]);
-  select("walls:2");
-  expect(button("Remove wall")).toBeDisabled();
-  select("rooms:0");
+  select("walls", addedId);
+  expect(button(/^Remove Wall/)).toBeDisabled();
+  select("rooms", "Room");
   fireEvent.click(button("Move Vertex 2"));
   planClick([10, 10]);
   expect(screen.getByRole("alert")).toHaveTextContent(/outline must enclose/);
   planClick([95, 10]);
   expect(current()?.rooms[0]).toMatchObject({ polygon: [[10, 10], [95, 10], [90, 70], [10, 70]], manualReview: true });
-  select("buildingBoundary:0");
+  select("buildingBoundary");
   fireEvent.click(button("Insert after Vertex 1"));
   planClick([50, 0]);
   expect(current()?.buildingBoundary.polygon[1]).toEqual([50, 0]);
@@ -174,8 +177,15 @@ it("draws and corrects a complete manual model in the registered image's pixel f
     planClick([end, 10]);
   }
   fireEvent.click(button("Add door"));
-  planClick([30, 10]);
-  planClick([50, 10]);
+  planClick([29, 10]);
+  planClick([70, 18]);
+  expect(screen.getByRole("alert")).toHaveTextContent(/No wall endpoint is close enough to the second point/);
+  expect(screen.queryByRole("button", { name: "Confirm opening placement" })).not.toBeInTheDocument();
+  planClick([51, 10]);
+  expect(screen.getByLabelText("Snapped first edge")).toHaveAttribute("cx", "30");
+  expect(screen.getByLabelText("Snapped second edge")).toHaveAttribute("cx", "50");
+  expect(current()?.doors).toHaveLength(0);
+  fireEvent.click(button("Confirm opening placement"));
   fireEvent.click(button("Move End"));
   planClick([51, 10]);
   expect(current()?.doors[0]).toMatchObject({
@@ -190,10 +200,10 @@ it("confirms each selected element and suitability before overall review, then r
   await loadPlan();
   const overall = screen.getByRole("checkbox", { name: "Confirm overall model review" });
   expect(overall).toBeDisabled();
-  for (const value of ["buildingBoundary:0", "rooms:0", "walls:0", "walls:1", "doors:0", "windows:0"]) {
-    select(value);
-    fireEvent.click(button("Confirm selected element"));
-    expect(screen.getByText("Selected element reviewed.")).toBeVisible();
+  for (const [layer, id] of [["buildingBoundary", null], ["rooms", "Room"], ["walls", "left"], ["walls", "right"], ["doors", "Door"], ["windows", "Window"]] as const) {
+    select(layer, id);
+    fireEvent.click(button("Confirm editing target"));
+    expect(screen.queryByRole("button", { name: "Confirm editing target" })).not.toBeInTheDocument();
   }
   expect(screen.getByText(/0 elements require review\./)).toBeVisible();
   expect(overall).toBeDisabled();
@@ -204,7 +214,7 @@ it("confirms each selected element and suitability before overall review, then r
   expect(current()?.reviewConfirmed).toBe(true);
   expect(screen.getByLabelText("Geometry overlay").querySelector("[stroke-dasharray]")).toBeNull();
 
-  select("doors:0");
+  select("doors", "Door");
   fireEvent.click(button("Move Start"));
   planClick([31, 10]);
   expect(current()?.doors[0]).toMatchObject({ uncertain: true, manualReview: true });
@@ -218,7 +228,7 @@ it("highlights individually and group-selected elements and reviews only those e
   const { changed, current } = open();
   await loadPlan();
   const progress = screen.getByRole("progressbar", { name: "Element review progress" });
-  const confirm = button("Confirm selected elements");
+  const confirm = button("Confirm checked elements");
   const boundary = screen.getByRole("checkbox", { name: "Building boundary" });
   const overlay = screen.getByLabelText("Geometry overlay");
   const highlighted = () => overlay.querySelectorAll('[stroke="#c084fc"]');
@@ -243,7 +253,7 @@ it("highlights individually and group-selected elements and reviews only those e
 
   for (const layer of ["rooms", "doors", "windows"]) fireEvent.click(button(`Select all ${layer}`));
   expect(highlighted()).toHaveLength(3);
-  fireEvent.click(button("Clear selection"));
+  fireEvent.click(button("Clear review selection"));
   expect(confirm).toBeDisabled();
   expect(highlighted()).toHaveLength(0);
   expect(changed).toHaveBeenCalledTimes(1);
@@ -260,7 +270,7 @@ it("highlights individually and group-selected elements and reviews only those e
   fireEvent.click(overall);
   expect(current()?.reviewConfirmed).toBe(true);
   fireEvent.click(button("Select all elements"));
-  select("walls:0");
+  select("walls", "left");
   fireEvent.change(screen.getByLabelText("Wall thickness (px)"), { target: { value: "8" } });
   expect(highlighted()).toHaveLength(0);
   expect(progress).toHaveAttribute("value", "1");
@@ -269,6 +279,46 @@ it("highlights individually and group-selected elements and reviews only those e
   }
   expect(current()?.reviewConfirmed).toBe(false);
   expect(overall).toBeDisabled();
+});
+
+it("keeps the editing target by ID after reordering and confirms exactly that room", async () => {
+  const first = geometry.rooms[0];
+  const second = { ...first, id: "Dining" };
+  const third = { ...first, id: "Living" };
+  const initial = { ...geometry, rooms: [first, second, third] };
+  const onChange = vi.fn();
+  const props = { imageUrl: "/plan/file", busy: false, onChange, onVerification: vi.fn() };
+  const page = render(<FloorPlanGeometryEditor {...props} geometry={initial} />);
+  await loadPlan();
+  select("rooms", "Dining");
+  fireEvent.click(screen.getByRole("checkbox", { name: "Room 3 (Living)" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Room 2 (Dining)" }));
+  expect(screen.getByLabelText("Editing target outline")).toHaveAttribute("stroke", "#22d3ee");
+
+  page.rerender(<FloorPlanGeometryEditor {...props} geometry={{ ...initial, rooms: [second, third, first] }} />);
+  expect(screen.getByLabelText("Editing target")).toHaveValue(JSON.stringify(["rooms", "Dining"]));
+  expect(screen.getByRole("checkbox", { name: "Room 2 (Living)" })).toBeChecked();
+  const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  const remove = button("Remove Room 1 (Dining)");
+  fireEvent.click(remove);
+  expect(confirm).toHaveBeenCalledWith("Remove Room 1 (Dining) from this draft?");
+  expect(onChange).not.toHaveBeenCalled();
+  fireEvent.click(remove);
+  expect(onChange.mock.lastCall?.[0].rooms.map(({ id }: { id: string }) => id)).toEqual(["Living", "Room"]);
+});
+
+it("removes only the confirmed room when a saved draft repeats a room ID", async () => {
+  const first = geometry.rooms[0];
+  const repeat = { ...first, polygon: [[12, 12], [80, 12], [80, 65], [12, 65]] as SourcePoint[] };
+  const { current } = open({ ...geometry, rooms: [first, repeat] });
+  await loadPlan();
+  const secondOption = screen.getByRole("option", { name: /Room 2 \(Room\)/ }) as HTMLOptionElement;
+  fireEvent.change(screen.getByLabelText("Editing target"), { target: { value: secondOption.value } });
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  fireEvent.click(button("Remove Room 2 (Room)"));
+  expect(confirm).toHaveBeenCalledWith("Remove Room 2 (Room) from this draft?");
+  expect(current()?.rooms).toEqual([first]);
+  expect(screen.getByLabelText("Editing target")).toHaveValue(JSON.stringify(["buildingBoundary", null]));
 });
 
 it("calibrates from two original pixels and allows global wall-height edits", async () => {
@@ -375,7 +425,7 @@ it("locates verified issue walls, previews changes and applies only the selected
   const { current, changed } = open(repairPlan, { wallId: "second" });
   expect(screen.queryByLabelText("Issue wall second")).toBeNull();
   await loadPlan(500, 400);
-  expect(screen.getByLabelText("Element")).toHaveValue("walls:1");
+  expect(screen.getByLabelText("Editing target")).toHaveValue(JSON.stringify(["walls", "second"]));
   expect(screen.getByLabelText("Issue wall second")).toBeVisible();
   expect(screen.getByLabelText("Current wall first")).toHaveAttribute("points", "15,20 34,20");
   expect(screen.getByLabelText("Proposed wall first")).toHaveAttribute("points", "15,20 34.5,20");

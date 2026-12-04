@@ -33,7 +33,7 @@ vi.mock("./BuildingModelViewer", () => ({
 }));
 
 vi.mock("./FloorPlanGeometryEditor", () => ({
-  default: ({ geometry, imageUrl, manual, onChange, onVerification, undo, redo, repairTarget, repairIssues, repairBaseline }:
+  default: ({ geometry, imageUrl, busy, manual, onChange, onVerification, undo, redo, repairTarget, repairIssues, repairBaseline }:
     ComponentProps<typeof FloorPlanGeometryEditor>) => (
     <div>
       <output aria-label="Editor wall height">{geometry.wallHeightMeters}</output>
@@ -55,7 +55,7 @@ vi.mock("./FloorPlanGeometryEditor", () => ({
       <button type="button" disabled={!undo} onClick={undo}>Undo test edit</button>
       <button type="button" disabled={!redo} onClick={redo}>Redo test edit</button>
       <button type="button" onClick={() => onVerification(true)}>Verify source in test</button>
-      <button type="button" onClick={() => onChange(reopenGeometryReview(geometry, {
+      <button type="button" disabled={busy} onClick={() => onChange(reopenGeometryReview(geometry, {
         ...geometry, wallHeightMeters: geometry.wallHeightMeters + 1,
       }))}>
         Make test correction
@@ -641,63 +641,92 @@ describe("admin geometry correction", () => {
     return transport.mock.calls.filter(([, options]) => options?.method === "PUT").length;
   }
 
-  it("recovers a committed save after timeout and navigation without replaying the PUT", async () => {
+  it("automatically verifies a committed save after timeout without replaying the PUT", async () => {
     const reordered = JSON.parse(JSON.stringify(successor, (_key, value: unknown) =>
       value && typeof value === "object" && !Array.isArray(value)
         ? Object.fromEntries(Object.entries(value).reverse()) : value));
+    let completeRead!: (value: typeof status) => void;
+    const checking = new Promise<typeof status>((resolve) => { completeRead = resolve; });
     transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing)
       .mockRejectedValueOnce(new DOMException("Timed out", "TimeoutError"))
-      .mockResolvedValueOnce(status).mockResolvedValueOnce(reordered).mockRejectedValueOnce(missing)
-      .mockResolvedValueOnce(status).mockResolvedValueOnce(reordered).mockRejectedValueOnce(missing);
-    const page = await saveReviewedDraft();
-    expect(await screen.findByText(/draft save timed out/)).toBeVisible();
-    expect(screen.getByRole("button", { name: "Save reviewed draft" })).toBeDisabled();
-    page.unmount();
-    openFloorPlan("admin");
-    const publish = await screen.findByRole("button", { name: "Publish model" });
+      .mockReturnValueOnce(checking).mockResolvedValueOnce(reordered).mockRejectedValueOnce(missing)
+      .mockResolvedValueOnce({ ...successor, revisionId: "00000000-0000-4000-8000-000000000005", revisionNo: 3,
+        geometry: reopenGeometryReview(successor.geometry, { ...successor.geometry, wallHeightMeters: 4 }) });
+    await saveReviewedDraft();
+    expect(await screen.findByText(/Checking the save outcome against the server/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Working…" })).toBeDisabled();
+    const edit = screen.getByRole("button", { name: "Make test correction" });
+    expect(edit).toBeDisabled();
+    const publish = screen.getByRole("button", { name: "Publish model" });
     expect(publish).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Check save outcome" }));
+    expect(putCount()).toBe(1);
+    await act(async () => completeRead(status));
     expect(await screen.findByText("Draft revision 2 saved. Ready to publish.")).toBeVisible();
     expect(publish).toBeEnabled();
+    expect(edit).toBeEnabled();
     expect(putCount()).toBe(1);
+    fireEvent.click(edit);
+    fireEvent.click(screen.getByRole("button", { name: "Save corrected draft" }));
+    expect(await screen.findByText(/Draft revision 3 saved/)).toBeVisible();
+    expect(putCount()).toBe(2);
   });
 
-  it("preserves review after a failed reconciliation and allows explicit retry after confirming the original base", async () => {
+  it("keeps editing paused after failed read-back and while the original revision is still current", async () => {
     transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing)
       .mockRejectedValueOnce({ status: 502 }).mockRejectedValueOnce(new Error("Read failed"))
       .mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing)
-      .mockResolvedValueOnce(successor);
+      .mockResolvedValueOnce(status).mockResolvedValueOnce(successor).mockRejectedValueOnce(missing);
     await saveReviewedDraft();
-    expect(await screen.findByText(/Could not confirm the draft save/)).toBeVisible();
+    expect(await screen.findByText(/Could not check the save outcome/)).toBeVisible();
     const save = screen.getByRole("button", { name: "Save reviewed draft" });
     const publish = screen.getByRole("button", { name: "Publish model" });
     expect(save).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Check save outcome" }));
-    expect(await screen.findByText(/Could not check the save outcome/)).toBeVisible();
+    expect(await screen.findByText(/submitted correction is not visible yet/)).toBeVisible();
     expect(save).toBeDisabled();
     expect(publish).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Check save outcome" }));
-    expect(await screen.findByText(/original revision is still current/)).toBeVisible();
-    expect(save).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Discard corrections" })).toBeDisabled();
     expect(putCount()).toBe(1);
-    expect(publish).toBeDisabled();
-    fireEvent.click(save);
+    fireEvent.click(screen.getByRole("button", { name: "Check save outcome" }));
     expect(await screen.findByText("Draft revision 2 saved. Ready to publish.")).toBeVisible();
     expect(publish).toBeEnabled();
-    const puts = transport.mock.calls.filter(([, options]) => options?.method === "PUT");
-    expect(puts).toHaveLength(2);
-    expect(puts[1][0]).toBe(puts[0][0]);
-    expect(puts[1][1].body).toBe(puts[0][1].body);
+    expect(putCount()).toBe(1);
   });
 
-  it("blocks replay and publication when a newer draft has different review flags", async () => {
-    const different = { ...successor, geometry: { ...successor.geometry, reviewConfirmed: false } };
+  it("retains the pending save after leaving the editor during its read-back", async () => {
+    let readSignal: AbortSignal | undefined;
+    transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing)
+      .mockRejectedValueOnce(new DOMException("Timed out", "TimeoutError"))
+      .mockImplementationOnce((_path: string, options: { signal: AbortSignal }) => {
+        readSignal = options.signal;
+        return new Promise((_, reject) => readSignal?.addEventListener("abort", () => reject(readSignal?.reason)));
+      })
+      .mockResolvedValueOnce(status).mockResolvedValueOnce(successor).mockRejectedValueOnce(missing)
+      .mockResolvedValueOnce(status).mockResolvedValueOnce(successor).mockRejectedValueOnce(missing);
+    const page = await saveReviewedDraft();
+    expect(await screen.findByText(/Checking the save outcome against the server/)).toBeVisible();
+    page.unmount();
+    expect(readSignal?.aborted).toBe(true);
+
+    openFloorPlan("admin");
+    const check = await screen.findByRole("button", { name: "Check save outcome" });
+    await waitFor(() => expect(check).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Make test correction" })).toBeDisabled();
+    fireEvent.click(check);
+    expect(await screen.findByText("Draft revision 2 saved. Ready to publish.")).toBeVisible();
+    expect(putCount()).toBe(1);
+  });
+
+  it.each([
+    ["geometry", { ...successor, geometry: { ...successor.geometry, reviewConfirmed: false } }],
+    ["revision", { ...successor, revisionNo: 3 }],
+    ["source", { ...successor, sourceSha256: "b".repeat(64),
+      geometry: { ...successor.geometry, source: { ...successor.geometry.source, sha256: "b".repeat(64) } } }],
+  ] as const)("blocks replay and publication when the read-back %s differs", async (_reason, different) => {
     transport.mockResolvedValueOnce(status).mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing)
       .mockResolvedValueOnce(different)
       .mockResolvedValueOnce(status).mockResolvedValueOnce(different).mockRejectedValueOnce(missing);
     await saveReviewedDraft();
-    expect(await screen.findByText(/Could not confirm the draft save/)).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Check save outcome" }));
     expect(await screen.findByText(/server revision differs from your save attempt/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Save reviewed draft" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Publish model" })).toBeDisabled();

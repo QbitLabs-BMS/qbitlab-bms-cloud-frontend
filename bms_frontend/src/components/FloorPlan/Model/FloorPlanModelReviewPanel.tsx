@@ -4,10 +4,11 @@ import { elementNeedsReview, suitabilityNeedsReview, unresolvedElementCount, typ
 type ReviewGroup = { label: string; elements: { key: string; label: string }[] };
 
 export default function FloorPlanModelReviewPanel({
-  geometry, selected, onConfirmElement, onChange, picking, groups, selection, onSelect, onConfirmSelection,
+  geometry, selected, activeName, onConfirmElement, onChange, picking, groups, selection, onSelect, onConfirmSelection,
 }: {
   geometry: GeometryDocument;
   selected?: { uncertain?: boolean; manualReview?: boolean };
+  activeName: string;
   onConfirmElement: () => void;
   onChange: (geometry: GeometryDocument) => void;
   picking: boolean;
@@ -28,17 +29,18 @@ export default function FloorPlanModelReviewPanel({
       {selected && (elementNeedsReview(selected) ? (
         <>
           <p className="text-amber-200">
-            Selected element requires review.
+            {activeName} requires review.
             {selected.uncertain !== false && " Uncertain geometry."}
             {selected.manualReview !== false && " Manual review required."}
           </p>
           <BmsButton type="button" size="sm" variant="secondary" disabled={picking} onClick={onConfirmElement}>
-            Confirm selected element
+            Confirm editing target
           </BmsButton>
         </>
-      ) : <p>Selected element reviewed.</p>)}
+      ) : <p>{activeName} reviewed.</p>)}
       <p>{reviewed} of {allKeys.length} reviewed. {unresolved} {unresolved === 1 ? "element requires" : "elements require"} review.</p>
       <progress className="w-full accent-cyan-400" aria-label="Element review progress" max={allKeys.length} value={reviewed} />
+      <h4 className="font-medium">Bulk element review</h4>
       <div className="flex flex-wrap gap-2">
         <BmsButton type="button" size="sm" variant="secondary" disabled={picking}
           onClick={() => onSelect(new Set(allKeys))}>Select all elements</BmsButton>
@@ -49,7 +51,7 @@ export default function FloorPlanModelReviewPanel({
           </BmsButton>
         ))}
         <BmsButton type="button" size="sm" variant="secondary" disabled={picking || !selection.size}
-          onClick={() => onSelect(new Set())}>Clear selection</BmsButton>
+          onClick={() => onSelect(new Set())}>Clear review selection</BmsButton>
       </div>
       <div className="max-h-60 space-y-2 overflow-y-auto" role="group" aria-label="Elements to review">
         {groups.map(({ label, elements }) => (
@@ -69,9 +71,9 @@ export default function FloorPlanModelReviewPanel({
           </div>
         ))}
       </div>
-      <p>Confirm that you inspected every selected element on the source plan.</p>
+      <p>Confirm that you inspected every checked element on the source plan.</p>
       <BmsButton type="button" size="sm" variant="secondary" disabled={picking || !selection.size} onClick={onConfirmSelection}>
-        Confirm selected elements
+        Confirm checked elements
       </BmsButton>
       {suitabilityPending && (suitability?.classification === "architectural_candidate" ? (
         <BmsButton type="button" size="sm" variant="secondary" disabled={picking} onClick={() => onChange({

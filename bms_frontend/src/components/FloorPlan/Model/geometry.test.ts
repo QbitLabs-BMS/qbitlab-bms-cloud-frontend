@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { buildGeometryScene, buildScene, calibrateScale, decodeBuildingModel, decodeFloorPlanDraft,
   disconnectedWallEndpoints, geometryEditIssue, isModelReviewed, isSimpleSourcePolygon, joinGeometryWalls,
   placeGeometryOpening, reopenGeometryReview, snapWallPoint, sourceToWorld,
-  unresolvedElementCount, type BuildingPlan, type PlanPoint } from "./geometry";
+  unresolvedElementCount, type BuildingPlan, type GeometryDocument, type PlanPoint } from "./geometry";
 
 const plan: BuildingPlan = {
   widthPixels: 1000,
@@ -311,14 +311,58 @@ it("adds and relocates openings by changing their wall gaps and retaining unrela
   const base = { ...document, rooms: [...document.rooms, quietRoom], walls: [
     ...document.walls, { id: "run", start: [10, 30] as [number, number], end: [90, 30] as [number, number], thicknessPx: 4, ...reviewed },
   ] };
-  const added = placeGeometryOpening(base, "doors", [25, 31], [40, 29], 3, () => "split", "door")!;
+  const added = placeGeometryOpening(base, "doors", [25, 31], [40, 29], 3, () => "split", "door").next!;
   expect(added.doors[0]).toMatchObject({ start: [25, 30], end: [40, 30], widthPx: 15, wallRefs: ["run", "split"] });
-  const moved = placeGeometryOpening(added, "doors", [50, 30], [60, 30], 3, () => "unused", "door", true)!;
+  const moved = placeGeometryOpening(added, "doors", [50, 30], [60, 30], 3, () => "unused", "door", true).next!;
   expect(moved.doors[0]).toMatchObject({ start: [50, 30], end: [60, 30], widthPx: 10, wallRefs: ["run", "split"] });
   expect(moved.walls.find(({ id }) => id === "run")?.end).toEqual([50, 30]);
   expect(moved.windows[0]).toBe(document.windows[0]);
   expect(reopenGeometryReview(added, moved).rooms[1]).toBe(quietRoom);
   expect(buildGeometryScene(moved).frames.length).toBeGreaterThan(0);
+});
+
+const gapWalls: GeometryDocument["walls"] = [
+  { id: "near", start: [10, 30], end: [30, 30], thicknessPx: 8 },
+  { id: "far", start: [50, 30], end: [95, 30], thicknessPx: 8 },
+];
+
+it.each([
+  { thicknessPx: 10, end: [95, 30] as [number, number] },
+  { thicknessPx: 8, end: [95, 33] as [number, number] },
+])("places a renderer-valid opening across irregular, intact walls (%o)", (change) => {
+  const base = { ...decodeFloorPlanDraft(envelope).geometry, walls: [gapWalls[0], { ...gapWalls[1], ...change }], windows: [] };
+  const newWallId = () => { throw new Error("An opening in an existing gap must keep both walls."); };
+  const result = placeGeometryOpening(base, "windows", [51, 30], [29, 30], 2, newWallId, "new");
+  expect(result.issue).toBeUndefined();
+  expect(result.next?.walls).toBe(base.walls);
+  expect(result.opening).toMatchObject({ start: [50, 30], end: [30, 30], widthPx: 20, wallRefs: ["far", "near"] });
+  expect(buildGeometryScene(result.next!).glazing).toHaveLength(1);
+  expect(joinGeometryWalls(result.next!, base.walls[0], base.walls[1], 25)).toBeUndefined();
+});
+
+it("reports the endpoint, alignment, obstruction, overlap and reference failures individually", () => {
+  const base = { ...decodeFloorPlanDraft(envelope).geometry, walls: gapWalls, doors: [], windows: [] };
+  const place = (geometry: GeometryDocument, first: [number, number] = [30, 30], second: [number, number] = [50, 30]) =>
+    placeGeometryOpening(geometry, "windows", first, second, 2, () => "split", "new");
+  expect(place(base, [26, 29]).issue).toMatch(/first point/);
+  expect(place(base, [10, 30], [30, 30]).issue).toMatch(/Leave at least one source pixel of wall/);
+  expect(place(base, [20, 29], [20, 31]).issue).toMatch(/snapped edges on wall near are less than one source pixel/);
+  expect(place({ ...base, walls: [{ ...gapWalls[0], start: [29.5, 30] }, gapWalls[1]] }).issue)
+    .toMatch(/Wall near is shorter than one source pixel/);
+  expect(place({ ...base, walls: [gapWalls[0], { ...gapWalls[1], start: [50, 33], end: [95, 33] }] }, [30, 30], [50, 33]).issue)
+    .toMatch(/more than 5° from wall near/);
+  const offsetWalls: typeof gapWalls = [
+    { ...gapWalls[0], thicknessPx: 1 }, { ...gapWalls[1], start: [60, 32], end: [95, 32] },
+  ];
+  expect(place({ ...base, walls: offsetWalls }, [30, 30], [60, 32]).issue).toMatch(/centreline of wall near/);
+  expect(place({ ...base, walls: [...gapWalls, { id: "cross", start: [40, 21], end: [40, 39], thicknessPx: 4 }] }).issue)
+    .toMatch(/Wall cross crosses/);
+
+  const opening = place(base).opening!;
+  expect(place({ ...base, doors: [{ ...opening, id: "existing door" }] }).issue).toMatch(/overlaps opening existing door/);
+  const badReference = { ...base, windows: [{ ...opening, wallRefs: ["near", "missing"] as [string, string] }] };
+  expect(placeGeometryOpening(badReference, "windows", [30, 30], [50, 30], 2, () => "split", opening.id, true).issue)
+    .toMatch(/attached to distinct walls/);
 });
 
 it("unions L, T and cross junctions while preserving exposed side ownership", () => {
