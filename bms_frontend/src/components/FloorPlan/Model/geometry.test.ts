@@ -340,6 +340,49 @@ it.each([
   expect(joinGeometryWalls(result.next!, base.walls[0], base.walls[1], 25)).toBeUndefined();
 });
 
+it("snaps both opening edges to the vertical gap when a nearer perpendicular endpoint competes", () => {
+  const { geometry: document } = decodeFloorPlanDraft(envelope);
+  const base: GeometryDocument = { ...document, source: { ...document.source, height: 500 }, walls: [
+    ...document.walls,
+    { id: "wall-candidate-002", start: [45.4, 411.5], end: [58, 411.5], thicknessPx: 6.5 },
+    { id: "vertical-top", start: [58.4, 386], end: [58.4, 412.4], thicknessPx: 6.5 },
+    { id: "vertical-bottom", start: [58.4, 440], end: [58.4, 470], thicknessPx: 6.5 },
+  ] };
+  const newWallId = () => { throw new Error("Gap placement must keep existing walls."); };
+  const result = placeGeometryOpening(base, "windows", [58, 411.5], [58.4, 440], 2, newWallId, "new");
+  expect(result.issue).toBeUndefined();
+  expect(result.opening).toMatchObject({ start: [58.4, 412.4], end: [58.4, 440], wallRefs: ["vertical-top", "vertical-bottom"] });
+  expect(result.next?.windows.at(-1)).toBe(result.opening);
+  expect(result.next?.windows[0]).toBe(document.windows[0]);
+  expect(result.next?.walls).toBe(base.walls);
+});
+
+it("rejects tied opening pairs at a junction and accepts a more precise selection", () => {
+  const walls: GeometryDocument["walls"] = [
+    { id: "upper-left", start: [10, 30], end: [30, 30], thicknessPx: 4 },
+    { id: "upper-right", start: [70, 30], end: [95, 30], thicknessPx: 4 },
+    { id: "lower-left", start: [10, 32], end: [30, 32], thicknessPx: 4 },
+    { id: "lower-right", start: [70, 32], end: [95, 32], thicknessPx: 4 },
+  ];
+  const base = { ...decodeFloorPlanDraft(envelope).geometry, walls, windows: [] };
+  const placeAt = (geometry: GeometryDocument, y: number) =>
+    placeGeometryOpening(geometry, "windows", [30, y], [70, y], 2, () => "unused", "new");
+  for (const geometry of [base, { ...base, walls: [...walls].reverse() }]) {
+    expect(placeAt(geometry, 31)).toEqual({ issue: expect.stringMatching(/Multiple wall pairs.*Zoom in/) });
+  }
+  expect(placeAt(base, 30).opening?.wallRefs).toEqual(["upper-left", "upper-right"]);
+});
+
+it("asks for a tighter selection before evaluating a dense set of endpoint pairs", () => {
+  const walls: GeometryDocument["walls"] = Array.from({ length: 17 }, (_, index) => [
+    { id: `left-${index}`, start: [10, 20 + index], end: [30, 20 + index], thicknessPx: 4 },
+    { id: `right-${index}`, start: [70, 20 + index], end: [95, 20 + index], thicknessPx: 4 },
+  ] satisfies GeometryDocument["walls"]).flat();
+  const base = { ...decodeFloorPlanDraft(envelope).geometry, walls, windows: [] };
+  expect(placeGeometryOpening(base, "windows", [30, 28], [70, 28], 9, () => "unused", "new"))
+    .toEqual({ issue: expect.stringMatching(/Too many wall ends.*Zoom in/) });
+});
+
 it("reports the endpoint, alignment, obstruction, overlap and reference failures individually", () => {
   const base = { ...decodeFloorPlanDraft(envelope).geometry, walls: gapWalls, doors: [], windows: [] };
   const place = (geometry: GeometryDocument, first: [number, number] = [30, 30], second: [number, number] = [50, 30]) =>

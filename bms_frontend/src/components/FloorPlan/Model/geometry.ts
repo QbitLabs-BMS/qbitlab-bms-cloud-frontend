@@ -81,6 +81,7 @@ const PREVIEW_SPAN_TO_WALL_HEIGHT = 6;
 export const PROVISIONAL_OPENING_HEIGHTS = { door: 2.05, window: 1.2, sill: 0.9 };
 const EPSILON = 0.000001;
 const OPENING_TOLERANCE_PX = 12;
+const MAX_OPENING_ENDPOINT_PAIRS = 256;
 const MAX_SURFACE_VERTICES = 50_000;
 
 const pointSchema = z.tuple([z.number(), z.number()]);
@@ -525,6 +526,95 @@ export function joinGeometryWalls(geometry: GeometryDocument, first: GeometryWal
   if (!geometryEditIssue(geometry, next)) return { next, merged };
 }
 
+type OpeningGap = Pick<GeometryDocument["windows"][number], "start" | "end" | "widthPx" | "wallRefs">;
+
+function openingConflict(geometry: GeometryDocument, opening: OpeningGap) {
+  const length = lengthOf(opening);
+  const overlap = [...geometry.doors, ...geometry.windows].find((item) => {
+    const a = measureFrom(opening, item.start, length), b = measureFrom(opening, item.end, length);
+    return Math.max(a.offset, b.offset) <= 2 &&
+      Math.min(length, Math.max(a.along, b.along)) - Math.max(0, Math.min(a.along, b.along)) > EPSILON;
+  });
+  if (overlap) return `This placement overlaps opening ${overlap.id}.`;
+  const obstruction = geometry.walls.find((wall) => !opening.wallRefs.includes(wall.id) && cutsOpening(wall, opening));
+  if (obstruction) return `Wall ${obstruction.id} crosses the selected opening.`;
+}
+
+function nearbyWallEnds(walls: GeometryDocument["walls"], point: SourcePoint, tolerance: number) {
+  return walls.flatMap((wall) => [wall.start, wall.end].flatMap((endpoint) => {
+    const distance = sourceDistance(point, endpoint);
+    return distance <= tolerance ? [{ wall, endpoint, distance }] : [];
+  }));
+}
+
+type WallEnd = ReturnType<typeof nearbyWallEnds>[number];
+type ScoredGap = { gap: OpeningGap; distance: number; angularDeviation: number; offset: number };
+
+function scoreOpeningGap(geometry: GeometryDocument, first: WallEnd, second: WallEnd, cutIssue?: string): ScoredGap | string {
+  if (first.wall.id === second.wall.id) {
+    return cutIssue ?? `Both points snapped to wall ${first.wall.id}. Select distinct walls across the gap or two points inside one wall.`;
+  }
+  const start = first.endpoint, end = second.endpoint;
+  const widthPx = sourceDistance(start, end);
+  if (widthPx < 1) return "The snapped opening edges must be at least one source pixel apart.";
+  const { width, height } = geometry.source;
+  if ([start, end].some(([x, y]) => x < 0 || x > width || y < 0 || y > height)) {
+    return "Keep both opening edges inside the source image.";
+  }
+  const gap: OpeningGap = { start, end, widthPx, wallRefs: [first.wall.id, second.wall.id] };
+  let angularDeviation = 0, offset = 0;
+  for (const match of [first, second]) {
+    const { wall, endpoint } = match;
+    if (lengthOf(wall) < 1) return `Wall ${wall.id} is shorter than one source pixel.`;
+    const alignment = measureOpeningAlignment(wall, gap);
+    switch (alignmentIssue(alignment, openingOffsetLimit(wall.thicknessPx))) {
+      case "angle": return `The gap is angled more than 5° from wall ${wall.id}.`;
+      case "offset": return `The gap is too far off the centreline of wall ${wall.id} for its thickness.`;
+    }
+    const farEnd = endpoint === wall.start ? wall.end : wall.start;
+    const alongGap = measureFrom(gap, farEnd, widthPx).along;
+    if ((match === first ? alongGap : widthPx - alongGap) > EPSILON || cutsOpening(wall, gap)) {
+      return `Wall ${wall.id} extends into the selected gap. Select the facing wall ends.`;
+    }
+    angularDeviation += 1 - Math.min(1, alignment.cosine);
+    offset += alignment.offset;
+  }
+  const conflict = openingConflict(geometry, gap);
+  return conflict ?? { gap, distance: first.distance + second.distance, angularDeviation, offset };
+}
+
+function selectOpeningGap(geometry: GeometryDocument, first: SourcePoint, second: SourcePoint,
+  tolerance: number, cutIssue?: string): OpeningGap | string {
+  const firstEnds = nearbyWallEnds(geometry.walls, first, tolerance);
+  const secondEnds = nearbyWallEnds(geometry.walls, second, tolerance);
+  if (!firstEnds.length || !secondEnds.length) {
+    return cutIssue ?? `No wall endpoint is close enough to the ${firstEnds.length ? "second" : "first"} point. Select the end of the wall beside the gap.`;
+  }
+  // Decline a dense junction before scoring pairs. Truncating could hide a better match or a tie.
+  if (firstEnds.length * secondEnds.length > MAX_OPENING_ENDPOINT_PAIRS) {
+    return "Too many wall ends are near these points. Zoom in and select the two wall ends beside the gap again.";
+  }
+  let valid: ScoredGap[] = [];
+  let closestFailure = { distance: Infinity, issue: "No compatible wall ends were found." };
+  for (const a of firstEnds) {
+    for (const b of secondEnds) {
+      const result = scoreOpeningGap(geometry, a, b, cutIssue);
+      if (typeof result !== "string") {
+        valid.push(result);
+      } else if (a.distance + b.distance < closestFailure.distance) {
+        closestFailure = { distance: a.distance + b.distance, issue: result };
+      }
+    }
+  }
+  if (valid.length === 0) return closestFailure.issue;
+  for (const metric of ["distance", "angularDeviation", "offset"] as const) {
+    const best = Math.min(...valid.map((candidate) => candidate[metric]));
+    valid = valid.filter((candidate) => candidate[metric] <= best + EPSILON);
+    if (valid.length === 1) return valid[0].gap;
+  }
+  return "Multiple wall pairs fit these points equally well. Zoom in and click closer to the facing wall ends.";
+}
+
 export function placeGeometryOpening(
   geometry: GeometryDocument, layer: OpeningLayer, first: SourcePoint, second: SourcePoint,
   tolerance: number, newWallId: () => string, openingId: string, replace = false,
@@ -573,46 +663,17 @@ export function placeGeometryOpening(
       doors: retarget("doors"), windows: retarget("windows"),
     };
     opening = { ...old, id: openingId, start, end, widthPx: sourceDistance(start, end), wallRefs: [wall.id, right.id] };
+    const conflict = openingConflict(draft, opening);
+    if (conflict) return { issue: conflict };
   } else {
-    const nearest = (point: SourcePoint) => draft.walls.flatMap((wall) =>
-      [wall.start, wall.end].map((endpoint) => ({ wall, endpoint, distance: sourceDistance(point, endpoint) })))
-      .sort((a, b) => a.distance - b.distance).find((match) => match.distance <= tolerance);
-    const a = nearest(first), b = nearest(second);
-    if (candidates.length && (!a || !b || a.wall.id === b.wall.id)) {
-      const { wall, from, to } = candidates[0];
-      return { issue: to - from < 1 ? `The snapped edges on wall ${wall.id} are less than one source pixel apart.`
-        : `Leave at least one source pixel of wall at each end when cutting wall ${wall.id}.` };
-    }
-    if (!a || !b) return { issue: `No wall endpoint is close enough to the ${a ? "second" : "first"} point. Select the end of the wall beside the gap.` };
-    if (a.wall.id === b.wall.id) return { issue: `Both points snapped to wall ${a.wall.id}. Select distinct walls across the gap or two points inside one wall.` };
-    const start = a.endpoint, end = b.endpoint;
-    const gap = { start, end };
-    const widthPx = lengthOf(gap);
-    if (widthPx < 1) return { issue: "The snapped opening edges must be at least one source pixel apart." };
-    for (const match of [a, b]) {
-      const { wall, endpoint } = match;
-      if (lengthOf(wall) < 1) return { issue: `Wall ${wall.id} is shorter than one source pixel.` };
-      switch (openingAlignmentIssue(wall, gap, wall.thicknessPx)) {
-        case "angle": return { issue: `The gap is angled more than 5° from wall ${wall.id}.` };
-        case "offset": return { issue: `The gap is too far off the centreline of wall ${wall.id} for its thickness.` };
-      }
-      const alongGap = measureFrom(gap, endpoint === wall.start ? wall.end : wall.start, widthPx).along;
-      // Each wall must extend away from its own opening edge.
-      if ((match === a ? alongGap : widthPx - alongGap) > EPSILON || cutsOpening(wall, gap)) {
-        return { issue: `Wall ${wall.id} extends into the selected gap. Select the facing wall ends.` };
-      }
-    }
-    opening = { ...old, id: openingId, start, end, widthPx, wallRefs: [a.wall.id, b.wall.id] };
+    const incompleteCut = candidates[0];
+    const cutIssue = incompleteCut && (incompleteCut.to - incompleteCut.from < 1
+      ? `The snapped edges on wall ${incompleteCut.wall.id} are less than one source pixel apart.`
+      : `Leave at least one source pixel of wall at each end when cutting wall ${incompleteCut.wall.id}.`);
+    const gap = selectOpeningGap(draft, first, second, tolerance, cutIssue);
+    if (typeof gap === "string") return { issue: gap };
+    opening = { ...old, id: openingId, ...gap };
   }
-  const length = lengthOf(opening);
-  const overlap = [...draft.doors, ...draft.windows].find((item) => {
-    const a = measureFrom(opening, item.start, length), b = measureFrom(opening, item.end, length);
-    return Math.max(a.offset, b.offset) <= 2 &&
-      Math.min(length, Math.max(a.along, b.along)) - Math.max(0, Math.min(a.along, b.along)) > EPSILON;
-  });
-  if (overlap) return { issue: `This placement overlaps opening ${overlap.id}.` };
-  const obstruction = draft.walls.find((wall) => !opening.wallRefs.includes(wall.id) && cutsOpening(wall, opening));
-  if (obstruction) return { issue: `Wall ${obstruction.id} crosses the selected opening.` };
   const next = { ...draft, [layer]: [...draft[layer], opening] };
   const issue = geometryEditIssue(geometry, next);
   return issue ? { issue } : { next, opening };
@@ -670,16 +731,20 @@ function fail(): never {
   throw new InvalidModelGeometryError("This model contains invalid or excessive geometry.");
 }
 
-function openingAlignmentIssue(wall: Segment, opening: Segment, thickness: number) {
-  return alignmentIssue(wall, opening, Math.min(OPENING_TOLERANCE_PX, thickness / 2 + 1));
+function openingOffsetLimit(thickness: number) {
+  return Math.min(OPENING_TOLERANCE_PX, thickness / 2 + 1);
 }
 
-function alignmentIssue(wall: Segment, opening: Segment, tolerance: number) {
+function measureOpeningAlignment(wall: Segment, opening: Segment) {
   const length = lengthOf(wall);
   const start = measureFrom(wall, opening.start, length);
   const end = measureFrom(wall, opening.end, length);
-  if (!(Math.abs(start.along - end.along) / lengthOf(opening) >= Math.cos(5 * Math.PI / 180))) return "angle";
-  if (!(Math.max(start.offset, end.offset) <= tolerance)) return "offset";
+  return { cosine: Math.abs(start.along - end.along) / lengthOf(opening), offset: Math.max(start.offset, end.offset) };
+}
+
+function alignmentIssue({ cosine, offset }: ReturnType<typeof measureOpeningAlignment>, tolerance: number) {
+  if (!(cosine >= Math.cos(5 * Math.PI / 180))) return "angle";
+  if (!(offset <= tolerance)) return "offset";
 }
 
 function nearWallEnd(point: PlanPoint, wall: Segment) {
@@ -730,7 +795,7 @@ function validPlanElements(plan: BuildingPlan, invalid: Set<string>) {
     const matchingWalls = ids.length === 2 && ids[0] !== ids[1] && ids.every((wallId, index) => {
       const wall = byId.get(wallId);
       return wall && nearWallEnd(index ? opening.end : opening.start, wall) &&
-        !openingAlignmentIssue(wall, opening, wall.thicknessPixels);
+        !alignmentIssue(measureOpeningAlignment(wall, opening), openingOffsetLimit(wall.thicknessPixels));
     });
     const overlaps = verifiedOpenings.some((other) => {
       const a = measureFrom(other, opening.start, lengthOf(other));
@@ -906,9 +971,9 @@ export function buildScene(sourcePlan: BuildingPlan, tolerant = false, invalidId
       const b = measureFrom(wall, opening.end, wallLength);
       const interval: Interval = [Math.max(0, Math.min(a.along, b.along)), Math.min(wallLength, Math.max(a.along, b.along))];
       const reference = opening.wallIds.includes(wall.id);
-      const tolerance = reference ? Math.min(OPENING_TOLERANCE_PX, wall.thicknessPixels / 2 + 1)
+      const tolerance = reference ? openingOffsetLimit(wall.thicknessPixels)
         : (wall.thicknessPixels + depthPixels) / 2 - EPSILON;
-      if (!alignmentIssue(wall, opening, tolerance) && interval[1] - interval[0] > EPSILON) {
+      if (!alignmentIssue(measureOpeningAlignment(wall, opening), tolerance) && interval[1] - interval[0] > EPSILON) {
         affected.push({ wallId: wall.id, interval });
       } else if (!reference && cutsOpening(wall, opening)) {
         conflicts.push(wall.id);
