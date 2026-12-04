@@ -1,7 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect, type ComponentProps } from "react";
 import { BmsApi } from "@/api/bms";
+import { BACKEND_URL } from "@/utils/config";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 import { projectEquipment, type EquipmentLayer } from "@/components/Equipment/equipmentPlacement";
@@ -32,10 +33,20 @@ vi.mock("./BuildingModelViewer", () => ({
 }));
 
 vi.mock("./FloorPlanGeometryEditor", () => ({
-  default: ({ geometry, onChange, onVerification, undo, redo, repairTarget, repairIssues, repairBaseline }:
+  default: ({ geometry, imageUrl, manual, onChange, onVerification, undo, redo, repairTarget, repairIssues, repairBaseline }:
     ComponentProps<typeof FloorPlanGeometryEditor>) => (
     <div>
       <output aria-label="Editor wall height">{geometry.wallHeightMeters}</output>
+      {manual && <>
+        <output aria-label="Manual source URL">{imageUrl}</output>
+        <output aria-label="Manual geometry counts">{geometry.buildingBoundary.polygon.length},{geometry.walls.length},{geometry.rooms.length}</output>
+        <button type="button" onClick={() => onChange({
+          ...geometry,
+          buildingBoundary: testDraft.geometry.buildingBoundary,
+          rooms: testDraft.geometry.rooms,
+          walls: testDraft.geometry.walls,
+        })}>Draw required geometry in test</button>
+      </>}
       {repairTarget && <output aria-label="Located wall">{repairTarget.wallId}</output>}
       <button type="button" onClick={() => {
         const result = applyGeometryRepairs(geometry, repairIssues?.filter(({ repair }) => repair) ?? [], repairBaseline);
@@ -55,15 +66,22 @@ vi.mock("./FloorPlanGeometryEditor", () => ({
 }));
 
 const transport = vi.hoisted(() => vi.fn());
+const sourceTransport = vi.hoisted(() => vi.fn());
+const protectedImage = vi.hoisted(() => vi.fn());
 const fixture = vi.hoisted(() => ({ admin: false, sourceVerified: true }));
+vi.mock("./sourcePlanImage", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./sourcePlanImage")>(),
+  originalSourceRaster: async () => new Blob(),
+}));
 vi.mock("@/utils/siteNavigation", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/utils/siteNavigation")>(),
   hasNavigationRole: (...roles: string[]) => fixture.admin && roles.includes("ADMIN"),
 }));
 vi.mock("./RegisteredPlan", () => ({
-  default: function MockRegisteredPlan({ imageRef, onPick, onReady, children, fallback }: ComponentProps<typeof RegisteredPlan>) {
-    useEffect(() => { onReady?.(fixture.sourceVerified); }, [onReady]);
-    return fixture.sourceVerified ? (
+  default: function MockRegisteredPlan({ imageRef, onPick, onReady, children, fallback, resolvedImageUrl, verifiedRaster }: ComponentProps<typeof RegisteredPlan>) {
+    const ready = fixture.sourceVerified && !!(resolvedImageUrl || verifiedRaster);
+    useEffect(() => { onReady?.(ready); }, [onReady, ready]);
+    return ready ? (
       <div>
         <img src="/raster.png" alt="Original floor plan" ref={imageRef} onClick={onPick} />
         {typeof children === "function" ? children(true) : children}
@@ -71,7 +89,9 @@ vi.mock("./RegisteredPlan", () => ({
     ) : fallback;
   },
 }));
-vi.mock("@/api/http", () => ({ api: transport }));
+vi.mock("@/api/http", () => ({
+  api: (path: string, options: unknown) => path.endsWith("/model/source") ? sourceTransport(path, options) : transport(path, options),
+}));
 vi.mock("@/api/bms", () => ({
   BmsApi: {
     getFloorPlansByTenantSite: vi.fn(async () => [{ floorPlanId: "c71a72f8-cb20-4c4e-80c6-6977abb387b7", name: "Office" }]),
@@ -83,7 +103,10 @@ vi.mock("@/api/bms", () => ({
   },
 }));
 vi.mock("@/hooks/useProtectedImageUrl", () => ({
-  useProtectedImageUrl: () => ({ resolvedImageUrl: "/office.png", imageLoadError: null, imageLoading: false }),
+  useProtectedImageUrl: (url: string) => {
+    protectedImage(url);
+    return { resolvedImageUrl: "/office.png", imageLoadError: null, imageLoading: false };
+  },
 }));
 
 const scope = { tenantId: "tenant", siteId: "site", floorPlanId: "plan-a" };
@@ -116,14 +139,23 @@ function view(reader: FloorPlanModelReader, audience: ModelAudience, floorPlanId
   );
 }
 
+beforeEach(() => {
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, blob: async () => new Blob() })));
+});
+
 afterEach(() => {
   cleanup();
+  discardDraftCorrections(scope);
+  discardDraftCorrections({ ...scope, floorPlanId: "plan-b" });
   discardDraftCorrections({ tenantId, siteId, floorPlanId });
   transport.mockReset();
+  sourceTransport.mockReset();
+  protectedImage.mockClear();
   fixture.admin = false;
   fixture.sourceVerified = true;
   viewedGeometry.mockClear();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
@@ -222,19 +254,19 @@ describe("floor plan model workflow", () => {
     expect(reader.getStatus).toHaveBeenCalledTimes(3);
   });
 
-  it("pauses a long-running job and lets the user check again without requesting generation", async () => {
+  it("continues polling a long-running job until a terminal result", async () => {
     vi.useFakeTimers();
     const reader = createReader();
     reader.getStatus.mockResolvedValue({ state: "PROCESSING", sourceRevision: 1, recognitionEnabled: true, canGenerate: false });
     render(view(reader, "admin"));
     await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
-    const checkAgain = screen.getByRole("button", { name: "Check again" });
-    const callsAtDeadline = reader.getStatus.mock.calls.length;
+    const callsAfterTwoMinutes = reader.getStatus.mock.calls.length;
+    reader.getStatus.mockRejectedValueOnce(new Error("Network unavailable"));
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-    expect(reader.getStatus).toHaveBeenCalledTimes(callsAtDeadline);
+    expect(reader.getStatus.mock.calls.length).toBeGreaterThan(callsAfterTwoMinutes);
 
     reader.getStatus.mockResolvedValue({ state: "FAILED", sourceRevision: 1, recognitionEnabled: true, canGenerate: true });
-    await act(async () => { fireEvent.click(checkAgain); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
     expect(screen.getByRole("button", { name: "Retry 3D Generation" })).toBeEnabled();
     expect(reader.requestGeneration).not.toHaveBeenCalled();
   });
@@ -270,6 +302,12 @@ const modelPayload = {
 
 const testDraft = { ...decodeFloorPlanDraft(modelPayload), scene };
 const missing = { status: 404 };
+const originalFileUrl = modelPath.replace(/\/model$/, "/original-file");
+const registeredSource = {
+  floorPlanId, sourceRevision: 1, sha256, width: 100, height: 100,
+  coordinateFrame: testDraft.geometry.source.coordinateFrame,
+  originalFileUrl, parentDrawingId: null, parentSourceRevision: null, parentSourceSha256: null, crop: null,
+};
 
 function reviewedGeometry(geometry: GeometryDocument): GeometryDocument {
   const confirm = <T extends object>(item: T) => ({ ...item, uncertain: false, manualReview: false });
@@ -286,6 +324,7 @@ function reviewedGeometry(geometry: GeometryDocument): GeometryDocument {
 }
 
 function openFloorPlan(audience: ModelAudience) {
+  sourceTransport.mockImplementation(async () => registeredSource);
   return render(
     <MemoryRouter initialEntries={[`/floor/${tenantId}/${siteId}`]}>
       <Routes>
@@ -315,7 +354,7 @@ describe("floor-plan page model requests", () => {
     expect(transport.mock.calls[3][1]).not.toHaveProperty("body");
   });
 
-  it("only loads published geometry from the user floor-plan page", async () => {
+  it("loads registered source and only published geometry from the user floor-plan page", async () => {
     transport.mockResolvedValueOnce({ ...modelPayload, geometry: reviewedGeometry(testDraft.geometry) });
     openFloorPlan("published");
 
@@ -325,6 +364,8 @@ describe("floor-plan page model requests", () => {
     fireEvent.click(openModel);
     expect(await screen.findByText(/Uncalibrated scale/)).toBeVisible();
     expect(transport.mock.calls.map(([path]) => path)).toEqual([modelPath + "/published"]);
+    expect(sourceTransport).toHaveBeenCalledExactlyOnceWith(modelPath + "/source", expect.anything());
+    expect(protectedImage).toHaveBeenCalledWith(BACKEND_URL + originalFileUrl);
     expect(screen.queryByRole("button", { name: /draft|generation/i })).toBeNull();
   });
 
@@ -353,6 +394,7 @@ describe("floor-plan page model requests", () => {
     fixture.sourceVerified = false;
     transport.mockResolvedValueOnce({ ...modelPayload, geometry: reviewedGeometry(testDraft.geometry) });
     vi.mocked(BmsApi.getFloorPlanPlacements).mockResolvedValueOnce([legacy]);
+    vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValueOnce([hvac]);
     openFloorPlan("published");
 
     await waitFor(() => expect(screen.getByRole("button", { name: "3D Model" })).toBeEnabled());
@@ -402,7 +444,10 @@ describe("floor-plan page model requests", () => {
     openFloorPlan("published");
 
     expect(await screen.findByText(/No published 3D model is available/)).toBeVisible();
-    expect(screen.getByRole("img", { name: "Floor plan" })).toBeVisible();
+    expect(await screen.findByRole("img", { name: "Original floor plan" })).toBeVisible();
+    expect(screen.queryByText(/no registered source image/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Create Manual Model" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Regenerate 3D Model" })).not.toBeInTheDocument();
     expect(transport.mock.calls.map(([path]) => path)).toEqual([modelPath + "/published"]);
   });
 
@@ -414,6 +459,161 @@ describe("floor-plan page model requests", () => {
     expect(await screen.findByText(/recognition is disabled/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Generate 3D Model" })).toBeNull();
     expect(transport.mock.calls.map(([path]) => path)).toEqual(["/status", "/draft", "/published"].map((suffix) => modelPath + suffix));
+  });
+});
+
+describe("recognition recovery", () => {
+  const status = { floorPlanId, sourceRevision: 1, recognitionEnabled: true };
+  const unsuitable = {
+    ...status, state: "UNSUITABLE", attempts: 1, jobSourceRevision: 1, error: "Insufficient architectural evidence",
+    findings: [{
+      code: "INSUFFICIENT_ARCHITECTURAL_EVIDENCE",
+      message: "Insufficient architectural evidence",
+      guidance: "Review the crop or model supported geometry manually.",
+    }],
+  };
+
+  it("shows a verified original while model status is still pending", async () => {
+    transport.mockImplementation(() => new Promise(() => {}));
+    openFloorPlan("admin");
+    expect(await screen.findByRole("img", { name: "Original floor plan" })).toBeVisible();
+    expect(screen.getByText("Checking for a 3D model…")).toBeVisible();
+    expect(screen.queryByText(/no registered source image/i)).not.toBeInTheDocument();
+  });
+
+  it("renders UNSUITABLE findings and regenerates a cropped floor once through queued and processing to a draft", async () => {
+    vi.useFakeTimers();
+    let accept!: (value: unknown) => void;
+    transport.mockResolvedValueOnce(unsuitable).mockRejectedValueOnce(missing).mockRejectedValueOnce(missing)
+      .mockImplementationOnce(() => new Promise((resolve) => { accept = resolve; }))
+      .mockResolvedValueOnce({ ...status, state: "PROCESSING" })
+      .mockResolvedValueOnce({ ...status, state: "DRAFT" })
+      .mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing);
+    openFloorPlan("admin");
+    sourceTransport.mockResolvedValue({
+      ...registeredSource, parentDrawingId: "00000000-0000-4000-8000-000000000008",
+      parentSourceRevision: 6, parentSourceSha256: "c".repeat(64), crop: { x: 140, y: 260, width: 100, height: 100 },
+    });
+    await act(async () => {});
+    expect(screen.getByText(/unsuitable for automatic/)).toBeVisible();
+    expect(screen.getByRole("list", { name: "Recognition findings" })).toHaveTextContent(
+      "Insufficient architectural evidence (INSUFFICIENT_ARCHITECTURAL_EVIDENCE). Review the crop or model supported geometry manually.",
+    );
+    const regenerate = screen.getByRole("button", { name: "Regenerate 3D Model" });
+    act(() => { regenerate.click(); regenerate.click(); });
+    expect(transport.mock.calls.filter(([path]) => path.endsWith("/regenerate"))).toHaveLength(1);
+    expect(transport).toHaveBeenCalledWith(modelPath + "/generations/regenerate", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ expectedSourceRevision: 1, expectedSourceSha256: sha256 }),
+    }));
+    await act(async () => { accept({ ...status, state: "QUEUED" }); });
+    expect(screen.getByText("3D generation queued.")).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(screen.getByText("Generating 3D model.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Create Manual Model" })).not.toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(screen.getByText("3D draft ready for review.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Publish model" })).toBeDisabled();
+  });
+
+  it("refreshes source and status after a regeneration conflict and uses the new source only on explicit retry", async () => {
+    const updatedHash = "b".repeat(64);
+    const updatedStatus = { ...status, sourceRevision: 2, state: "FAILED" };
+    transport.mockResolvedValueOnce({ ...status, state: "FAILED" }).mockRejectedValueOnce(missing).mockRejectedValueOnce(missing)
+      .mockRejectedValueOnce({ status: 409 }).mockResolvedValueOnce(updatedStatus)
+      .mockRejectedValueOnce(missing).mockRejectedValueOnce(missing)
+      .mockResolvedValueOnce({ ...updatedStatus, state: "QUEUED" });
+    openFloorPlan("admin");
+    sourceTransport.mockResolvedValueOnce(registeredSource)
+      .mockResolvedValue({ ...registeredSource, sourceRevision: 2, sha256: updatedHash });
+    const action = { name: "Regenerate 3D Model" };
+    const firstAttempt = await screen.findByRole("button", action);
+    fireEvent.click(firstAttempt);
+    expect(await screen.findByText(/source or generation state changed/)).toBeVisible();
+    await waitFor(() => expect(sourceTransport).toHaveBeenCalledTimes(2));
+    expect(transport.mock.calls.filter(([path]) => path.endsWith("/regenerate"))).toHaveLength(1);
+    const retry = await screen.findByRole("button", action);
+    await act(async () => { fireEvent.click(retry); });
+    expect(transport).toHaveBeenLastCalledWith(modelPath + "/generations/regenerate", expect.objectContaining({
+      body: JSON.stringify({ expectedSourceRevision: 2, expectedSourceSha256: updatedHash }),
+    }));
+  });
+
+  it("creates an unreviewed manual draft using the crop's own verified coordinates", async () => {
+    const crop = { x: 450, y: 600, width: 120, height: 100 };
+    const croppedSource = { ...registeredSource, width: 120, crop, parentDrawingId: floorPlanId,
+      parentSourceRevision: 8, parentSourceSha256: "b".repeat(64) };
+    transport.mockImplementation(async (path: string, options: { body?: string }) => {
+      if (path.endsWith("/status")) return unsuitable;
+      if (path.endsWith("/drafts/manual")) {
+        const { geometry } = JSON.parse(options.body!);
+        return { ...modelPayload, geometry };
+      }
+      throw missing;
+    });
+    openFloorPlan("admin");
+    sourceTransport.mockResolvedValue(croppedSource);
+    fireEvent.click(await screen.findByRole("button", { name: "Create Manual Model" }));
+    expect(screen.getByLabelText("Manual geometry counts")).toHaveTextContent("0,0,0");
+    expect(screen.getByLabelText("Manual source URL")).toHaveTextContent(BACKEND_URL + originalFileUrl);
+    const save = screen.getByRole("button", { name: "Save manual draft" });
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Draw required geometry in test" }));
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Verify source in test" }));
+    act(() => { save.click(); save.click(); });
+    expect(await screen.findByText(/Manual draft saved/)).toBeVisible();
+    const writes = transport.mock.calls.filter(([path]) => path.endsWith("/drafts/manual"));
+    expect(writes).toHaveLength(1);
+    expect(JSON.parse(writes[0][1].body)).toMatchObject({
+      expectedSourceRevision: 1, expectedSourceSha256: sha256, expectedLatestRevisionNo: 0,
+      geometry: { schemaVersion: "1.0", reviewConfirmed: false, source: { revision: 1, sha256, width: 120, height: 100 },
+        buildingBoundary: { polygon: square } },
+    });
+    expect(screen.getByRole("button", { name: "Publish model" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Edit geometry" })).toBeEnabled();
+  });
+
+  it("refreshes after a manual draft conflict and prevents submitting the old drawing", async () => {
+    transport.mockResolvedValueOnce(unsuitable).mockRejectedValueOnce(missing).mockRejectedValueOnce(missing)
+      .mockRejectedValueOnce({ status: 409 })
+      .mockResolvedValueOnce({ ...status, state: "DRAFT" }).mockResolvedValueOnce(modelPayload).mockRejectedValueOnce(missing);
+    openFloorPlan("admin");
+    fireEvent.click(await screen.findByRole("button", { name: "Create Manual Model" }));
+    fireEvent.click(screen.getByRole("button", { name: "Draw required geometry in test" }));
+    fireEvent.click(screen.getByRole("button", { name: "Verify source in test" }));
+    const save = screen.getByRole("button", { name: "Save manual draft" });
+    fireEvent.click(save);
+    expect(await screen.findByText(/source, generation job, or model revision changed/)).toBeVisible();
+    expect(await screen.findByText("3D draft ready for review.")).toBeVisible();
+    expect(save).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Edit geometry" })).toBeEnabled();
+    expect(transport.mock.calls.filter(([path]) => path.endsWith("/drafts/manual"))).toHaveLength(1);
+  });
+
+  it("aborts an old source read and ignores its response after switching floor and site", async () => {
+    const reader = {
+      ...createReader(),
+      getSource: vi.fn<NonNullable<FloorPlanModelReader["getSource"]>>(),
+    };
+    let completeFirst!: (source: Awaited<ReturnType<typeof reader.getSource>>) => void;
+    const first = { originalFileUrl: "/first", geometrySource: testDraft.geometry.source,
+      parentDrawingId: null, parentSourceRevision: null, parentSourceSha256: null, crop: null };
+    reader.getSource.mockImplementationOnce(() => new Promise((resolve) => { completeFirst = resolve; }))
+      .mockResolvedValue({ ...first, originalFileUrl: "/second", geometrySource: { ...first.geometrySource, width: 140 } });
+    function plan(siteId: string, floorPlanId: string) {
+      return <FloorPlanModelPanel audience="published" reader={reader} scope={{ ...scope, siteId, floorPlanId }}>
+        {(source, _published, url) => <output>{url} {source?.width}</output>}
+      </FloorPlanModelPanel>;
+    }
+    const { rerender } = render(plan("site-a", "plan-a"));
+    await waitFor(() => expect(reader.getSource).toHaveBeenCalledTimes(1));
+    const oldSignal = reader.getSource.mock.calls[0][1];
+    rerender(plan("site-b", "plan-b"));
+    expect(await screen.findByText("/second 140")).toBeVisible();
+    expect(oldSignal.aborted).toBe(true);
+    await act(async () => { completeFirst(first); });
+    expect(screen.queryByText("/first 100")).not.toBeInTheDocument();
+    expect(screen.getByText("/second 140")).toBeVisible();
   });
 });
 
@@ -768,7 +968,7 @@ it("keeps geometry history across preview and flags wall bindings before and aft
     widthMeters: 1.2, rotationDegrees: 35, mountingElevationMeters: 2.1, wallReferenceStatus: "CURRENT",
   };
   render(<FloorPlanModelPanel scope={scope} audience="admin" reader={reader} imageUrl="image"
-    equipment={{ placements: [placement], hvacs: [] }}>2D plan</FloorPlanModelPanel>);
+    equipment={{ placements: [placement], hvacs: [{ hvacId: placement.itemId }] }}>2D plan</FloorPlanModelPanel>);
   const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
   fireEvent.click(await screen.findByRole("button", { name: "Edit geometry" }));
   click("Verify source in test");
@@ -851,7 +1051,7 @@ it("locates a published issue and stages an undoable repair without changing the
     widthMeters: 1.2, depthMeters: 0.3, rotationDegrees: 35, mountingElevationMeters: 2.1, wallReferenceStatus: "CURRENT",
   };
   render(<FloorPlanModelPanel scope={scope} audience="admin" reader={reader} imageUrl="image"
-    equipment={{ placements: [placement], hvacs: [] }}>2D plan</FloorPlanModelPanel>);
+    equipment={{ placements: [placement], hvacs: [{ hvacId: placement.itemId }] }}>2D plan</FloorPlanModelPanel>);
   const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
   fireEvent.click(await screen.findByRole("button", { name: "Published 3D model" }));
   const count = await screen.findByText("1 geometry issue");

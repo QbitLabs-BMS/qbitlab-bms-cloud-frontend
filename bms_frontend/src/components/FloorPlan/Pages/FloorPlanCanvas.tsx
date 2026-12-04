@@ -11,14 +11,15 @@ import { ImageIcon, AlertCircle, Settings2 } from "lucide-react";
 import type { HvacDto } from "@/api/bms";
 import type { FloorPlanPlacement } from "../types/floorplan.types";
 import { isFailedHvac } from "@/utils/hvac.utils";
-import { useProtectedImageUrl } from "@/hooks/useProtectedImageUrl";
 import { BmsButton } from "@/components/UI";
 import { floorPlanEquipmentDragType } from "./FloorPlanItemsPanel";
+import { useFloorPlanImage, type SourceRegistration } from "../Model/useFloorPlanModel";
 
 type Props = {
   imageUrl: string;
   floorPlanId: string;
   source?: BuildingScene["source"];
+  sourceRegistration?: SourceRegistration;
   canAlign: boolean;
   onVisualChange: (itemId: string, field: "rotationDegrees" | "mountingElevationMeters", value: number | null) => void;
   onDiscardDraft: (itemId: string) => void;
@@ -41,7 +42,7 @@ type DragState = {
 };
 
 export default function FloorPlanCanvas({
-  imageUrl, floorPlanId, source, canAlign, onVisualChange, onDiscardDraft,
+  imageUrl, floorPlanId, source, sourceRegistration = "missing", canAlign, onVisualChange, onDiscardDraft,
   hvacs,
   placements,
   drafts,
@@ -63,10 +64,11 @@ export default function FloorPlanCanvas({
   const [hoveredItemId, setHoveredItemId] = useState<string | null>(null);
   const [savingItemId, setSavingItemId] = useState<string | null>(null);
 
-  const { resolvedImageUrl, imageLoadError, imageLoading } =
-    useProtectedImageUrl(imageUrl);
+  const originalImage = sourceRegistration === "verified" && !!source;
+  const { resolvedImageUrl, imageLoadError, imageLoading, verifiedRaster, verificationError } =
+    useFloorPlanImage(imageUrl, originalImage ? source.sha256 : undefined);
   const sourceKey = source && JSON.stringify([imageUrl, resolvedImageUrl, source.revision, source.sha256, source.width, source.height]);
-  const sourceReady = sourceKey !== undefined && sourceKey === verifiedPlanKey && !imageLoadError;
+  const sourceReady = sourceKey !== undefined && sourceKey === verifiedPlanKey && !imageLoadError && !verificationError;
 
   const selectedHvac =
     hvacs.find((h) => (h.hvacId ?? h.externalDeviceId ?? "") === selectedItemId) ?? null;
@@ -304,7 +306,10 @@ export default function FloorPlanCanvas({
         </fieldset>
       )}
       {!source && <p className="text-sm text-amber-200">
-        Verified placement is unavailable because this plan has no registered source image. Historical placements are listed in the equipment sidebar.
+        {sourceRegistration === "loading" ? "Checking the registered source image…" : sourceRegistration === "missing"
+          ? "Verified placement is unavailable because this plan has no registered source image."
+          : "The registered source image could not be verified."}
+        {" "}Historical placements are listed in the equipment sidebar.
       </p>}
       {source && !sourceReady && <p className="text-sm text-amber-200">
         Verified placement requires the original floor plan image to pass verification.
@@ -344,7 +349,8 @@ export default function FloorPlanCanvas({
         onPointerUp={endMarkerDrag} onPointerCancel={endMarkerDrag} onLostPointerCapture={endMarkerDrag}>
         {source ? (
           <RegisteredPlan key={sourceKey}
-            resolvedImageUrl={resolvedImageUrl} imageLoadError={imageLoadError} source={source} imageRef={imageRef}
+            resolvedImageUrl={originalImage ? null : resolvedImageUrl} imageLoadError={imageLoadError ?? verificationError}
+            verifiedRaster={verifiedRaster} source={source} imageRef={imageRef}
             onReady={(ready) => setVerifiedPlanKey(ready ? sourceKey : undefined)}
             fallback={resolvedImageUrl && wrapper}
             onPick={canPlace && selectedHvac && !selectedPlacement?.locked ? (event) => {

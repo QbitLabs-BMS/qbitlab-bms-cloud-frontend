@@ -1,9 +1,10 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createHash, webcrypto } from "node:crypto";
 
 import FloorPlanGeometryEditor from "./FloorPlanGeometryEditor";
-import type { GeometryDocument, SourcePoint } from "./geometry";
+import { emptyManualGeometry, manualGeometryIssue, type GeometryDocument, type SourcePoint } from "./geometry";
 
 const verifyRaster = vi.hoisted(() => vi.fn());
 vi.mock("./sourcePlanImage", async (importOriginal) => ({
@@ -34,12 +35,12 @@ const geometry: GeometryDocument = {
   reviewConfirmed: true,
 };
 
-function open(initial = geometry, repairTarget?: { issueId?: string; wallId?: string }) {
+function open(initial = geometry, repairTarget?: { issueId?: string; wallId?: string }, manual = false) {
   const verification = vi.fn();
   const changed = vi.fn<(document: GeometryDocument) => void>();
   function Harness() {
     const [document, setDocument] = useState(initial);
-    return <FloorPlanGeometryEditor imageUrl="/plan/file" geometry={document} busy={false} repairTarget={repairTarget}
+    return <FloorPlanGeometryEditor imageUrl="/plan/file" geometry={document} busy={false} repairTarget={repairTarget} manual={manual}
       onChange={(next) => { changed(next); setDocument(next); }} onVerification={verification} />;
   }
   render(<Harness />);
@@ -136,6 +137,52 @@ it("corrects openings and polygons without clearing review flags or creating orp
   expect(current()?.buildingBoundary.polygon[1]).toEqual([50, 0]);
   fireEvent.click(button("Remove Vertex 2"));
   expect(current()?.buildingBoundary).toEqual({ ...geometry.buildingBoundary, manualReview: true });
+});
+
+it("draws and corrects a complete manual model in the registered image's pixel frame", async () => {
+  const originalBytes = Uint8Array.from(Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yOuEAAAAASUVORK5CYII=", "base64",
+  ));
+  const sha256 = createHash("sha256").update(originalBytes).digest("hex");
+  vi.stubGlobal("crypto", webcrypto);
+  vi.mocked(fetch).mockResolvedValue({
+    ok: true, blob: async () => ({ arrayBuffer: async () => originalBytes.buffer }),
+  } as Response);
+  const initial = emptyManualGeometry({ ...geometry.source, sha256 });
+  const { current } = open(initial, undefined, true);
+  expect(button("Draw building boundary")).toBeDisabled();
+  expect(initial.buildingBoundary.polygon).toEqual([]);
+  expect(initial.walls).toEqual([]);
+  await loadPlan();
+  expect(verifyRaster).not.toHaveBeenCalled();
+
+  fireEvent.click(button("Draw building boundary"));
+  const boundary: SourcePoint[] = [[5, 5], [95, 5], [95, 75], [5, 75]];
+  boundary.forEach(planClick);
+  fireEvent.click(button("Finish outline"));
+  fireEvent.click(button("Add room"));
+  [[8, 15], [92, 15], [92, 70], [8, 70]].forEach(([x, y]) => planClick([x, y]));
+  fireEvent.click(button("Finish outline"));
+  fireEvent.click(button("Move Vertex 2"));
+  planClick([91, 15]);
+  expect(current()?.rooms[0].polygon[1]).toEqual([91, 15]);
+  expect(current()?.buildingBoundary.polygon).toEqual(boundary);
+
+  for (const [start, end] of [[5, 30], [50, 95]]) {
+    fireEvent.click(button("Add wall"));
+    planClick([start, 10]);
+    planClick([end, 10]);
+  }
+  fireEvent.click(button("Add door"));
+  planClick([30, 10]);
+  planClick([50, 10]);
+  fireEvent.click(button("Move End"));
+  planClick([51, 10]);
+  expect(current()?.doors[0]).toMatchObject({
+    start: [30, 10], end: [51, 10], widthPx: 21, wallRefs: current()?.walls.map(({ id }) => id),
+  });
+  expect(manualGeometryIssue(current()!)).toBeUndefined();
+  expect(current()?.reviewConfirmed).toBe(false);
 });
 
 it("confirms each selected element and suitability before overall review, then reopens corrected geometry", async () => {

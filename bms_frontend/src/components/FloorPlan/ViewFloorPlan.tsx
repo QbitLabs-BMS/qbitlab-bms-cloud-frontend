@@ -771,7 +771,7 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
             feedback: placementFeedback,
           } : undefined}
         >
-          {(source, published) => <>
+          {(source, published, originalImageUrl, sourceRegistration) => <>
             <FloorPlanToolbar
               floorPlanName={selectedFloorPlan.name}
               selectedItemName={selectedItemName}
@@ -800,10 +800,11 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
               </fieldset>
 
               <FloorPlanCanvas
-                key={selectedFloorPlanId}
-                imageUrl={floorPlanImageUrl}
+                key={JSON.stringify([selectedFloorPlanId, originalImageUrl, source?.revision, source?.sha256])}
+                imageUrl={originalImageUrl ?? floorPlanImageUrl}
                 floorPlanId={selectedFloorPlanId}
                 source={source}
+                sourceRegistration={sourceRegistration}
                 canAlign={canAlign}
                 onVisualChange={handleVisualChange}
                 onDiscardDraft={discardPlacementDraft}

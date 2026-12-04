@@ -1,7 +1,6 @@
 import { useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 
 import { BmsButton } from "@/components/UI";
-import { useProtectedImageUrl } from "@/hooks/useProtectedImageUrl";
 import {
   calibrateScale, disconnectedWallEndpoints, elementNeedsReview, geometryEditIssue, isSimpleSourcePolygon,
   joinGeometryWalls, placeGeometryOpening, reopenGeometryReview, snapWallPoint, sourceDistance,
@@ -11,6 +10,7 @@ import { applyGeometryRepairs, diagnoseGeometry, type RepairIssue } from "./geom
 import FloorPlanModelReviewPanel from "./FloorPlanModelReviewPanel";
 import { pointInSourceImage } from "./sourcePlanImage";
 import RegisteredPlan, { FITTED_PLAN_VIEW, MAX_PLAN_ZOOM, type PlanView } from "./RegisteredPlan";
+import { useFloorPlanImage } from "./useFloorPlanModel";
 
 const layers = ["walls", "rooms", "doors", "windows"] as const;
 type Layer = typeof layers[number];
@@ -19,6 +19,7 @@ type Pick =
   | { kind: "wall"; start?: SourcePoint }
   | { kind: "opening"; layer: OpeningLayer; start?: SourcePoint; openingId?: string }
   | { kind: "join"; wallId: string }
+  | { kind: "outline"; layer: "buildingBoundary" | "rooms"; points: SourcePoint[] }
   | { kind: "move" | "insert"; index: number }
   | { kind: "scale"; first?: SourcePoint };
 type Wall = GeometryDocument["walls"][number];
@@ -57,11 +58,14 @@ function wallView(wall: Wall, source: GeometryDocument["source"], zoom: number):
 }
 
 export default function FloorPlanGeometryEditor({
-  imageUrl, geometry, busy, onChange, onVerification, undo, redo, repairIssues, repairTarget, repairDisabled, repairBaseline,
+  imageUrl, geometry, busy, manual = false, originalImage = manual,
+  onChange, onVerification, undo, redo, repairIssues, repairTarget, repairDisabled, repairBaseline,
 }: {
   imageUrl: string;
   geometry: GeometryDocument;
   busy: boolean;
+  manual?: boolean;
+  originalImage?: boolean;
   onChange: (geometry: GeometryDocument) => void;
   onVerification: (verified: boolean) => void;
   undo?: () => void;
@@ -71,7 +75,8 @@ export default function FloorPlanGeometryEditor({
   repairDisabled?: boolean;
   repairBaseline?: BuildingScene;
 }) {
-  const { resolvedImageUrl, imageLoadError } = useProtectedImageUrl(imageUrl);
+  const { resolvedImageUrl, imageLoadError, verifiedRaster, verificationError } =
+    useFloorPlanImage(imageUrl, originalImage ? geometry.source.sha256 : undefined);
   const [verified, setVerified] = useState(false);
   const [selection, setSelection] = useState<Selection>(() => {
     const index = geometry.walls.findIndex(({ id }) => id === repairTarget?.wallId);
@@ -164,7 +169,7 @@ export default function FloorPlanGeometryEditor({
   }
 
   function change(next: GeometryDocument) {
-    const issue = geometryEditIssue(geometry, next);
+    const issue = geometryEditIssue(geometry, next, manual);
     if (issue) {
       setProblem(issue);
       return false;
@@ -285,10 +290,30 @@ export default function FloorPlanGeometryEditor({
     setPick(undefined);
   }
 
+  function finishOutline(outline: Extract<Pick, { kind: "outline" }>) {
+    if (!isSimpleSourcePolygon(outline.points)) {
+      setProblem("The outline must enclose an area and its edges must not cross or overlap.");
+      return;
+    }
+    const surface = { polygon: outline.points, uncertain: true, manualReview: true };
+    const saved = outline.layer === "buildingBoundary"
+      ? change({ ...geometry, buildingBoundary: surface })
+      : change({ ...geometry, rooms: [...rooms, { ...surface, id: crypto.randomUUID() }] });
+    if (saved) {
+      setSelection({ layer: outline.layer, index: outline.layer === "rooms" ? rooms.length : 0 });
+      cancelPick();
+    }
+  }
+
   function place(event: MouseEvent<SVGSVGElement>) {
     if (!pick || disabled || panning || pick.kind === "join") return;
     const point = sourcePoint(event);
     if (!point) return;
+    if (pick.kind === "outline") {
+      if (pick.points.length < 1000) setPick({ ...pick, points: [...pick.points, point] });
+      setProblem("");
+      return;
+    }
     if (pick.kind === "scale") {
       if (!pick.first) {
         setPick({ kind: "scale", first: point });
@@ -442,6 +467,7 @@ export default function FloorPlanGeometryEditor({
     pick?.kind === "opening" ? `Click the ${pick.start ? "second" : "first"} edge of the opening on a wall run or across an existing gap.` :
     pick?.kind === "join" ? join ? "Dashed green shows the joined wall. Confirm to apply." : "Click a compatible wall fragment to preview the join." :
     pick?.kind === "scale" ? `Select the ${pick.first ? "second" : "first"} calibration point.` :
+    pick?.kind === "outline" ? "Click each vertex in order, then select Finish outline." :
     pick ? "Select the new position on the plan." : "";
   const coordinateLabel = (index: number) => surface ? `Vertex ${index + 1}` : index === 0 ? "Start" : "End";
   const radius = Math.max(source.width, source.height) / (175 * zoom);
@@ -513,8 +539,9 @@ export default function FloorPlanGeometryEditor({
       </section>}
       <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(16rem,21rem)]">
         <RegisteredPlan
-          resolvedImageUrl={resolvedImageUrl}
-          imageLoadError={imageLoadError}
+          resolvedImageUrl={originalImage ? null : resolvedImageUrl}
+          imageLoadError={imageLoadError ?? verificationError}
+          verifiedRaster={verifiedRaster}
           source={source}
           onReady={(ready) => { setVerified(ready); onVerification(ready); }}
           viewport={{ view: planView, opacity, panning, canNavigate: () => !drag.current, onViewChange: setPlanView }}
@@ -532,7 +559,15 @@ export default function FloorPlanGeometryEditor({
               onLostPointerCapture={(event) => endWallDrag(event, false)}
               onPointerLeave={() => { setDrawingGuide(undefined); setDrawingPoint(null); }}
             >
-              <polygon points={pointList(buildingBoundary.polygon)} fill="#22d3ee12" {...shapeProps("buildingBoundary", 0, buildingBoundary)} />
+              {buildingBoundary.polygon.length > 0 && <polygon points={pointList(buildingBoundary.polygon)}
+                fill="#22d3ee12" {...shapeProps("buildingBoundary", 0, buildingBoundary)} />}
+              {pick?.kind === "outline" && <>
+                <polyline points={pointList(pick.points)} stroke="#f472b6" strokeWidth="3" fill="none"
+                  vectorEffect="non-scaling-stroke" pointerEvents="none" />
+                {pick.points.map(([x, y], index) => (
+                  <circle key={index} cx={x} cy={y} r={radius} fill="#f472b6" pointerEvents="none" />
+                ))}
+              </>}
               {rooms.map((room, index) => (
                 <polygon key={index} points={pointList(room.polygon)} fill="#38bdf819" {...shapeProps("rooms", index, room)} />
               ))}
@@ -611,12 +646,20 @@ export default function FloorPlanGeometryEditor({
           <div className="flex flex-wrap gap-2">
             <BmsButton type="button" size="sm" variant="secondary" disabled={walls.length >= 2000 || !!pick}
               onClick={() => begin({ kind: "wall" })}>Add wall</BmsButton>
-            <BmsButton type="button" size="sm" variant="secondary" disabled={doors.length >= 1000 || !!pick}
+            <BmsButton type="button" size="sm" variant="secondary" disabled={!!pick}
+              onClick={() => begin({ kind: "outline", layer: "buildingBoundary", points: [] })}>
+              {buildingBoundary.polygon.length ? "Redraw building boundary" : "Draw building boundary"}
+            </BmsButton>
+            <BmsButton type="button" size="sm" variant="secondary" disabled={!!pick || rooms.length >= 500}
+              onClick={() => begin({ kind: "outline", layer: "rooms", points: [] })}>Add room</BmsButton>
+            <BmsButton type="button" size="sm" variant="secondary" disabled={!walls.length || doors.length >= 1000 || !!pick}
               onClick={() => begin({ kind: "opening", layer: "doors" })}>Add door</BmsButton>
-            <BmsButton type="button" size="sm" variant="secondary" disabled={windows.length >= 1000 || !!pick}
+            <BmsButton type="button" size="sm" variant="secondary" disabled={!walls.length || windows.length >= 1000 || !!pick}
               onClick={() => begin({ kind: "opening", layer: "windows" })}>Add window</BmsButton>
             <BmsButton type="button" size="sm" variant="secondary" disabled={!!pick}
               onClick={() => { setCalibration(undefined); begin({ kind: "scale" }); }}>Pick calibration points</BmsButton>
+            {pick?.kind === "outline" && <BmsButton type="button" size="sm" disabled={pick.points.length < 3}
+              onClick={() => finishOutline(pick)}>Finish outline</BmsButton>}
             {pick && <BmsButton type="button" size="sm" variant="secondary" onClick={() => {
               cancelPick();
               setProblem("");
@@ -661,7 +704,7 @@ export default function FloorPlanGeometryEditor({
               </label>
               <BmsButton type="button" size="sm" variant="secondary" disabled={!!pick || walls.length <= 1}
                 onClick={() => begin({ kind: "join", wallId: selectedWall.id })}>Join with another wall</BmsButton>
-              <BmsButton type="button" size="sm" variant="secondary" disabled={!!pick || wallUsed || walls.length <= 1}
+              <BmsButton type="button" size="sm" variant="secondary" disabled={!!pick || wallUsed || (!manual && walls.length <= 1)}
                 onClick={() => {
                   if (change({ ...geometry, walls: walls.filter((_, index) => index !== selection.index) }))
                     setSelection({ layer: "buildingBoundary", index: 0 });
@@ -670,8 +713,18 @@ export default function FloorPlanGeometryEditor({
               {walls.length <= 1 && <p className="text-slate-300">The draft requires at least one wall.</p>}
             </>
           )}
+          {selection.layer === "rooms" && surface && <BmsButton type="button" size="sm" variant="secondary"
+            disabled={!!pick || (!manual && rooms.length <= 1)} onClick={() => {
+              if (change({ ...geometry, rooms: rooms.filter((_, index) => index !== selection.index) }))
+                setSelection({ layer: "buildingBoundary", index: 0 });
+            }}>Remove room</BmsButton>}
           {selectedOpening && openingLayer && <BmsButton type="button" size="sm" variant="secondary" disabled={!!pick}
             onClick={() => begin({ kind: "opening", layer: openingLayer, openingId: selectedOpening.id })}>Reposition opening</BmsButton>}
+          {selectedOpening && openingLayer && <BmsButton type="button" size="sm" variant="secondary" disabled={!!pick}
+            onClick={() => {
+              if (change({ ...geometry, [openingLayer]: geometry[openingLayer].filter(({ id }) => id !== selectedOpening.id) }))
+                setSelection({ layer: "buildingBoundary", index: 0 });
+            }}>Remove opening</BmsButton>}
           {selectedOpening && selectedOpening.wallRefs.map((wallId, index) => (
             <label key={index} className={labelClass}>
               {index === 0 ? "Start wall" : "End wall"}
@@ -723,7 +776,7 @@ export default function FloorPlanGeometryEditor({
               </div>
             ))}
           </div>
-          <FloorPlanModelReviewPanel geometry={geometry} selected={selected}
+          {!manual && <FloorPlanModelReviewPanel geometry={geometry} selected={selected}
             onConfirmElement={() => {
               if (selected) {
                 const id = selection.layer === "buildingBoundary" ? undefined : geometry[selection.layer][selection.index]?.id;
@@ -734,7 +787,7 @@ export default function FloorPlanGeometryEditor({
             onSelect={setReviewSelection} onConfirmSelection={() => {
               confirmElements(reviewSelection);
               setReviewSelection(new Set());
-            }} />
+            }} />}
         </fieldset>
       </div>
     </section>

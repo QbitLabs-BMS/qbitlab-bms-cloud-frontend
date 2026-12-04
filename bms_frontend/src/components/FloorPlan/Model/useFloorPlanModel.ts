@@ -1,15 +1,21 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import type { FloorPlanModelScope, GenerationStatus } from "@/api/floorPlanModel";
+import type { floorPlanModelApi, FloorPlanModelScope, GenerationStatus, RegisteredFloorPlanSource } from "@/api/floorPlanModel";
+import { useProtectedImageUrl } from "@/hooks/useProtectedImageUrl";
 import { onSessionLoss } from "@/keycloak";
 import { InvalidModelGeometryError, type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
+import { originalSourceRaster } from "./sourcePlanImage";
 
 export type ModelAudience = "admin" | "published";
+export type SourceRegistration = "loading" | "verified" | "missing" | "unavailable";
 
 // Each reader validates its response before supplying data to the view.
 export type FloorPlanModelReader = {
   requestGeneration(scope: FloorPlanModelScope, signal: AbortSignal): Promise<GenerationStatus>;
   getStatus(scope: FloorPlanModelScope, signal: AbortSignal): Promise<GenerationStatus>;
+  getSource?: typeof floorPlanModelApi.getSource;
+  regenerate?: typeof floorPlanModelApi.regenerate;
+  createManualDraft?: typeof floorPlanModelApi.createManualDraft;
   getDraft(scope: FloorPlanModelScope, signal: AbortSignal, sourceRevision: number): Promise<FloorPlanDraft>;
   correctDraft?(scope: FloorPlanModelScope, signal: AbortSignal, base: FloorPlanDraft, geometry: GeometryDocument): Promise<FloorPlanDraft>;
   publishDraft?(scope: FloorPlanModelScope, signal: AbortSignal, draft: FloorPlanDraft): Promise<FloorPlanDraft>;
@@ -33,8 +39,36 @@ type ModelState = ModelRevisions & {
 };
 
 const POLL_INTERVAL_MS = 2_000;
-const POLL_TIMEOUT_MS = 120_000;
 const REQUEST_TIMEOUT_MS = 12_000;
+
+export function useFloorPlanImage(imageUrl: string, originalSha256?: string) {
+  const image = useProtectedImageUrl(imageUrl);
+  const { resolvedImageUrl } = image;
+  const [original, setOriginal] = useState<{ url: string; sha256: string; raster?: Blob; error?: string }>();
+
+  useEffect(() => {
+    if (!originalSha256 || !resolvedImageUrl) return;
+    const controller = new AbortController();
+    const unsubscribe = onSessionLoss(() => controller.abort());
+    void (async () => {
+      try {
+        const response = await fetch(resolvedImageUrl, { signal: controller.signal });
+        if (!response.ok) throw new Error("Could not load the original floor plan image.");
+        const raster = await originalSourceRaster(await response.blob(), originalSha256);
+        if (!controller.signal.aborted) setOriginal({ url: resolvedImageUrl, sha256: originalSha256, raster });
+      } catch (error) {
+        if (!controller.signal.aborted) setOriginal({
+          url: resolvedImageUrl, sha256: originalSha256,
+          error: error instanceof Error ? error.message : "Could not verify the original floor plan image.",
+        });
+      }
+    })();
+    return () => { controller.abort(); unsubscribe(); };
+  }, [originalSha256, resolvedImageUrl]);
+
+  const verified = original?.url === resolvedImageUrl && original.sha256 === originalSha256 ? original : undefined;
+  return { ...image, verifiedRaster: verified?.raster, verificationError: verified?.error ?? null };
+}
 
 export function errorStatus(error: unknown) {
   if (typeof error === "object" && error !== null && "status" in error) return error.status;
@@ -96,39 +130,57 @@ export function useFloorPlanModel(
   audience: ModelAudience,
   reader: FloorPlanModelReader,
 ) {
-  const [command, setCommand] = useState({ action: "read", count: 0 });
+  const [command, setCommand] = useState<{ action: string; count: number; initialStatus?: GenerationStatus }>({ action: "read", count: 0 });
   const [result, setResult] = useState<{ count: number; model: ModelState }>();
+  const [registration, setRegistration] = useState<{
+    count: number;
+    state: SourceRegistration;
+    source?: RegisteredFloorPlanSource;
+  }>();
+  const submittedGeneration = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (!reader.getSource) return;
+    const controller = new AbortController();
+    const unsubscribe = onSessionLoss(() => controller.abort());
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
+    const update = (state: SourceRegistration, source?: RegisteredFloorPlanSource) => {
+      if (!controller.signal.aborted) setRegistration({ count: command.count, state, source });
+    };
+    void reader.getSource({ tenantId, siteId, floorPlanId }, signal).then(
+      (source) => update("verified", source),
+      (error: unknown) => update(errorStatus(error) === 404 ? "missing" : "unavailable"),
+    );
+    return () => { controller.abort(); unsubscribe(); };
+  }, [command.count, floorPlanId, reader, siteId, tenantId]);
 
   useEffect(() => {
     const scope = { tenantId, siteId, floorPlanId };
     const controller = new AbortController();
-    const deadline = Date.now() + POLL_TIMEOUT_MS;
+    const unsubscribe = onSessionLoss(() => controller.abort());
     let timer: ReturnType<typeof setTimeout>;
-    let sawActiveJob = command.action === "generate";
+    let sawActiveJob = command.action === "generate" || command.initialStatus !== undefined;
+    let activeStatus: GenerationStatus | undefined;
     const requestSignal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
     const update = (model: ModelState) => {
       if (!controller.signal.aborted) setResult({ count: command.count, model });
     };
 
     async function checkStatus(initialStatus?: GenerationStatus) {
+      if (controller.signal.aborted) return;
+      let checkedStatus: GenerationStatus | undefined;
       try {
         const status = initialStatus ?? await reader.getStatus(scope, requestSignal());
+        checkedStatus = status;
         if (controller.signal.aborted) return;
-        if (status.recognitionEnabled && (status.state === "QUEUED" || status.state === "PROCESSING")) {
+        if (status.state === "QUEUED" || status.state === "PROCESSING") {
           sawActiveJob = true;
-          const timeLeft = deadline - Date.now();
-          if (timeLeft <= 0) {
-            update({
-              status,
-              problem: "Generation is still running. Check the status again in a moment.",
-              canCheckAgain: true,
-            });
-            return;
-          }
+          activeStatus = status;
           update({ status, busy: true });
-          timer = setTimeout(() => void checkStatus(), Math.min(POLL_INTERVAL_MS, timeLeft));
+          timer = setTimeout(() => void checkStatus(), POLL_INTERVAL_MS);
           return;
         }
+        activeStatus = undefined;
 
         if (status.state === "DRAFT" || reader.getPublishedRevision) {
           update({ status, busy: true });
@@ -139,7 +191,14 @@ export function useFloorPlanModel(
 
         update({ status });
       } catch (error) {
-        update(readError(error, audience));
+        if (controller.signal.aborted) return;
+        const failure = readError(error, audience);
+        if (activeStatus && failure.canCheckAgain) {
+          update({ status: activeStatus, busy: true, problem: "Could not refresh generation status. Retrying…" });
+          timer = setTimeout(() => void checkStatus(), POLL_INTERVAL_MS);
+        } else {
+          update({ status: checkedStatus, ...failure });
+        }
       }
     }
 
@@ -152,7 +211,7 @@ export function useFloorPlanModel(
         }
         const initialStatus = command.action === "generate"
           ? await reader.requestGeneration(scope, requestSignal())
-          : undefined;
+          : command.initialStatus;
         if (!controller.signal.aborted) await checkStatus(initialStatus);
       } catch (error) {
         update(readError(error, audience));
@@ -162,20 +221,28 @@ export function useFloorPlanModel(
     void load();
     return () => {
       controller.abort();
+      unsubscribe();
       clearTimeout(timer);
     };
   }, [audience, command, floorPlanId, reader, siteId, tenantId]);
 
   const model = result?.count === command.count ? result.model : { busy: true };
+  const currentRegistration = registration?.count === command.count ? registration : undefined;
+  const source = currentRegistration?.source;
+  const sourceChanged = !!source && !!model.status && model.status.sourceRevision !== source.geometrySource.revision;
   return {
     ...model,
+    source,
+    sourceChanged,
+    sourceRegistration: currentRegistration?.state ?? (reader.getSource ? "loading" : "missing"),
     adoptRevisions: (revisions: ModelRevisions, status = model.status) => setResult({
       count: command.count,
       model: { status, ...revisions },
     }),
-    checkAgain: () => setCommand(({ count }) => ({ action: "read", count: count + 1 })),
+    checkAgain: (initialStatus?: GenerationStatus) => setCommand(({ count }) => ({ action: "read", count: count + 1, initialStatus })),
     generate: () => {
-      if (audience === "admin" && model.status?.canGenerate && !model.busy) {
+      if (audience === "admin" && model.status?.canGenerate && !model.busy && submittedGeneration.current !== command.count) {
+        submittedGeneration.current = command.count;
         setCommand(({ count }) => ({ action: "generate", count: count + 1 }));
       }
     },

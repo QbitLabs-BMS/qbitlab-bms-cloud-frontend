@@ -2,16 +2,18 @@ import { isAlignedPlacement, isStaleWall, type EquipmentLayer } from "@/componen
 import { Box, Map, Pencil } from "lucide-react";
 import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { floorPlanModelApi, isSameDraftRevision, matchesSavedDraft, type FloorPlanModelScope } from "@/api/floorPlanModel";
+import { floorPlanModelApi, isSameDraftRevision, matchesSavedDraft,
+  type FloorPlanModelScope, type RegisteredFloorPlanSource } from "@/api/floorPlanModel";
 import { BmsButton, BmsCard } from "@/components/UI";
 import { onSessionLoss } from "@/keycloak";
 import FloorPlanGeometryEditor from "./FloorPlanGeometryEditor";
-import { buildGeometryScene, changedWallIds, isModelReviewed, PROVISIONAL_OPENING_HEIGHTS,
+import { buildGeometryScene, changedWallIds, emptyManualGeometry, isModelReviewed, manualGeometryIssue, PROVISIONAL_OPENING_HEIGHTS,
   type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
 import { diagnoseGeometry, geometryIssueLabels, type RepairIssue } from "./geometryRepair";
 import type { EquipmentEditing } from "./EquipmentPlacementEditor";
 import {
-  errorStatus, readModelRevisions, useDraftCorrections, useFloorPlanModel, type FloorPlanModelReader, type ModelAudience,
+  errorStatus, readModelRevisions, useDraftCorrections, useFloorPlanModel,
+  type FloorPlanModelReader, type ModelAudience, type SourceRegistration,
 } from "./useFloorPlanModel";
 
 const BuildingModelViewer = lazy(() => import("./BuildingModelViewer"));
@@ -43,7 +45,8 @@ type Props = {
   scope: FloorPlanModelScope;
   audience: ModelAudience;
   reader?: FloorPlanModelReader;
-  children: ReactNode | ((source: BuildingScene["source"], published?: FloorPlanDraft) => ReactNode);
+  children: ReactNode | ((source: BuildingScene["source"], published: FloorPlanDraft | undefined,
+    imageUrl: string | undefined, registration: SourceRegistration) => ReactNode);
   imageUrl?: string;
   equipment?: EquipmentLayer;
   equipmentPreview?: EquipmentLayer & { drafts: EquipmentLayer["placements"] };
@@ -64,8 +67,13 @@ export default function FloorPlanModelPanel(props: Props) {
   return <ScopedModelPanel key={JSON.stringify([props.audience, tenantId, siteId, floorPlanId])} {...props} />;
 }
 
-type ModelView = "plan" | "model" | "published" | "editor" | "latest";
+type ModelView = "plan" | "model" | "published" | "editor" | "latest" | "manual";
 type GeometryHistory = { base: FloorPlanDraft; past: GeometryDocument[]; future: GeometryDocument[] };
+
+function sourceKey(source: RegisteredFloorPlanSource) {
+  const { revision, sha256, width, height } = source.geometrySource;
+  return JSON.stringify([source.originalFileUrl, revision, sha256.toLowerCase(), width, height]);
+}
 
 function validationMessage(error: unknown) {
   if (errorStatus(error) === 422) {
@@ -122,12 +130,17 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const [publicationConflict, setPublicationConflict] = useState(false);
   const [checkedLatest, setCheckedLatest] = useState(false);
   const [history, setHistory] = useState<GeometryHistory>();
+  const [manual, setManual] = useState<{ source: RegisteredFloorPlanSource; geometry: GeometryDocument; conflict?: boolean }>();
   const [latest, setLatest] = useState<{
     revisions: Awaited<ReturnType<typeof readModelRevisions>>;
     status: Awaited<ReturnType<FloorPlanModelReader["getStatus"]>>;
   }>();
   const pending = useRef<AbortController | null>(null);
   const model = useFloorPlanModel(scope, audience, reader);
+  const registered = model.sourceChanged ? undefined : model.source;
+  const registeredKey = registered && sourceKey(registered);
+  const originalImageUrl = registered?.originalFileUrl ?? imageUrl;
+  const manualSourceKey = manual && sourceKey(manual.source);
   const currentBase = model.draft ?? model.published;
   const base = working?.base ?? currentBase;
   const activeHistory = base && history && isSameDraftRevision(base, history.base) ? history : undefined;
@@ -138,11 +151,12 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const latestSourceChanged = newestBase && base && (newestBase.sourceRevision !== base.sourceRevision ||
     newestBase.sourceSha256.toLowerCase() !== base.sourceSha256.toLowerCase());
   const hasConflict = conflict || !!differentBase ||
-    !!(working && model.status && working.base.sourceRevision !== model.status.sourceRevision);
+    !!(working && model.status && working.base.sourceRevision !== model.status.sourceRevision) ||
+    !!(working && registered && working.base.sourceSha256.toLowerCase() !== registered.geometrySource.sha256.toLowerCase());
   const source = base?.geometry.source;
-  const sourceKey = source ? JSON.stringify([imageUrl, source.revision, source.sha256, source.width, source.height, editorCycle]) : undefined;
-  const verified = !!sourceKey && verifiedSource === sourceKey;
-  const canEdit = audience === "admin" && !!base && !base.geometryReadOnly && !!imageUrl && !!reader.correctDraft;
+  const editorSourceKey = source ? JSON.stringify([originalImageUrl, source.revision, source.sha256, source.width, source.height, editorCycle]) : undefined;
+  const verified = !!editorSourceKey && verifiedSource === editorSourceKey;
+  const canEdit = audience === "admin" && !!base && !base.geometryReadOnly && !!originalImageUrl && !!reader.correctDraft;
   const workingScene = useMemo(() => {
     if (!working) return undefined;
     try {
@@ -166,7 +180,17 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const editorIssues = useMemo(() => diagnoseGeometry(editorGeometry, editorScene, mountedWallIds), [editorGeometry, editorScene, mountedWallIds]);
   const visibleIssues = useMemo(() => visibleGeometry === editorGeometry && scene === editorScene ? editorIssues :
     diagnoseGeometry(visibleGeometry, scene, mountedWallIds), [visibleGeometry, scene, editorGeometry, editorScene, editorIssues, mountedWallIds]);
-  const planSource = (currentBase?.scene ?? model.scene)?.source;
+  const planSource = registered?.geometrySource ?? (!reader.getSource ? (currentBase?.scene ?? model.scene)?.source : undefined);
+  const registration = model.sourceChanged ? "unavailable" : model.sourceRegistration;
+  const registeredAndIdle = audience === "admin" && !!registered && !!model.status && !model.busy &&
+    !model.problem && !model.draftProblem && !saving;
+  const canRegenerate = registeredAndIdle && !!reader.regenerate && !!model.status?.recognitionEnabled &&
+    (model.status.state === "FAILED" || model.status.state === "UNSUITABLE") && !manual;
+  const canStartManual = registeredAndIdle && !!reader.createManualDraft && !currentBase && !working &&
+    model.status?.state !== "QUEUED" && model.status?.state !== "PROCESSING" && model.status?.state !== "DRAFT";
+  const showManual = audience === "admin" && view === "manual" && !!manual;
+  const manualBlocked = !!manual && (manual.conflict || manualSourceKey !== registeredKey || !canStartManual);
+  const manualIssue = useMemo(() => manual && manualGeometryIssue(manual.geometry), [manual]);
   const editing = audience === "admin" && (view === "published" || view === "model" && previewOnPublishedGeometry)
     ? equipmentEditing : undefined;
   const activeEquipmentPreview = audience === "admin" && (view === "model" || editing) ? equipmentPreview : undefined;
@@ -203,6 +227,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
       abort();
       setSaving(false);
       setHistory(undefined);
+      setManual(undefined);
     });
     return () => { abort(); unsubscribe(); };
   }, []);
@@ -246,6 +271,58 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
 
   function requestSignal(controller: AbortController) {
     return AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]);
+  }
+
+  async function regenerate() {
+    if (!canRegenerate || !registered || !reader.regenerate || pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setSaving(true);
+    setSelectedView(null);
+    setSaveMessage("");
+    try {
+      const status = await reader.regenerate(scope, requestSignal(controller), registered);
+      if (!controller.signal.aborted) model.checkAgain(status);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setSaveMessage(errorStatus(error) === 409
+        ? "The source or generation state changed. Refreshing the registered source and generation status."
+        : "Could not confirm regeneration. Refreshing generation status before you can retry.");
+      model.checkAgain();
+    } finally {
+      finishRequest(controller);
+    }
+  }
+
+  async function saveManual() {
+    if (!manual || manualBlocked || manualIssue || verifiedSource !== manualSourceKey || !reader.createManualDraft || pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setSaving(true);
+    setSaveMessage("");
+    try {
+      const draft = await reader.createManualDraft(scope, requestSignal(controller), manual.source, manual.geometry);
+      if (controller.signal.aborted) return;
+      model.adoptRevisions({ draft }, model.status && { ...model.status, state: "DRAFT", canGenerate: false, error: undefined, findings: undefined });
+      setManual(undefined);
+      setSelectedView("model");
+      setSaveMessage("Manual draft saved. Administrator review is required before publication.");
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const status = errorStatus(error);
+      if (status === 409 || status === 404) {
+        setManual({ ...manual, conflict: true });
+        setSaveMessage("The source, generation job, or model revision changed. Review the refreshed state before starting another manual draft.");
+        model.checkAgain();
+      } else if (status === 422 || status === 401 || status === 403) {
+        setSaveMessage(validationMessage(error) ?? "You don’t have permission to save a manual draft.");
+      } else {
+        setSaveMessage("Could not confirm the manual draft save. Checking the current source and model before you can retry.");
+        model.checkAgain();
+      }
+    } finally {
+      finishRequest(controller);
+    }
   }
 
   function confirmSave(saved: NonNullable<typeof model.draft>, server?: NonNullable<typeof latest>) {
@@ -416,7 +493,8 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
               <Pencil size={16} aria-hidden /> Edit geometry
             </BmsButton>
           )}
-          {audience === "admin" && model.status?.canGenerate && (
+          {audience === "admin" && (model.status?.state === "NOT_REQUESTED" && model.status.canGenerate ||
+            !reader.regenerate && model.status?.canGenerate) && !currentBase && !manual && (
             <BmsButton type="button" size="sm" disabled={model.busy || saving} onClick={() => {
               setSelectedView(null);
               model.generate();
@@ -424,8 +502,21 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
               {model.status.state === "NOT_REQUESTED" ? "Generate 3D Model" : "Retry 3D Generation"}
             </BmsButton>
           )}
-          {model.canCheckAgain && (
-            <BmsButton type="button" size="sm" variant="secondary" disabled={saving} onClick={model.checkAgain}>Check again</BmsButton>
+          {canRegenerate && (
+            <BmsButton type="button" size="sm" onClick={() => void regenerate()}>Regenerate 3D Model</BmsButton>
+          )}
+          {canStartManual && registered && !showManual && (
+            <BmsButton type="button" size="sm" onClick={() => {
+              setVerifiedSource(undefined);
+              if (!manual || manual.conflict || manualSourceKey !== registeredKey) {
+                setManual({ source: registered, geometry: emptyManualGeometry(registered.geometrySource) });
+              }
+              setSaveMessage("");
+              setSelectedView("manual");
+            }}>{manual && !manual.conflict && manualSourceKey === registeredKey ? "Resume Manual Model" : "Create Manual Model"}</BmsButton>
+          )}
+          {(model.canCheckAgain || registration === "unavailable") && (
+            <BmsButton type="button" size="sm" variant="secondary" disabled={saving} onClick={() => model.checkAgain()}>Check again</BmsButton>
           )}
           {audience === "admin" && reader.publishDraft && model.draft && (
             <BmsButton type="button" size="sm" disabled={saving || !canPublish} onClick={() => void publish()}>
@@ -441,8 +532,20 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           )}
         </div>
         <div role="status" className="space-y-1 text-sm text-slate-300">
-          {model.status && (model.status.state !== "DRAFT" || model.draft || model.busy) && <p>{statusLabels[model.status.state]}</p>}
+          {model.draft ? <p>{statusLabels.DRAFT}</p> : model.status &&
+            (model.status.state !== "DRAFT" || model.busy) &&
+            (model.status.state !== "NOT_REQUESTED" || !model.published) && <p>{statusLabels[model.status.state]}</p>}
+          {(model.published || model.scene) && <p>Published 3D model available.</p>}
           {model.status?.detail && <p>{model.status.detail}</p>}
+          {model.status?.error && !model.status.findings?.some(({ message }) => message === model.status?.error) &&
+            <p className="text-amber-200">{model.status.error}</p>}
+          {!!model.status?.findings?.length && (
+            <ul aria-label="Recognition findings" className="space-y-1 text-amber-200">
+              {model.status.findings.map(({ code, message, guidance }, index) => (
+                <li key={`${code}-${index}`}><strong>{message}</strong> ({code}). {guidance}</li>
+              ))}
+            </ul>
+          )}
           {model.status?.attempts !== undefined && model.status.attempts > 0 && (
             <p>Generation attempts {model.status.attempts}</p>
           )}
@@ -467,16 +570,34 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
         </div>
       </BmsCard>
 
-      {!(canEdit && view === "editor") && !showModel && (
+      {!(canEdit && view === "editor") && !showModel && !showManual && (
         <div className="space-y-6">
-          {typeof children === "function" ? children(planSource, model.published) : children}
+          {typeof children === "function" ? children(planSource, model.published, originalImageUrl, registration) : children}
         </div>
       )}
-      {canEdit && view === "editor" && (
+      {showManual && (
+        <div className="space-y-3">
+          <FloorPlanGeometryEditor key={manualSourceKey} manual
+            imageUrl={manual.source.originalFileUrl} geometry={manual.geometry} busy={manualBlocked} repairDisabled
+            onChange={(geometry) => setManual({ ...manual, geometry })}
+            onVerification={(ready) => setVerifiedSource(ready ? manualSourceKey : undefined)} />
+          {manualIssue && <p className="text-sm text-slate-300">{manualIssue}</p>}
+          <div className="flex flex-wrap gap-2">
+            <BmsButton type="button" size="sm" disabled={manualBlocked || !!manualIssue || verifiedSource !== manualSourceKey}
+              onClick={() => void saveManual()}>{saving ? "Saving…" : "Save manual draft"}</BmsButton>
+            <BmsButton type="button" size="sm" variant="secondary" disabled={saving} onClick={() => {
+              setManual(undefined);
+              setSelectedView("plan");
+            }}>Discard manual model</BmsButton>
+          </div>
+        </div>
+      )}
+      {canEdit && view === "editor" && originalImageUrl && (
         <div className="space-y-3">
           <FloorPlanGeometryEditor
-            key={sourceKey}
-            imageUrl={imageUrl}
+            key={editorSourceKey}
+            imageUrl={originalImageUrl}
+            originalImage={!!registered}
             geometry={working?.geometry ?? base.geometry}
             busy={saving || saveUnconfirmed}
             repairDisabled={!canRepair}
@@ -484,7 +605,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             repairTarget={repairTarget}
             repairBaseline={editorScene}
             onChange={recordGeometry}
-            onVerification={(ready) => setVerifiedSource(ready ? sourceKey : undefined)}
+            onVerification={(ready) => setVerifiedSource(ready ? editorSourceKey : undefined)}
             undo={activeHistory?.past.length ? () => restoreGeometry("undo") : undefined}
             redo={activeHistory?.future.length ? () => restoreGeometry("redo") : undefined}
           />

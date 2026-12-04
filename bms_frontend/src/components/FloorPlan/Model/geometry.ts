@@ -153,6 +153,34 @@ type GeometryWall = GeometryDocument["walls"][number];
 export type OpeningLayer = "doors" | "windows";
 type ReviewFlags = z.infer<z.ZodObject<typeof flags>>;
 
+export function emptyManualGeometry(source: GeometryDocument["source"]): GeometryDocument {
+  return {
+    schemaVersion: "1.0",
+    source,
+    scale: { calibrated: false, metersPerPixel: null },
+    wallHeightMeters: 3,
+    buildingBoundary: { polygon: [], uncertain: true, manualReview: true },
+    suitability: { classification: "architectural_candidate", uncertain: true, manualReview: true },
+    walls: [],
+    rooms: [],
+    doors: [],
+    windows: [],
+    reviewConfirmed: false,
+  };
+}
+
+export function manualGeometryIssue(geometry: GeometryDocument) {
+  if (!geometry.buildingBoundary.polygon.length || !geometry.walls.length || !geometry.rooms.length) {
+    return "Draw a building boundary, at least one wall, and at least one room to save the draft.";
+  }
+  try {
+    buildGeometryScene(geometry);
+  } catch {
+    return "Correct invalid geometry before saving the manual draft.";
+  }
+  if (JSON.stringify(geometry).length > 2_000_000) return "The geometry exceeds the server size limit.";
+}
+
 export function elementNeedsReview({ uncertain, manualReview }: ReviewFlags) {
   return uncertain !== false || manualReview !== false;
 }
@@ -388,11 +416,13 @@ function cutsOpening(wall: Segment, opening: Segment) {
     Math.min(length, Math.max(start.along, end.along)) - Math.max(0, Math.min(start.along, end.along)) > 1;
 }
 
-export function geometryEditIssue(previous: GeometryDocument, next: GeometryDocument) {
+export function geometryEditIssue(previous: GeometryDocument, next: GeometryDocument, allowEmptyWalls = false) {
   const changed = changedWallIds(previous, next);
   const walls = new Map(next.walls.map((wall) => [wall.id, wall]));
   const oldWalls = new Map(previous.walls.map((wall) => [wall.id, wall]));
-  if (!walls.size || walls.size > 2000 || walls.size !== next.walls.length) return "Keep between 1 and 2,000 uniquely identified walls.";
+  if (walls.size > 2000 || walls.size !== next.walls.length || (!allowEmptyWalls && !walls.size)) {
+    return "Keep between 1 and 2,000 uniquely identified walls.";
+  }
   const inside = ([x, y]: SourcePoint) => x >= 0 && y >= 0 && x <= next.source.width && y <= next.source.height;
   const changedWalls = next.walls.filter((wall) => changed.has(wall.id));
   for (const wall of changedWalls) {

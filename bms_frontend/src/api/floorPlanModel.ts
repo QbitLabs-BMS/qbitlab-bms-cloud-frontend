@@ -8,6 +8,7 @@ import {
   type FloorPlanDraft,
   type GeometryDocument,
 } from "@/components/FloorPlan/Model/geometry";
+import { BACKEND_URL } from "@/utils/config";
 import { api } from "./http";
 
 export type FloorPlanModelScope = {
@@ -18,13 +19,45 @@ export type FloorPlanModelScope = {
 
 const uuid = z.guid();
 const revision = z.int().positive();
+const sha256 = z.string().regex(/^[a-f0-9]{64}$/i);
+const dimension = z.int().min(1).max(5000);
+const sourceSchema = z.object({
+  floorPlanId: uuid,
+  sourceRevision: revision,
+  sha256,
+  width: dimension,
+  height: dimension,
+  coordinateFrame: z.object({
+    origin: z.literal("top-left"),
+    positiveX: z.literal("right"),
+    positiveY: z.literal("down"),
+    unit: z.literal("source-pixel"),
+  }),
+  originalFileUrl: z.string(),
+  parentDrawingId: uuid.nullable(),
+  parentSourceRevision: revision.nullable(),
+  parentSourceSha256: sha256.nullable(),
+  crop: z.object({
+    x: z.int().nonnegative(),
+    y: z.int().nonnegative(),
+    width: dimension,
+    height: dimension,
+  }).nullable(),
+});
+export type RegisteredFloorPlanSource = Omit<z.infer<typeof sourceSchema>,
+  "floorPlanId" | "sourceRevision" | "sha256" | "width" | "height" | "coordinateFrame"> & {
+  geometrySource: GeometryDocument["source"];
+};
+
+const findingSchema = z.object({ code: z.string(), message: z.string(), guidance: z.string() });
 const generationSchema = z.object({
   floorPlanId: uuid,
   sourceRevision: revision,
   recognitionEnabled: z.boolean(),
   state: z.enum(["NOT_REQUESTED", "QUEUED", "PROCESSING", "DRAFT", "UNSUITABLE", "FAILED"]),
   attempts: z.int().nonnegative().optional(),
-  error: z.unknown().optional(),
+  error: z.string().nullish(),
+  findings: z.array(findingSchema).optional(),
   jobSourceRevision: revision.optional(),
 });
 
@@ -35,6 +68,8 @@ export type GenerationStatus = {
   attempts?: number;
   canGenerate: boolean;
   detail?: string;
+  error?: string;
+  findings?: z.infer<typeof findingSchema>[];
 };
 
 function modelBase({ tenantId, siteId, floorPlanId }: FloorPlanModelScope) {
@@ -74,13 +109,7 @@ export function matchesSavedDraft(saved: FloorPlanDraft, base: FloorPlanDraft, g
     orderedGeometry(saved.geometry) === orderedGeometry(geometry);
 }
 
-async function readGeneration(scope: FloorPlanModelScope, signal: AbortSignal, request = false): Promise<GenerationStatus> {
-  const base = modelBase(scope);
-  const payload = await api<unknown>(request ? `${base}/generations` : `${base}/status`, {
-    method: request ? "POST" : "GET",
-    signal,
-    handle403Redirect: false,
-  });
+function decodeGeneration(scope: FloorPlanModelScope, payload: unknown): GenerationStatus {
   const status = generationSchema.parse(payload);
   if (status.floorPlanId.toLowerCase() !== scope.floorPlanId.toLowerCase() ||
       (status.jobSourceRevision !== undefined && status.jobSourceRevision !== status.sourceRevision)) {
@@ -94,15 +123,61 @@ async function readGeneration(scope: FloorPlanModelScope, signal: AbortSignal, r
     attempts: status.attempts,
     canGenerate: status.recognitionEnabled && (status.state === "NOT_REQUESTED" || status.state === "FAILED"),
     detail: status.recognitionEnabled ? undefined : "Automatic 3D recognition is disabled.",
+    error: status.error ?? undefined,
+    findings: status.findings,
   };
 }
 
+function sourceExpectation({ geometrySource }: RegisteredFloorPlanSource) {
+  return { expectedSourceRevision: geometrySource.revision, expectedSourceSha256: geometrySource.sha256 };
+}
+
 export const floorPlanModelApi = {
-  requestGeneration(scope: FloorPlanModelScope, signal: AbortSignal) {
-    return readGeneration(scope, signal, true);
+  async getSource(scope: FloorPlanModelScope, signal: AbortSignal): Promise<RegisteredFloorPlanSource> {
+    const base = modelBase(scope);
+    const payload = await api<unknown>(`${base}/source`, { signal, handle403Redirect: false });
+    const { floorPlanId, sourceRevision, sha256, width, height, coordinateFrame, originalFileUrl, ...provenance } =
+      sourceSchema.parse(payload);
+    const expectedPath = `${base.slice(0, -"/model".length)}/original-file`;
+    if (floorPlanId.toLowerCase() !== scope.floorPlanId.toLowerCase() ||
+        originalFileUrl.toLowerCase() !== expectedPath.toLowerCase()) {
+      throw new Error("Registered source is for a different floor plan");
+    }
+    return {
+      ...provenance,
+      originalFileUrl: `${BACKEND_URL}${originalFileUrl}`,
+      geometrySource: { revision: sourceRevision, sha256, width, height, coordinateFrame },
+    };
   },
-  getStatus(scope: FloorPlanModelScope, signal: AbortSignal) {
-    return readGeneration(scope, signal);
+  async requestGeneration(scope: FloorPlanModelScope, signal: AbortSignal) {
+    return decodeGeneration(scope, await api<unknown>(`${modelBase(scope)}/generations`, {
+      method: "POST", signal, handle403Redirect: false,
+    }));
+  },
+  async regenerate(scope: FloorPlanModelScope, signal: AbortSignal, source: RegisteredFloorPlanSource) {
+    return decodeGeneration(scope, await api<unknown>(`${modelBase(scope)}/generations/regenerate`, {
+      method: "POST", body: JSON.stringify(sourceExpectation(source)), signal, handle403Redirect: false,
+    }));
+  },
+  async getStatus(scope: FloorPlanModelScope, signal: AbortSignal) {
+    return decodeGeneration(scope, await api<unknown>(`${modelBase(scope)}/status`, {
+      signal, handle403Redirect: false,
+    }));
+  },
+  async createManualDraft(scope: FloorPlanModelScope, signal: AbortSignal, source: RegisteredFloorPlanSource, geometry: GeometryDocument) {
+    // With no current model, request the first revision. Any intervening or historical revision causes a conflict.
+    const payload = await api<unknown>(`${modelBase(scope)}/drafts/manual`, {
+      method: "POST",
+      body: JSON.stringify({ ...sourceExpectation(source), expectedLatestRevisionNo: 0, geometry }),
+      signal,
+      handle403Redirect: false,
+    });
+    const draft = decodeFloorPlanDraft(payload, source.geometrySource.revision);
+    if (draft.revisionNo !== 1 || draft.sourceSha256.toLowerCase() !== source.geometrySource.sha256.toLowerCase() ||
+        orderedGeometry(draft.geometry) !== orderedGeometry(geometry)) {
+      throw new InvalidModelGeometryError("The server returned an unexpected manual draft.");
+    }
+    return draft;
   },
   async getDraft(scope: FloorPlanModelScope, signal: AbortSignal, sourceRevision: number) {
     const payload = await api<unknown>(`${modelBase(scope)}/draft`, { signal, handle403Redirect: false });
