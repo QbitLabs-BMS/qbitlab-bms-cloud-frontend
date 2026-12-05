@@ -1,7 +1,7 @@
 import { BufferGeometry, Float32BufferAttribute, Mesh, MeshBasicMaterial, Raycaster, Vector3 } from "three";
 import { describe, expect, it } from "vitest";
 
-import { buildGeometryScene, buildScene, calibrateScale, decodeBuildingModel, decodeFloorPlanDraft,
+import { alignedOpeningOptions, buildGeometryScene, buildScene, calibrateScale, decodeBuildingModel, decodeFloorPlanDraft,
   disconnectedWallEndpoints, geometryEditIssue, isModelReviewed, isSimpleSourcePolygon, joinGeometryWalls,
   moveGeometryWall, openingAnchors, placeGeometryOpening, proposeGeometryOpening, reopenGeometryReview, snapWallPoint, sourceToWorld,
   unresolvedElementCount, type BuildingPlan, type GeometryDocument, type OpeningPlacementMode, type PlanPoint, type SourcePoint } from "./geometry";
@@ -314,6 +314,43 @@ const anchor = (wallId: string, point: SourcePoint) => ({ wallId, point });
 function openingDocument(walls = gapWalls): GeometryDocument {
   return { ...decodeFloorPlanDraft(envelope).geometry, walls, doors: [], windows: [] };
 }
+
+it("finds the supplied kitchen facing endpoints and reports the exact validation error if blocked", () => {
+  const first = "wall-candidate-004", second = "wall-candidate-005";
+  const base = openingDocument([
+    { id: first, start: [91, 508.9], end: [146.5, 508.9], thicknessPx: 6.7 },
+    { id: second, start: [189, 505.6], end: [298.7, 505.6], thicknessPx: 4.8 },
+  ]);
+  base.source = { ...base.source, width: 329, height: 711 };
+  const result = alignedOpeningOptions(base, "doors", first, second, "kitchen");
+  expect(result.options).toHaveLength(1);
+  expect(result.options?.[0].opening).toMatchObject({
+    id: "kitchen", placementMode: "ALIGNED_GAP", wallRefs: [first, second],
+    start: [146.5, 508.9], end: [189, 505.6],
+  });
+  expect(result.options?.[0].next.walls).toBe(base.walls);
+  expect(base.doors).toEqual([]);
+  const blocked: GeometryDocument = { ...base, walls: [...base.walls,
+    { id: "blocker", start: [165, 491], end: [165, 520], thicknessPx: 4 }] };
+  const direct = placeGeometryOpening(blocked, "doors", "ALIGNED_GAP",
+    anchor(first, [146.5, 508.9]), anchor(second, [189, 505.6]), "kitchen");
+  expect(direct.issue).toContain("Opening is obstructed by wall blocker.");
+  expect(alignedOpeningOptions(blocked, "doors", first, second, "kitchen")).toEqual({ issue: direct.issue });
+});
+
+it("returns all backend-valid endpoint pairs for short supporting walls", () => {
+  const base = openingDocument([
+    { id: "left", start: [10, 30], end: [14, 30], thicknessPx: 2 },
+    { id: "right", start: [19, 30], end: [23, 30], thicknessPx: 2 },
+  ]);
+  const existing = placeGeometryOpening(base, "windows", "WALL_CUT",
+    anchor("left", [11, 30]), anchor("left", [13, 30]), "window").next!;
+  const { options } = alignedOpeningOptions(existing, "windows", "left", "right", "window", true);
+  expect(options?.map(({ opening }) => [opening.start[0], opening.end[0]])).toEqual([
+    [14, 19], [10, 19], [14, 23], [10, 23],
+  ]);
+  expect(options?.every(({ next }) => next.windows.length === 1 && next.windows[0].id === "window")).toBe(true);
+});
 
 it.each([
   { thicknessPx: 10, end: [95, 30] as SourcePoint },

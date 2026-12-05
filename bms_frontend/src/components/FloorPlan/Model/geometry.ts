@@ -711,9 +711,11 @@ export function openingAnchors(walls: readonly GeometryWall[], point: SourcePoin
   }).sort((a, b) => a.distance - b.distance);
 }
 
+type PlacedOpening = { next: GeometryDocument; opening: GeometryOpening; issue?: never };
+
 export function placeGeometryOpening(geometry: GeometryDocument, layer: OpeningLayer, placementMode: OpeningPlacementMode,
   first: OpeningAnchor, second: OpeningAnchor, openingId: string, replace = false, removeWallId?: string,
-): { next: GeometryDocument; opening: GeometryOpening; issue?: never } |
+): PlacedOpening |
    { issue: string; next?: never; opening?: never } {
   const existing = geometry[layer].find((opening) => opening.id === openingId);
   if (replace && !existing) return { issue: "The opening to reassign no longer exists." };
@@ -734,6 +736,21 @@ export function placeGeometryOpening(geometry: GeometryDocument, layer: OpeningL
   };
   const issue = geometryEditIssue(geometry, next);
   return issue ? { issue } : { next, opening };
+}
+
+export function alignedOpeningOptions(geometry: GeometryDocument, layer: OpeningLayer, firstWallId: string,
+  secondWallId: string, openingId: string, replace = false, removeWallId?: string,
+): { options: PlacedOpening[]; issue?: never } | { issue: string; options?: never } {
+  const first = geometry.walls.find(({ id }) => id === firstWallId);
+  const second = geometry.walls.find(({ id }) => id === secondWallId);
+  if (!first || !second || first === second) return { issue: "Select the required distinct supporting walls." };
+  const pairs = [first.start, first.end].flatMap((start) => [second.start, second.end].map((end) =>
+    ({ start, end, distance: sourceDistance(start, end) }))).sort((a, b) => a.distance - b.distance);
+  const evaluated = pairs.map(({ start, end }) => placeGeometryOpening(geometry, layer, "ALIGNED_GAP",
+    { point: start, wallId: firstWallId }, { point: end, wallId: secondWallId }, openingId, replace, removeWallId));
+  const options = evaluated.filter((result): result is PlacedOpening => !!result.next);
+  // If every pair fails, report the validator's reason for the closest endpoints.
+  return options.length ? { options } : { issue: evaluated[0].issue! };
 }
 
 export function proposeGeometryOpening(geometry: GeometryDocument, layer: OpeningLayer, mode: OpeningPlacementMode,

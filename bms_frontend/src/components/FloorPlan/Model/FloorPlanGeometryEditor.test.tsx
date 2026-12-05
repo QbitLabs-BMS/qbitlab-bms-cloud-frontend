@@ -68,6 +68,11 @@ function select(layer: string, id: string | null = null) {
   fireEvent.change(screen.getByLabelText("Editing target"), { target: { value: JSON.stringify([layer, id]) } });
 }
 
+function selectAlignedWalls(first: string, second: string) {
+  fireEvent.change(screen.getByLabelText("First wall"), { target: { value: first } });
+  fireEvent.change(screen.getByLabelText("Second wall"), { target: { value: second } });
+}
+
 beforeEach(() => {
   verifyRaster.mockResolvedValue(new Blob());
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => ({ text: async () => "wrapper" }) }));
@@ -705,4 +710,67 @@ it("previews coordinated wall and opening changes and rejects an invalid subsequ
   expect(screen.getByRole("alert")).toHaveTextContent(/Aligned gap requires/);
   expect(screen.queryByRole("button", { name: "Confirm wall move" })).toBeNull();
   expect(changed).toHaveBeenCalledTimes(1);
+});
+
+it("previews the supplied kitchen gap from the two wall selections and requires confirmation", async () => {
+  const walls: GeometryDocument["walls"] = [
+    { id: "wall-candidate-004", start: [91, 508.9], end: [146.5, 508.9], thicknessPx: 6.7 },
+    { id: "wall-candidate-005", start: [189, 505.6], end: [298.7, 505.6], thicknessPx: 4.8 },
+  ];
+  const { changed, current } = open({
+    ...geometry, walls, doors: [], windows: [], source: { ...geometry.source, width: 329, height: 711 },
+  });
+  await loadPlan(329, 711);
+  fireEvent.click(button("Expand editor"));
+  fireEvent.click(button("Zoom in"));
+  fireEvent.click(button("Add door"));
+  selectAlignedWalls(walls[0].id, walls[1].id);
+  expect(screen.getByLabelText("Snapped first edge")).toHaveAttribute("cx", "146.5");
+  expect(screen.getByLabelText("Snapped second edge")).toHaveAttribute("cy", "505.6");
+  expect(changed).not.toHaveBeenCalled();
+
+  fireEvent.click(button("Pick endpoints on plan"));
+  expect(screen.queryByLabelText("Snapped opening preview")).toBeNull();
+  planClick([146.5, 508.9]);
+  planClick([189, 505.6]);
+  expect(screen.getByLabelText("Snapped opening preview")).toBeVisible();
+  fireEvent.click(button("Use selected wall endpoints"));
+  expect(screen.getByLabelText("Snapped opening preview")).toBeVisible();
+  fireEvent.click(button("Confirm opening placement"));
+  expect(changed).toHaveBeenCalledTimes(1);
+  expect(current()?.doors[0]).toMatchObject({ placementMode: "ALIGNED_GAP",
+    wallRefs: walls.map(({ id }) => id), start: [146.5, 508.9], end: [189, 505.6] });
+  expect(current()?.walls).toEqual(walls);
+});
+
+it("offers each valid pair for short supports and blocks confirmation until one is chosen", async () => {
+  const { changed } = open({ ...geometry, doors: [], windows: [], walls: [
+    { id: "left", start: [10, 30], end: [14, 30], thicknessPx: 2 },
+    { id: "right", start: [19, 30], end: [23, 30], thicknessPx: 2 },
+  ] });
+  await loadPlan();
+  fireEvent.click(button("Add window"));
+  selectAlignedWalls("left", "right");
+  const pair = screen.getByLabelText("Endpoint pair");
+  expect(screen.queryByRole("button", { name: "Confirm opening placement" })).toBeNull();
+  expect(pair.querySelectorAll("option")).toHaveLength(5);
+  fireEvent.change(pair, { target: { value: "10,30 23,30" } });
+  expect(screen.getByLabelText("Snapped first edge")).toHaveAttribute("cx", "10");
+  expect(screen.getByLabelText("Snapped second edge")).toHaveAttribute("cx", "23");
+  fireEvent.click(button("Cancel point selection"));
+  expect(changed).not.toHaveBeenCalled();
+});
+
+it("shows the validator's obstruction message and keeps manual picking available", async () => {
+  const { changed } = open({ ...geometry, doors: [], windows: [], walls: [...geometry.walls,
+    { id: "blocker", start: [40, 5], end: [40, 15], thicknessPx: 4 },
+  ] });
+  await loadPlan();
+  fireEvent.click(button("Add door"));
+  selectAlignedWalls("left", "right");
+  expect(screen.getByRole("alert")).toHaveTextContent("Opening is obstructed by wall blocker.");
+  expect(screen.queryByRole("button", { name: "Confirm opening placement" })).toBeNull();
+  fireEvent.click(button("Pick endpoints on plan"));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(changed).not.toHaveBeenCalled();
 });

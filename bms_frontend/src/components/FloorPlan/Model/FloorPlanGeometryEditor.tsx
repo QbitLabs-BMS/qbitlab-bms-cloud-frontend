@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Mo
 
 import { BmsButton } from "@/components/UI";
 import {
-  calibrateScale, disconnectedWallEndpoints, elementNeedsReview, geometryEditIssue, isSimpleSourcePolygon,
+  alignedOpeningOptions, calibrateScale, disconnectedWallEndpoints, elementNeedsReview, geometryEditIssue, isSimpleSourcePolygon,
   joinGeometryWalls, moveGeometryWall, openingAnchors, openingPlacementModes, proposeGeometryOpening,
   reopenGeometryReview, snapWallPoint, sourceDistance,
   type BuildingScene, type GeometryDocument, type OpeningLayer, type OpeningPlacementMode, type SnapGuide, type SourcePoint,
@@ -24,10 +24,13 @@ type OpeningPick = {
   layer: OpeningLayer;
   mode: OpeningPlacementMode;
   start?: ReturnType<typeof openingAnchors>;
-  openingId?: string;
+  id: string;
+  reassign?: boolean;
   startWall?: string;
   endWall?: string;
   removeWallId?: string;
+  manualEndpoints?: boolean;
+  endpointPair?: string;
   proposal?: OpeningProposal;
 };
 const placementLabels: Record<OpeningPlacementMode, string> = {
@@ -67,6 +70,10 @@ function elementKey(layer: Selection["layer"], id?: string) {
 
 function pointList(points: SourcePoint[]) {
   return points.map(([x, y]) => `${x},${y}`).join(" ");
+}
+
+function endpointPairKey({ start, end }: GeometryDocument["doors"][number]) {
+  return pointList([start, end]);
 }
 
 function wallView(wall: Wall, source: GeometryDocument["source"], zoom: number): PlanView {
@@ -160,6 +167,10 @@ export default function FloorPlanGeometryEditor({
   const [join, setJoin] = useState<ReturnType<typeof joinGeometryWalls>>();
   const { source, walls, doors, windows, rooms, buildingBoundary, scale, wallHeightMeters } = geometry;
   const disabled = busy || !verified;
+  const alignedChoices = useMemo(() => {
+    if (pick?.kind !== "opening" || pick.mode !== "ALIGNED_GAP" || pick.manualEndpoints || !pick.startWall || !pick.endWall) return;
+    return alignedOpeningOptions(geometry, pick.layer, pick.startWall, pick.endWall, pick.id, pick.reassign, pick.removeWallId);
+  }, [geometry, pick]);
   // Older drafts can contain duplicate room IDs. Keep their identities local to this editor.
   const roomKeys = useMemo(() => {
     const seen = new Set<string>();
@@ -301,7 +312,7 @@ export default function FloorPlanGeometryEditor({
     const gesture = drag.current;
     if (!gesture) {
       if (pick?.kind === "wall") setDrawingPoint(point);
-      if (pick?.kind === "opening") setDrawingPoint(point
+      if (pick?.kind === "opening" && !alignedChoices) setDrawingPoint(point
         ? openingCandidates(pick, point, tolerance)[0]?.point ?? null : null);
       setDrawingGuide(point && pick?.kind === "wall" && snapping
         ? snapWallPoint(walls, point, tolerance, pick.start) : undefined);
@@ -442,6 +453,7 @@ export default function FloorPlanGeometryEditor({
       return;
     }
     if (pick.kind === "opening") {
+      if (alignedChoices) return;
       const candidates = openingCandidates(pick, point, snapTolerance(event.currentTarget));
       if (!candidates.length) {
         setProblem(pick.mode === "WALL_CUT" ? "Select a point on the carrier wall."
@@ -456,7 +468,7 @@ export default function FloorPlanGeometryEditor({
         return;
       }
       const result = proposeGeometryOpening(geometry, pick.layer, pick.mode, pick.start, candidates,
-        pick.openingId ?? crypto.randomUUID(), !!pick.openingId, pick.removeWallId);
+        pick.id, pick.reassign, pick.removeWallId);
       setProblem(result.issue ?? "");
       setPick({ ...pick, proposal: result.next
         ? { base: geometry, next: result.next, opening: result.opening } : undefined });
@@ -594,10 +606,16 @@ export default function FloorPlanGeometryEditor({
   ];
   const pendingPoint = pick?.kind === "wall" ? pick.start : pick?.kind === "opening" ? pick.start?.[0]?.point :
     pick?.kind === "scale" ? pick.first : undefined;
-  const proposal = pick?.kind === "opening" && pick.proposal?.base === geometry ? pick.proposal : undefined;
+  const options = alignedChoices?.options;
+  const chosen = options?.length === 1 ? options[0] :
+    pick?.kind === "opening" ? options?.find(({ opening }) => endpointPairKey(opening) === pick.endpointPair) : undefined;
+  const proposal = alignedChoices ? chosen && { ...chosen, base: geometry } :
+    pick?.kind === "opening" && pick.proposal?.base === geometry ? pick.proposal : undefined;
+  const issue = dragPreview?.edit.issue ?? alignedChoices?.issue ?? problem;
   const instruction = pick?.kind === "wall" ? `Select the wall's ${pick.start ? "end" : "start"} point.` :
     pick?.kind === "opening" ? proposal
       ? "Check the snapped edges and supporting walls, then confirm."
+      : alignedChoices ? options ? "Choose a valid endpoint pair to preview." : ""
       : pick.mode === "WALL_CUT" ? pick.start ? "Choose the second edge on the same carrier wall."
         : "Choose the first edge on the carrier wall."
         : pick.mode === "CORNER_GAP" && !pick.start ? "Choose an attachment point on the perpendicular wall."
@@ -682,9 +700,9 @@ export default function FloorPlanGeometryEditor({
             <BmsButton type="button" size="sm" variant="secondary" disabled={!!pick || rooms.length >= 500}
               onClick={() => begin({ kind: "outline", layer: "rooms", points: [] })}>Add room</BmsButton>
             <BmsButton type="button" size="sm" variant="secondary" disabled={!walls.length || doors.length >= 1000 || !!pick}
-              onClick={() => begin({ kind: "opening", layer: "doors", mode: "ALIGNED_GAP" })}>Add door</BmsButton>
+              onClick={() => begin({ kind: "opening", layer: "doors", mode: "ALIGNED_GAP", id: crypto.randomUUID() })}>Add door</BmsButton>
             <BmsButton type="button" size="sm" variant="secondary" disabled={!walls.length || windows.length >= 1000 || !!pick}
-              onClick={() => begin({ kind: "opening", layer: "windows", mode: "ALIGNED_GAP" })}>Add window</BmsButton>
+              onClick={() => begin({ kind: "opening", layer: "windows", mode: "ALIGNED_GAP", id: crypto.randomUUID() })}>Add window</BmsButton>
             <BmsButton type="button" size="sm" variant="secondary" disabled={!!pick}
               onClick={() => { setCalibration(undefined); begin({ kind: "scale" }); }}>Pick calibration points</BmsButton>
             </div>
@@ -704,7 +722,7 @@ export default function FloorPlanGeometryEditor({
                   cancelPick();
                 }
               }}>{pick.removeWallId ? "Confirm reassignment and wall removal" :
-                pick.openingId ? "Confirm opening reassignment" : "Confirm opening placement"}</BmsButton>}
+                pick.reassign ? "Confirm opening reassignment" : "Confirm opening placement"}</BmsButton>}
           </fieldset>
           {(panning || instruction || guide) && <p role="status" className="text-cyan-200">
             {panning ? "Drag the plan to pan. Select Pan again to resume editing." :
@@ -720,7 +738,7 @@ export default function FloorPlanGeometryEditor({
               setDrawingPoint(null);
               setProblem("");
               setPick({ ...pick, mode: event.target.value as OpeningPlacementMode, start: undefined,
-                startWall: undefined, endWall: undefined, proposal: undefined });
+                startWall: undefined, endWall: undefined, proposal: undefined, manualEndpoints: undefined, endpointPair: undefined });
             }}>
               {openingPlacementModes.map((mode) => <option key={mode} value={mode}>{placementLabels[mode]}</option>)}
             </select>
@@ -733,20 +751,34 @@ export default function FloorPlanGeometryEditor({
                   const id = event.target.value || undefined;
                   setProblem("");
                   setDrawingPoint(null);
-                  setPick(index === 0 ? { ...pick, startWall: id, start: undefined, proposal: undefined }
-                    : { ...pick, endWall: id, proposal: undefined });
+                  setPick({ ...pick, proposal: undefined, endpointPair: undefined,
+                    ...(index === 0 ? { startWall: id, start: undefined } : { endWall: id }) });
                 }}>
                 <option value="">Pick on plan</option>
                 {walls.map((wall, wallIndex) => wall.id !== pick.removeWallId &&
                   <option key={wall.id} value={wall.id}>{elementName("walls", wallIndex, wall.id)}</option>)}
               </select>
             </label>)}
-          {pick.openingId && selectedOpening && <label className={labelClass}>Remove old supporting wall
+          {options && options.length > 1 && <label className={labelClass}>Endpoint pair
+            <select className={fieldClass} value={pick.endpointPair ?? ""} onChange={(event) =>
+              setPick({ ...pick, endpointPair: event.target.value || undefined })}>
+              <option value="">Choose endpoints</option>
+              {options.map(({ opening }) => {
+                const key = endpointPairKey(opening);
+                return <option key={key} value={key}>({opening.start.join(", ")}) → ({opening.end.join(", ")})</option>;
+              })}
+            </select>
+          </label>}
+          {pick.mode === "ALIGNED_GAP" && pick.startWall && pick.endWall && <BmsButton type="button" size="sm" variant="secondary"
+            onClick={() => begin({ ...pick, manualEndpoints: !pick.manualEndpoints, start: undefined, proposal: undefined, endpointPair: undefined })}>
+            {pick.manualEndpoints ? "Use selected wall endpoints" : "Pick endpoints on plan"}
+          </BmsButton>}
+          {pick.reassign && selectedOpening && <label className={labelClass}>Remove old supporting wall
             <select className={fieldClass} value={pick.removeWallId ?? ""} onChange={(event) => {
               setProblem("");
               setDrawingPoint(null);
               setPick({ ...pick, removeWallId: event.target.value || undefined, start: undefined,
-                startWall: undefined, endWall: undefined, proposal: undefined });
+                startWall: undefined, endWall: undefined, proposal: undefined, endpointPair: undefined });
             }}>
               <option value="">Keep existing walls</option>
               {selectedOpening.wallRefs.map((id) =>
@@ -754,9 +786,7 @@ export default function FloorPlanGeometryEditor({
             </select>
           </label>}
         </fieldset>}
-        {(problem || dragPreview?.edit.issue) && <p role="alert" className="break-words text-sm text-amber-200">
-          {dragPreview?.edit.issue ?? problem}
-        </p>}
+        {issue && <p role="alert" className="break-words text-sm text-amber-200">{issue}</p>}
         {feedback}
       </div>
       </header>
@@ -984,7 +1014,7 @@ export default function FloorPlanGeometryEditor({
             </p>
             <BmsButton type="button" size="sm" variant="secondary" disabled={!!pick}
               onClick={() => {
-                begin({ kind: "opening", layer: openingLayer, openingId: selectedOpening.id,
+                begin({ kind: "opening", layer: openingLayer, id: selectedOpening.id, reassign: true,
                   mode: selectedOpening.placementMode ?? "ALIGNED_GAP" });
                 setDrawerOpen(false);
               }}>Reassign opening</BmsButton>
