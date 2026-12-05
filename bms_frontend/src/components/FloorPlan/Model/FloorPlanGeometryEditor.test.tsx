@@ -39,9 +39,15 @@ function open(initial = geometry, repairTarget?: { issueId?: string; wallId?: st
   const verification = vi.fn();
   const changed = vi.fn<(document: GeometryDocument) => void>();
   function Harness() {
-    const [document, setDocument] = useState(initial);
-    return <FloorPlanGeometryEditor imageUrl="/plan/file" geometry={document} busy={false} repairTarget={repairTarget} manual={manual}
-      onChange={(next) => { changed(next); setDocument(next); }} onVerification={verification} />;
+    const [history, setHistory] = useState<{ current: GeometryDocument; before?: GeometryDocument; after?: GeometryDocument }>(
+      { current: initial },
+    );
+    return <FloorPlanGeometryEditor imageUrl="/plan/file" geometry={history.current} busy={false}
+      repairTarget={repairTarget} manual={manual}
+      onChange={(next) => { changed(next); setHistory({ current: next, before: history.current }); }}
+      undo={history.before ? () => setHistory({ current: history.before!, after: history.current }) : undefined}
+      redo={history.after ? () => setHistory({ current: history.after!, before: history.current }) : undefined}
+      onVerification={verification} />;
   }
   render(<Harness />);
   return { verification, changed, current: () => changed.mock.lastCall?.[0] };
@@ -497,6 +503,115 @@ it("blocks confirmation when two staged coordinates edit the same endpoint", asy
   expect(screen.getByText(/same wall endpoint/)).toBeVisible();
   expect(button("Apply Selected Repairs")).toBeDisabled();
   expect(changed).not.toHaveBeenCalled();
+});
+
+it.each([["end", "start"], ["start", "end"]])(
+  "composes the reported Wall 14 coordinates in %s–%s order with one undo and redo",
+  async (first, second) => {
+    const initial: GeometryDocument = {
+      ...geometry, source: { ...geometry.source, width: 900, height: 800 },
+      scale: { calibrated: true, metersPerPixel: 0.02 },
+      buildingBoundary: { polygon: [[0, 0], [900, 0], [900, 800], [0, 800]] }, windows: [],
+      walls: [
+        { id: "Wall 7", start: [100, 653], end: [303, 653], thicknessPx: 4 },
+        { id: "Wall 14", start: [302.8, 634], end: [302.8, 652.8], thicknessPx: 4 },
+        { id: "west", start: [400, 500], end: [500, 500], thicknessPx: 6 },
+        { id: "east", start: [501, 500], end: [600, 500], thicknessPx: 6 },
+      ],
+      doors: [{ id: "Door", placementMode: "WALL_CUT", start: [300.25, 641], end: [300.25, 648],
+        widthPx: 7, wallRefs: ["Wall 14"] }],
+    };
+    const { changed, current } = open(initial, { wallId: "Wall 14" });
+    await loadPlan(900, 800);
+    fireEvent.click(screen.getByRole("checkbox", { name: /Walls west and east/ }));
+    for (const edge of [first, second]) {
+      fireEvent.change(screen.getByLabelText("Endpoint on Wall 14"), { target: { value: edge } });
+      fireEvent.change(screen.getByLabelText("Endpoint X (px)"), { target: { value: "303" } });
+      fireEvent.change(screen.getByLabelText("Endpoint Y (px)"), { target: { value: edge === "end" ? "653" : "636" } });
+      fireEvent.submit(screen.getByRole("form", { name: "Wall endpoint coordinates" }));
+    }
+    expect(screen.getByLabelText("Proposed wall Wall 14")).toHaveAttribute("points", "303,636 303,653");
+    expect(screen.queryAllByRole("alert").map((alert) => alert.textContent)).toEqual([]);
+    fireEvent.click(button("Apply Selected Repairs"));
+    expect(changed).not.toHaveBeenCalled();
+    fireEvent.click(button("Confirm batch"));
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(current()?.doors[0]).toMatchObject(initial.doors[0]);
+    expect(current()?.walls[2].end).toEqual([500.5, 500]);
+    fireEvent.click(button("Undo"));
+    expect(screen.getByLabelText("Wall 2 (Wall 14)")).toHaveAttribute("points", "302.8,634 302.8,652.8");
+    expect(button("Undo")).toBeDisabled();
+    fireEvent.click(button("Redo"));
+    expect(screen.getByLabelText("Wall 2 (Wall 14)")).toHaveAttribute("points", "303,636 303,653");
+    expect(button("Redo")).toBeDisabled();
+  },
+);
+
+it("composes a selected Wall 14 alignment with a deliberate move of its already aligned far end", async () => {
+  const initial: GeometryDocument = {
+    ...geometry, source: { ...geometry.source, width: 900, height: 800 },
+    scale: { calibrated: true, metersPerPixel: 0.02 },
+    buildingBoundary: { polygon: [[0, 0], [900, 0], [900, 800], [0, 800]] }, doors: [], windows: [],
+    walls: [
+      { id: "upper", start: [303, 570], end: [303, 636], thicknessPx: 6 },
+      { id: "Wall 14", start: [303.5, 636.5], end: [303.0000005, 652.9], thicknessPx: 6 },
+    ],
+  };
+  const { current } = open(initial, { wallId: "Wall 14" });
+  await loadPlan(900, 800);
+  fireEvent.click(screen.getByRole("checkbox", { name: /Walls upper and Wall 14 have misaligned ends/ }));
+  fireEvent.change(screen.getByLabelText("Endpoint on Wall 14"), { target: { value: "end" } });
+  fireEvent.change(screen.getByLabelText("Endpoint X (px)"), { target: { value: "303" } });
+  fireEvent.change(screen.getByLabelText("Endpoint Y (px)"), { target: { value: "653" } });
+  fireEvent.submit(screen.getByRole("form", { name: "Wall endpoint coordinates" }));
+  expect(screen.queryByText(/same wall endpoint/)).toBeNull();
+  fireEvent.click(button("Apply Selected Repairs"));
+  fireEvent.click(button("Confirm batch"));
+  expect(current()?.walls[1]).toMatchObject({ start: [303, 636], end: [303, 653] });
+});
+
+it("stages a canvas endpoint at the original opposite end and blocks confirmation until the final wall is valid", async () => {
+  const initial: GeometryDocument = { ...geometry, doors: [], windows: [] };
+  const { changed, current } = open(initial, { wallId: "right" });
+  await loadPlan();
+  fireEvent.click(button("Move Start"));
+  planClick([100, 10]);
+  expect(screen.getByLabelText("Staged corrections")).toHaveTextContent("right start");
+  expect(button("Apply Selected Repairs")).toBeDisabled();
+  expect(changed).not.toHaveBeenCalled();
+  fireEvent.click(button("Move End"));
+  planClick([100, 40]);
+  expect(screen.queryAllByRole("alert").map((alert) => alert.textContent)).toEqual([]);
+  fireEvent.click(button("Apply Selected Repairs"));
+  fireEvent.click(button("Confirm batch"));
+  expect(changed).toHaveBeenCalledTimes(1);
+  expect(current()?.walls[1]).toMatchObject({ start: [100, 10], end: [100, 40] });
+});
+
+it("composes canvas moves to two boundary vertices and two jambs in one batch", async () => {
+  const initial: GeometryDocument = {
+    ...geometry, windows: [],
+    doors: [{ id: "Door", placementMode: "WALL_CUT", start: [12, 20], end: [20, 20], widthPx: 8, wallRefs: ["left"] }],
+  };
+  const { changed, current } = open(initial, { wallId: "left" });
+  await loadPlan();
+  select("buildingBoundary");
+  fireEvent.click(button("Move Vertex 1"));
+  planClick([0, 2]);
+  fireEvent.click(button("Move Vertex 2"));
+  planClick([100, 2]);
+  select("doors", "Door");
+  fireEvent.click(button("Move Start"));
+  planClick([10, 10]);
+  expect(button("Apply Selected Repairs")).toBeDisabled();
+  fireEvent.click(button("Move End"));
+  planClick([22, 10]);
+  expect(screen.queryAllByRole("alert").map((alert) => alert.textContent)).toEqual([]);
+  fireEvent.click(button("Apply Selected Repairs"));
+  fireEvent.click(button("Confirm batch"));
+  expect(changed).toHaveBeenCalledTimes(1);
+  expect(current()?.buildingBoundary.polygon).toEqual([[0, 2], [100, 2], [100, 80], [0, 80]]);
+  expect(current()?.doors[0]).toMatchObject({ start: [10, 10], end: [22, 10], widthPx: 12, wallRefs: ["left"] });
 });
 
 function navigationViewport() {

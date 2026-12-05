@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 
 import { buildGeometryScene, type GeometryDocument, type SourcePoint } from "./geometry";
-import { applyGeometryRepairs, diagnoseGeometry, previewGeometryRepairs, stageEndpoint } from "./geometryRepair";
+import { applyGeometryRepairs, diagnoseGeometry, previewGeometryRepairs, stageEndpoint, type StagedRepair } from "./geometryRepair";
 
 const reviewed = { manualReview: false, uncertain: false };
 const wall = (id: string, start: SourcePoint, end: SourcePoint, thicknessPx = 10) =>
@@ -202,4 +202,67 @@ it("rejects an administrator-drawn wall across a modeled architectural opening",
   expect(applyGeometryRepairs(base, [], undefined, { staged: [
     { base, description: "Add wall", addedWalls: [fill] },
   ] }).error).toMatch(/opening upper door/);
+});
+
+it("preserves a nearly aligned far endpoint when composing an automatic alignment with a deliberate correction", () => {
+  const base = document([wall("west", [100, 100], [200, 100]), wall("east", [200.5, 100.5], [300, 100.0000005])]);
+  const [, east] = base.walls;
+  const [alignment] = safe(base);
+  expect(alignment.type).toBe("alignment");
+  const result = applyGeometryRepairs(base, [alignment], undefined, {
+    staged: [stageEndpoint(base, east, "end", [310, 100])],
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.geometry?.walls[1]).toMatchObject({ start: [200, 100], end: [310, 100] });
+  expect(alignment.repair?.[0].after?.end).toBe(east.end);
+  expect(applyGeometryRepairs(base, [alignment], undefined, {
+    staged: [stageEndpoint(base, east, "start", [201, 100])],
+  }).error).toMatch(/same wall endpoint/);
+});
+
+it("composes boundary vertex moves and rejects repeated writes, structural changes and invalid final outlines", () => {
+  const base = document([wall("wall", [30, 40], [80, 40])]);
+  const move = (index: number, point: SourcePoint): StagedRepair =>
+    ({ base, description: "Move vertex", boundaryVertex: { index, point } });
+  const first = move(0, [20, 20]);
+  const second = move(1, [880, 20]);
+  const apply = (...staged: StagedRepair[]) => applyGeometryRepairs(base, [], undefined, { staged });
+  expect(apply(first, second).geometry?.buildingBoundary.polygon)
+    .toEqual([[20, 20], [880, 20], [890, 590], [10, 590]]);
+  const redraw = { base, description: "Redraw", boundary: { polygon: [[20, 20], [850, 20], [850, 590]] as SourcePoint[] } };
+  expect(apply(first, redraw).error).toMatch(/conflict on the building boundary/);
+  expect(apply(redraw, first).error).toMatch(/conflict on the building boundary/);
+  expect(apply(first, move(0, [25, 25])).error).toMatch(/conflict on the building boundary/);
+  expect(apply(move(4, [25, 25])).error).toMatch(/geometry has changed/);
+  const invalid = apply(first, move(1, [20, 20]));
+  expect(invalid.error).toMatch(/boundary must enclose/);
+  expect(invalid.geometry).toBeUndefined();
+  expect(base.buildingBoundary.polygon[0]).toEqual([10, 10]);
+});
+
+it("composes an opening's independent endpoint repairs and validates the derived span and original supports", () => {
+  const base = document([wall("carrier", [100, 140], [240, 140])]);
+  const door = { id: "door", placementMode: "WALL_CUT", start: [135, 155], end: [175, 155],
+    widthPx: 40, wallRefs: ["carrier"] } satisfies GeometryDocument["doors"][number];
+  base.doors = [door];
+  const move = (edge: "start" | "end", point: SourcePoint): StagedRepair =>
+    ({ base, description: "Move jamb", opening: { layer: "doors", before: door, edge, point } });
+  const start = move("start", [140, 140]), end = move("end", [185, 140]);
+  const apply = (...staged: StagedRepair[]) => applyGeometryRepairs(base, [], undefined, { staged });
+  for (const batch of [[start, end], [end, start]]) {
+    const result = apply(...batch);
+    expect(result.error).toBeUndefined();
+    expect(result.geometry?.doors[0]).toMatchObject({ start: [140, 140], end: [185, 140], widthPx: 45 });
+    expect(result.geometry?.doors[0].wallRefs).toBe(door.wallRefs);
+  }
+  expect(apply(start, move("start", [141, 140])).error).toMatch(/conflict on an opening/);
+  const replace: StagedRepair = { base, description: "Replace", opening: {
+    layer: "doors", before: door, after: { ...door, start: [140, 140], end: [180, 140] },
+  } };
+  expect(apply(start, replace).error).toMatch(/conflict on an opening/);
+  expect(apply(replace, end).error).toMatch(/conflict on an opening/);
+  const invalid = apply(start, move("end", [185, 160]));
+  expect(invalid.error).toMatch(/Wall cut/);
+  expect(invalid.geometry).toBeUndefined();
+  expect(base.doors[0]).toBe(door);
 });

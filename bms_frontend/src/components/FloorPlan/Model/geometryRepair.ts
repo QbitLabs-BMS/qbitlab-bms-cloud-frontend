@@ -10,7 +10,8 @@ type Edge = WallEdge;
 type WallChange = { before: Wall; after?: Wall };
 type Endpoint = { wallId: string; edge: Edge };
 type Opening = GeometryDocument["doors"][number];
-type OpeningChange = { layer: OpeningLayer; before: Opening; after: Opening };
+type OpeningChange = { layer: OpeningLayer; before: Opening } &
+  ({ after: Opening } | { edge: Edge; point: SourcePoint });
 export type StagedRepair = {
   base: GeometryDocument;
   description: string;
@@ -18,6 +19,7 @@ export type StagedRepair = {
   addedWalls?: readonly Wall[];
   opening?: OpeningChange;
   boundary?: GeometryDocument["buildingBoundary"];
+  boundaryVertex?: { index: number; point: SourcePoint };
   snap?: Endpoint & { wall: Wall };
 };
 type Candidate = GeometryIssue & { endpoints: readonly Endpoint[]; changes?: readonly WallChange[] };
@@ -123,8 +125,11 @@ function parallelIssue(a: Wall, b: Wall, limit: number, notice: number, search: 
         [{ before: a, after: { ...a, [aEdge]: midpoint } }, { before: b, after: { ...b, [bEdge]: midpoint } }];
   }
   if (distance <= limit && type === "alignment" && projection.offset <= limit) {
-    if (projection.offset > epsilon) endpoints.push(endpoint(b, bFar));
-    changes = [{ before: b, after: { ...b, [bEdge]: a[aEdge], [bFar]: axis.point(projection.along) } }];
+    const moveFarEnd = projection.offset > epsilon;
+    if (moveFarEnd) endpoints.push(endpoint(b, bFar));
+    changes = [{ before: b, after: {
+      ...b, [bEdge]: a[aEdge], [bFar]: moveFarEnd ? axis.point(projection.along) : b[bFar],
+    } }];
   }
   return candidate(type, a, b, `Walls ${a.id} and ${b.id} have ${type === "gap" ? "a gap" : "misaligned ends"}.`, changes, endpoints);
 }
@@ -354,7 +359,9 @@ export function previewGeometryRepairs(geometry: GeometryDocument, issues: reado
   const addedWalls = new Map<string, Wall>();
   const currentWalls = new Set(geometry.walls);
   const before = new Map(geometry.walls.map((wall) => [wall.id, wall]));
-  const openingChanges: Record<OpeningLayer, Map<Opening, Opening>> = { doors: new Map(), windows: new Map() };
+  type OpeningEdit = { after: Opening; endpoints?: Set<Edge> };
+  const openingChanges: Record<OpeningLayer, Map<Opening, OpeningEdit>> = { doors: new Map(), windows: new Map() };
+  const boundaryVertices = new Map<number, SourcePoint>();
   let boundary: StagedRepair["boundary"];
   const automaticChanges: WallChange[] = [];
   const deliberateChanges: WallChange[] = [];
@@ -369,15 +376,32 @@ export function previewGeometryRepairs(geometry: GeometryDocument, issues: reado
       addedWalls.set(wall.id, wall);
     }
     if (repair.boundary) {
-      if (boundary) return { error: "The selected repairs both change the building boundary." };
+      if (boundary || boundaryVertices.size) return { error: "The selected repairs conflict on the building boundary." };
       boundary = repair.boundary;
     }
-    if (repair.opening) {
-      const { layer, before: original, after } = repair.opening;
-      if (!geometry[layer].includes(original) || original.id !== after.id || openingChanges[layer].has(original)) {
-        return { error: "The selected repairs conflict on an opening or its geometry has changed." };
+    if (repair.boundaryVertex) {
+      const { index, point } = repair.boundaryVertex;
+      if (boundary || boundaryVertices.has(index) || !geometry.buildingBoundary.polygon[index]) {
+        return { error: "The selected repairs conflict on the building boundary or its geometry has changed." };
       }
-      openingChanges[layer].set(original, after);
+      boundaryVertices.set(index, point);
+    }
+    if (repair.opening) {
+      const { layer, before: original } = repair.opening;
+      const earlier = openingChanges[layer].get(original);
+      const conflict = { error: "The selected repairs conflict on an opening or its geometry has changed." };
+      if (!geometry[layer].includes(original)) return conflict;
+      if ("after" in repair.opening) {
+        const { after } = repair.opening;
+        if (earlier || original.id !== after.id) return conflict;
+        openingChanges[layer].set(original, { after });
+      } else {
+        const { edge, point } = repair.opening;
+        if (earlier && (!earlier.endpoints || earlier.endpoints.has(edge))) return conflict;
+        const after = { ...(earlier?.after ?? original), [edge]: point };
+        after.widthPx = sourceDistance(after.start, after.end);
+        openingChanges[layer].set(original, { after, endpoints: new Set([...(earlier?.endpoints ?? []), edge]) });
+      }
     }
   }
   for (const change of [...automaticChanges, ...deliberateChanges]) {
@@ -414,16 +438,24 @@ export function previewGeometryRepairs(geometry: GeometryDocument, issues: reado
     const change = changes.get(wall);
     return change ? change.after ?? [] : wall;
   }), ...addedWalls.values()];
+  if (boundaryVertices.size) boundary = {
+    ...geometry.buildingBoundary,
+    polygon: geometry.buildingBoundary.polygon.map((point, index) => boundaryVertices.get(index) ?? point),
+  };
   const draft = {
     ...geometry, walls, buildingBoundary: boundary ?? geometry.buildingBoundary,
-    doors: geometry.doors.map((opening) => openingChanges.doors.get(opening) ?? opening),
-    windows: geometry.windows.map((opening) => openingChanges.windows.get(opening) ?? opening),
+    doors: geometry.doors.map((opening) => openingChanges.doors.get(opening)?.after ?? opening),
+    windows: geometry.windows.map((opening) => openingChanges.windows.get(opening)?.after ?? opening),
   };
 
   const equipmentIssue = mountedWallEditIssue(geometry, draft, mountedWallIds);
   if (equipmentIssue) return { draft, error: equipmentIssue };
 
   try {
+    if (boundary && (!isSimpleSourcePolygon(boundary.polygon) ||
+        boundary.polygon.some(([x, y]) => x < 0 || y < 0 || x > geometry.source.width || y > geometry.source.height))) {
+      return { draft, error: "The building boundary must enclose an area inside the source image without crossing or overlapping edges." };
+    }
     const existing = new Set((baseline ?? buildGeometryScene(geometry, true)).invalidElementIds);
     for (const layer of ["doors", "windows"] as const) {
       const corrected = openingChanges[layer];
@@ -462,7 +494,7 @@ export function previewGeometryRepairs(geometry: GeometryDocument, issues: reado
     const repaired = buildGeometryScene(draft, true);
     const changedElements = new Set([
       ...modified.map(({ id }) => id), ...(boundary ? ["boundary"] : []),
-      ...[...openingChanges.doors.values(), ...openingChanges.windows.values()].map(({ id }) => id),
+      ...[...openingChanges.doors.keys(), ...openingChanges.windows.keys()].map(({ id }) => id),
     ]);
     if (repaired.invalidElementIds?.some((id) => !existing.has(id) || changedElements.has(id))) {
       return { draft, error: "The combined repairs introduce invalid geometry or leave an edited element invalid." };

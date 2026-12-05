@@ -504,16 +504,6 @@ export default function FloorPlanGeometryEditor({
     if (changed) onChange(reviewed);
   }
 
-  function editOpening(next: GeometryDocument["doors"][number]) {
-    if (!openingLayer) return false;
-    if (staging && selectedOpening) return stageRepair({
-      base: geometry, description: `Correct opening ${next.id}`,
-      opening: { layer: openingLayer, before: selectedOpening, after: next },
-    });
-    return change({ ...geometry, [openingLayer]: geometry[openingLayer].map((opening) =>
-      opening.id === selection.id ? next : opening) });
-  }
-
   function editPolygon(polygon: SourcePoint[]) {
     if (!isSimpleSourcePolygon(polygon)) {
       setProblem("The outline must enclose an area and its edges must not cross or overlap.");
@@ -618,6 +608,23 @@ export default function FloorPlanGeometryEditor({
       setProblem("The editing target is no longer available. Select an element before editing its points.");
       return;
     }
+    if (staging && pick.kind === "move") {
+      const edge = pick.index === 0 ? "start" : "end";
+      let repair: StagedRepair | undefined;
+      if (selectedWall) repair = stageEndpoint(geometry, selectedWall, edge, point);
+      if (openingLayer && selectedOpening) repair = {
+        base: geometry, description: `Correct opening ${selectedOpening.id} ${edge}`,
+        opening: { layer: openingLayer, before: selectedOpening, edge, point },
+      };
+      if (selection.layer === "buildingBoundary") repair = {
+        base: geometry, description: `Move building boundary vertex ${pick.index + 1}`,
+        boundaryVertex: { index: pick.index, point },
+      };
+      if (repair) {
+        if (stageRepair(repair)) cancelPick();
+        return;
+      }
+    }
     if (surface) {
       const polygon = [...surface.polygon];
       polygon.splice(pick.index + (pick.kind === "insert" ? 1 : 0), pick.kind === "insert" ? 0 : 1, point);
@@ -631,10 +638,6 @@ export default function FloorPlanGeometryEditor({
       }
       if (selectedWall) {
         const wall = { ...selectedWall, start, end };
-        if (staging) {
-          if (stageRepair(stageEndpoint(geometry, selectedWall, pick.index === 0 ? "start" : "end", point))) cancelPick();
-          return;
-        }
         const edit = moveGeometryWall(geometry, wall, manual);
         if (!edit.next) {
           if (pick.kind === "move") setPick({ ...pick, proposal: undefined });
@@ -647,8 +650,9 @@ export default function FloorPlanGeometryEditor({
           return;
         }
         if (!change(edit.next)) return;
-      } else if (selectedOpening) {
-        if (!editOpening({ ...selectedOpening, start, end, widthPx })) return;
+      } else if (openingLayer && selectedOpening) {
+        if (!change({ ...geometry, [openingLayer]: geometry[openingLayer].map((opening) =>
+          opening.id === selection.id ? { ...selectedOpening, start, end, widthPx } : opening) })) return;
       }
       setPick(undefined);
     }
