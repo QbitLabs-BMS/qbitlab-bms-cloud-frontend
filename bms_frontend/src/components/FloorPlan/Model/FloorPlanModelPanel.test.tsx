@@ -34,7 +34,8 @@ vi.mock("./BuildingModelViewer", () => ({
 }));
 
 vi.mock("./FloorPlanGeometryEditor", () => ({
-  default: ({ geometry, imageUrl, busy, manual, onChange, onVerification, undo, redo, repairTarget, repairIssues, repairBaseline, actions, feedback }:
+  default: ({ geometry, imageUrl, busy, manual, onChange, onVerification, undo, redo, repairTarget, repairIssues, repairBaseline,
+    mountedWallIds, actions, feedback }:
     ComponentProps<typeof FloorPlanGeometryEditor>) => (
     <div>
       {actions}
@@ -51,8 +52,9 @@ vi.mock("./FloorPlanGeometryEditor", () => ({
         })}>Draw required geometry in test</button>
       </>}
       {repairTarget && <output aria-label="Located wall">{repairTarget.wallId}</output>}
+      {repairTarget && <output aria-label="Repair wall ends">{JSON.stringify(geometry.walls.map(({ end }) => end))}</output>}
       <button type="button" onClick={() => {
-        const result = applyGeometryRepairs(geometry, repairIssues?.filter(({ repair }) => repair) ?? [], repairBaseline);
+        const result = applyGeometryRepairs(geometry, repairIssues?.filter(({ repair }) => repair) ?? [], repairBaseline, { mountedWallIds });
         if (result.geometry) onChange(result.geometry);
       }}>Apply repairs in test</button>
       <button type="button" disabled={!undo} onClick={undo}>Undo test edit</button>
@@ -1151,13 +1153,15 @@ it("disables publication for a reviewed draft with invalid rendered elements", a
   expect(reader.publishDraft).not.toHaveBeenCalled();
 });
 
-it("locates a published issue and stages an undoable repair without changing the publication or equipment", async () => {
+it("applies two repairs in one undo/redo step while protecting the mounted wall and publication", async () => {
   const geometry = reviewedGeometry({
     ...testDraft.geometry,
     scale: { calibrated: true, metersPerPixel: 0.02 }, doors: [], windows: [],
     walls: [
       { id: "west", start: [10, 15], end: [35, 15], thicknessPx: 9 },
       { id: "east", start: [36, 15], end: [80, 15], thicknessPx: 9 },
+      { id: "south-west", start: [10, 65], end: [35, 65], thicknessPx: 9 },
+      { id: "south-east", start: [36, 65], end: [80, 65], thicknessPx: 9 },
     ],
   });
   const published = decodeFloorPlanDraft({ ...modelPayload, geometry });
@@ -1175,25 +1179,28 @@ it("locates a published issue and stages an undoable repair without changing the
     equipment={{ placements: [placement], hvacs: [{ hvacId: placement.itemId }] }}>2D plan</FloorPlanModelPanel>);
   const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
   fireEvent.click(await screen.findByRole("button", { name: "Published 3D model" }));
-  const count = await screen.findByText("1 geometry issue");
+  const count = await screen.findByText("2 geometry issues");
   expect(count.closest("details")).not.toHaveAttribute("open");
   fireEvent.click(count);
-  fireEvent.click(screen.getByText("Small gaps (1)"));
+  fireEvent.click(screen.getByText("Small gaps (2)"));
   const pose = (await screen.findByLabelText("Repair AC")).textContent;
   click("Locate and Repair east");
   expect(screen.getByLabelText("Located wall")).toHaveTextContent("east");
   click("Verify source in test");
   click("Apply repairs in test");
-  expect(screen.getByText(/Draft changes affect the mounting walls for Repair AC/)).toBeVisible();
-  click("Undo test edit");
+  expect(screen.getByLabelText("Repair wall ends")).toHaveTextContent("[[36,15],[80,15],[35.5,65],[80,65]]");
   expect(screen.queryByText(/Draft changes affect the mounting walls/)).toBeNull();
+  click("Undo test edit");
+  expect(screen.getByLabelText("Repair wall ends")).toHaveTextContent("[[35,15],[80,15],[35,65],[80,65]]");
+  expect(screen.getByRole("button", { name: "Undo test edit" })).toBeDisabled();
   click("Redo test edit");
+  expect(screen.getByLabelText("Repair wall ends")).toHaveTextContent("[[36,15],[80,15],[35.5,65],[80,65]]");
   click("Preview in 3D");
   expect(await screen.findByText("Preview of unsaved geometry corrections.")).toBeVisible();
-  expect(screen.queryByText("1 geometry issue")).toBeNull();
+  expect(screen.queryByText("2 geometry issues")).toBeNull();
   expect(screen.getByLabelText("Repair AC")).toHaveTextContent(pose!);
   click("Published 3D model");
-  expect(await screen.findByText("1 geometry issue")).toBeVisible();
+  expect(await screen.findByText("2 geometry issues")).toBeVisible();
   expect(viewedGeometry.mock.lastCall?.[0]).toBe(published.scene);
   expect(reader.correctDraft).not.toHaveBeenCalled();
   expect(reader.publishDraft).not.toHaveBeenCalled();

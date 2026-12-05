@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 
 import { buildGeometryScene, type GeometryDocument, type SourcePoint } from "./geometry";
-import { applyGeometryRepairs, diagnoseGeometry } from "./geometryRepair";
+import { applyGeometryRepairs, diagnoseGeometry, previewGeometryRepairs, stageEndpoint } from "./geometryRepair";
 
 const reviewed = { manualReview: false, uncertain: false };
 const wall = (id: string, start: SourcePoint, end: SourcePoint, thicknessPx = 10) =>
@@ -53,7 +53,7 @@ it("repairs small gaps, aligns collinear walls and corrects L and T junctions in
   expect(diagnoseGeometry(corrected)).toHaveLength(0);
 });
 
-it("joins compatible fragments and removes a duplicate while retaining mounted IDs", () => {
+it("keeps mounted wall geometry and removes an unmounted duplicate", () => {
   const geometry = document([
     wall("fragment", [100, 100], [230, 100]), wall("mounted", [190, 100], [300, 100]),
     wall("duplicate", [100, 180], [250, 180]), wall("retained", [250, 180], [100, 180]),
@@ -61,12 +61,12 @@ it("joins compatible fragments and removes a duplicate while retaining mounted I
   ]);
   const issues = diagnoseGeometry(geometry, undefined, ["mounted", "retained"]);
   expect(issues.map(({ type, repair }) => [type, !!repair])).toEqual([
-    ["fragment", true], ["duplicate", true], ["duplicate", false],
+    ["fragment", false], ["duplicate", true], ["duplicate", false],
   ]);
   const { geometry: corrected } = applyGeometryRepairs(geometry, issues.filter(({ repair }) => repair));
-  expect(corrected?.walls.map(({ id }) => id)).toEqual(["mounted", "retained", "thin", "thick"]);
-  expect(corrected?.walls[0]).toMatchObject({ start: [100, 100], end: [300, 100] });
-  expect(corrected?.walls[1]).toBe(geometry.walls[3]);
+  expect(corrected?.walls.map(({ id }) => id)).toEqual(["fragment", "mounted", "retained", "thin", "thick"]);
+  expect(corrected?.walls[1]).toBe(geometry.walls[1]);
+  expect(corrected?.walls[2]).toBe(geometry.walls[3]);
 });
 
 it("keeps intentional door/window gaps and rejects a fragment join crossing an opening corridor", () => {
@@ -115,4 +115,91 @@ it("does not repair away a wall carrying an explicit opening", () => {
     repair: [{ before: carrier }] } as const;
   expect(applyGeometryRepairs(geometry, [forged]).error).toMatch(/anchors opening/);
   expect(geometry.doors[0].wallRefs).toEqual([carrier.id]);
+});
+
+function cornerWithDoor() {
+  const base = document([
+    wall("Wall 7", [100, 653], [303, 653]), wall("Wall 14", [300.1, 525], [300.1, 652.9]),
+    wall("upper", [300.1, 400], [300.1, 490]),
+    wall("gap-west", [400, 280], [500, 280]), wall("gap-east", [520, 280], [650, 280]),
+  ]);
+  base.source.height = 800;
+  base.buildingBoundary.polygon = [[0, 0], [900, 0], [900, 800], [0, 800]];
+  base.doors = [{ id: "upper door", placementMode: "ALIGNED_GAP", start: [300.1, 490], end: [300.1, 525],
+    widthPx: 35, wallRefs: ["upper", "Wall 14"] }];
+  return base;
+}
+
+it("previews and applies the explicit Wall 14 snap with an administrator-drawn missing wall", () => {
+  const base = cornerWithDoor();
+  const [seven, fourteen] = base.walls;
+  expect(diagnoseGeometry(base)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: "endpoint", wallIds: [seven.id, fourteen.id], repair: undefined }),
+    expect.objectContaining({ type: "missing", wallIds: ["gap-west", "gap-east"], repair: undefined }),
+  ]));
+  const snap = stageEndpoint(base, fourteen, "end", seven.end, { wall: seven, edge: "end" });
+  const inserted = wall("inserted", [500, 280], [520, 280]);
+  const options = { staged: [snap, { base, description: "Add missing wall", addedWalls: [inserted] }] };
+  const preview = previewGeometryRepairs(base, [], undefined, options);
+  expect(preview.error).toBeUndefined();
+  expect(preview.draft?.walls[1]).toMatchObject({ start: [300.1, 525], end: [303, 653] });
+  expect(preview.draft?.doors[0]).toBe(base.doors[0]);
+  const result = applyGeometryRepairs(base, [], undefined, options);
+  expect(result.geometry?.doors[0]).toMatchObject(base.doors[0]);
+  expect(result.geometry?.walls.at(-1)?.id).toBe(inserted.id);
+  expect(base.walls[1].end).toEqual([300.1, 652.9]);
+  expect(base.walls).toHaveLength(5);
+});
+
+it("rejects stale, conflicting, out-of-range and equipment-bound endpoint changes", () => {
+  const base = cornerWithDoor();
+  const [seven, fourteen] = base.walls;
+  const snap = stageEndpoint(base, fourteen, "end", seven.end, { wall: seven, edge: "end" });
+  const apply = (staged: (typeof snap)[], geometry = base, mountedWallIds: string[] = []) =>
+    applyGeometryRepairs(geometry, [], undefined, { staged, mountedWallIds });
+  expect(apply([snap], { ...base }).error).toMatch(/geometry has changed/);
+  expect(apply([snap], base, [fourteen.id]).error).toMatch(/equipment placement/);
+  expect(apply([snap, stageEndpoint(base, fourteen, "end", [302, 652])]).error).toMatch(/same wall endpoint/);
+  expect(apply([snap, stageEndpoint(base, seven, "end", [302, 652])]).error).toMatch(/snap target/);
+  expect(apply([stageEndpoint(base, fourteen, "end", [303, 900])]).error).toMatch(/inside the source image/);
+  expect(apply([stageEndpoint(base, fourteen, "end", [400, 652.9])]).error).toMatch(/Aligned gap/);
+  expect(apply([stageEndpoint(base, fourteen, "start", [300.1, 500])]).error).toMatch(/opening upper door/);
+  expect(base.walls[1].end).toEqual([300.1, 652.9]);
+});
+
+it("permits incremental correction and can repair an invalid opening and boundary in the same batch", () => {
+  const base = cornerWithDoor();
+  const [door] = base.doors;
+  const brokenDoor = { ...door, wallRefs: ["upper", "missing support"] as [string, string] };
+  base.doors = [brokenDoor];
+  base.buildingBoundary = { polygon: [[10, 10], [30, 30], [30, 10], [10, 30]] };
+  const baseline = buildGeometryScene(base, true);
+  expect(diagnoseGeometry(base, baseline)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: "opening", opening: { layer: "doors", id: door.id } }),
+    expect.objectContaining({ type: "boundary" }),
+  ]));
+  expect(diagnoseGeometry(base, baseline).find(({ type }) => type === "boundary")?.repair).toBeUndefined();
+  const [,,,, east] = base.walls;
+  const endpoint = stageEndpoint(base, east, "end", [655, 280]);
+  expect(applyGeometryRepairs(base, [], baseline, { staged: [endpoint] }).geometry?.walls[4].end).toEqual([655, 280]);
+  const repaired = applyGeometryRepairs(base, [], baseline, { staged: [
+    { base, description: "Reassign opening", opening: { layer: "doors", before: brokenDoor, after: door } },
+    { base, description: "Redraw boundary", boundary: { polygon: [[0, 0], [900, 0], [900, 800], [0, 800]] } },
+  ] });
+  expect(repaired.geometry?.doors[0].wallRefs).toEqual(door.wallRefs);
+  expect(buildGeometryScene(repaired.geometry!, true).invalidElementIds).toEqual([]);
+
+  const changedDoor = { ...door, start: [300.1, 489] as SourcePoint };
+  expect(applyGeometryRepairs(repaired.geometry!, [], undefined, { staged: [{
+    base: repaired.geometry!, description: "Move a valid door",
+    opening: { layer: "doors", before: repaired.geometry!.doors[0], after: changedDoor },
+  }] }).error).toMatch(/already has valid geometry/);
+});
+
+it("rejects an administrator-drawn wall across a modeled architectural opening", () => {
+  const base = cornerWithDoor();
+  const fill = wall("fill", base.doors[0].start, base.doors[0].end);
+  expect(applyGeometryRepairs(base, [], undefined, { staged: [
+    { base, description: "Add wall", addedWalls: [fill] },
+  ] }).error).toMatch(/opening upper door/);
 });

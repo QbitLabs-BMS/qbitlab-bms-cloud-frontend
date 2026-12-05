@@ -15,13 +15,15 @@ export type ModelBox = {
   wallId?: string;
 };
 
-export type GeometryIssueType = "endpoint" | "gap" | "alignment" | "fragment" | "duplicate" | "junction" | "opening" | "invalid";
+export type GeometryIssueType = "endpoint" | "gap" | "alignment" | "fragment" | "duplicate" | "junction" |
+  "missing" | "boundary" | "opening" | "invalid";
 export type GeometryIssue = {
   id: string;
   type: GeometryIssueType;
   severity: "error" | "warning";
   wallIds: readonly string[];
   endpoints?: readonly { wallId: string; edge: "start" | "end" }[];
+  opening?: { layer: OpeningLayer; id: string };
   message: string;
 };
 
@@ -528,7 +530,26 @@ function explicitOpeningIssue<Wall extends OpeningSupport>(span: OpeningPlacemen
   }
 }
 
-export function geometryEditIssue(previous: GeometryDocument, next: GeometryDocument, allowEmptyWalls = false) {
+export function openingSupportIssue(geometry: GeometryDocument, opening: GeometryOpening,
+  walls = new Map(geometry.walls.map((wall) => [wall.id, wall]))) {
+  const inside = ([x, y]: SourcePoint) => x >= 0 && y >= 0 && x <= geometry.source.width && y <= geometry.source.height;
+  if (opening.placementMode) {
+    if (!inside(opening.start) || !inside(opening.end)) return `Keep opening ${opening.id} inside the source image.`;
+    const issue = explicitOpeningIssue(opening, opening.wallRefs, walls, (wall) => wall.thicknessPx);
+    return issue && `${opening.id}: ${issue}`;
+  }
+  const endpoints = [opening.start, opening.end];
+  if (opening.wallRefs.length !== 2 || opening.wallRefs[0] === opening.wallRefs[1] ||
+    !endpoints.every(inside) || lengthOf(opening) < 1 ||
+    Math.abs(opening.widthPx - lengthOf(opening)) > OPENING_TOLERANCE_PX ||
+    !opening.wallRefs.every((id, index) => {
+      const wall = walls.get(id);
+      return wall && nearWallEnd(endpoints[index], wall);
+    })) return `Keep both ends of ${opening.id} attached to distinct walls. Reassign the opening first.`;
+}
+
+export function geometryEditIssue(previous: GeometryDocument, next: GeometryDocument, allowEmptyWalls = false,
+  incremental = false) {
   const changed = changedWallIds(previous, next);
   const walls = new Map(next.walls.map((wall) => [wall.id, wall]));
   const oldWalls = new Map(previous.walls.map((wall) => [wall.id, wall]));
@@ -553,27 +574,18 @@ export function geometryEditIssue(previous: GeometryDocument, next: GeometryDocu
   if (invalidOutline) return "Correct the nearby room or building outline before changing these walls.";
   if (!(next.wallHeightMeters >= 1 && next.wallHeightMeters <= 10)) return "Global wall height must be between 1 and 10 m.";
   const seen: GeometryOpening[] = [];
+  const oldOpenings = new Set([...previous.doors, ...previous.windows]);
   for (const layer of ["doors", "windows"] as const) {
     if (next[layer].length > 1000) return "The plan supports up to 1,000 doors and 1,000 windows.";
-    const oldOpenings = new Set(previous[layer]);
     const previousById = new Map(previous[layer].map((opening) => [opening.id, opening]));
     for (const opening of next[layer]) {
       const prior = previousById.get(opening.id);
-      if (opening.placementMode) {
-        if (!inside(opening.start) || !inside(opening.end)) return `Keep opening ${opening.id} inside the source image.`;
-        const issue = explicitOpeningIssue(opening, opening.wallRefs, walls, (wall) => wall.thicknessPx);
-        if (issue) return `${opening.id}: ${issue}`;
-      } else {
-        if (!oldOpenings.has(opening) || opening.wallRefs.some((id) => changed.has(id))) {
-          const endpoints = [opening.start, opening.end];
-          if (opening.wallRefs.length !== 2 || opening.wallRefs[0] === opening.wallRefs[1] ||
-              !endpoints.every(inside) || lengthOf(opening) < 1 ||
-              Math.abs(opening.widthPx - lengthOf(opening)) > OPENING_TOLERANCE_PX ||
-              !opening.wallRefs.every((id, index) => {
-                const wall = walls.get(id);
-                return wall && nearWallEnd(endpoints[index], wall);
-              })) return `Keep both ends of ${opening.id} attached to distinct walls. Reassign the opening first.`;
-        }
+      const unchangedSupport = prior === opening && !opening.wallRefs.some((id) => changed.has(id));
+      if (opening.placementMode || !unchangedSupport) {
+        const issue = openingSupportIssue(next, opening, walls);
+        if (issue && !(incremental && unchangedSupport && issue === openingSupportIssue(previous, opening, oldWalls))) return issue;
+      }
+      if (!opening.placementMode) {
         if (changedWalls.some((wall) => {
           if (opening.wallRefs.includes(wall.id) || !cutsOpening(wall, opening)) return false;
           const old = oldWalls.get(wall.id);
@@ -581,6 +593,7 @@ export function geometryEditIssue(previous: GeometryDocument, next: GeometryDocu
         })) return `This edit would block the opening ${opening.id}.`;
       }
       if (seen.some((earlier) => (earlier.placementMode || opening.placementMode) &&
+          !(incremental && prior === opening && oldOpenings.has(earlier)) &&
           (earlier.id === opening.id || openingOverlaps(earlier, opening)))) {
         return `Opening ${opening.id} overlaps another opening.`;
       }
@@ -591,7 +604,7 @@ export function geometryEditIssue(previous: GeometryDocument, next: GeometryDocu
 
 // Automatic repairs have tighter opening protection than deliberate edits.
 export function repairOpeningIssue(changes: readonly { before: GeometryWall; after?: GeometryWall }[],
-  openings: readonly GeometryDocument["doors"][number][]) {
+  openings: readonly GeometryDocument["doors"][number][], deliberate = false) {
   for (const { before, after } of changes) {
     for (const opening of openings) {
       if (!after) {
@@ -599,6 +612,15 @@ export function repairOpeningIssue(changes: readonly { before: GeometryWall; aft
         continue;
       }
       const margin = Math.max(before.thicknessPx, after.thicknessPx) / 2 + 2;
+      const ref = opening.wallRefs.indexOf(before.id);
+      // An administrator can rotate the far end of an aligned gap support.
+      // The full opening validator still checks the fixed jamb and both support axes.
+      if (deliberate && ref >= 0 && opening.placementMode === "ALIGNED_GAP") {
+        const jamb = ref === 0 ? opening.start : opening.end;
+        const attached = sourceDistance(before.start, jamb) < sourceDistance(before.end, jamb) ? "start" : "end";
+        if (nearWallEnd(jamb, before) && sourceDistance(before[attached], after[attached]) <= EPSILON &&
+          before.thicknessPx === after.thicknessPx) continue;
+      }
       const movingOpeningEdge = (["start", "end"] as const).some((edge) =>
         sourceDistance(before[edge], after[edge]) > EPSILON &&
         Math.min(pointSegmentDistance(before[edge], opening), pointSegmentDistance(after[edge], opening)) <= margin);
@@ -714,7 +736,7 @@ export function openingAnchors(walls: readonly GeometryWall[], point: SourcePoin
 type PlacedOpening = { next: GeometryDocument; opening: GeometryOpening; issue?: never };
 
 export function placeGeometryOpening(geometry: GeometryDocument, layer: OpeningLayer, placementMode: OpeningPlacementMode,
-  first: OpeningAnchor, second: OpeningAnchor, openingId: string, replace = false, removeWallId?: string,
+  first: OpeningAnchor, second: OpeningAnchor, openingId: string, replace = false, removeWallId?: string, incremental = false,
 ): PlacedOpening |
    { issue: string; next?: never; opening?: never } {
   const existing = geometry[layer].find((opening) => opening.id === openingId);
@@ -734,12 +756,12 @@ export function placeGeometryOpening(geometry: GeometryDocument, layer: OpeningL
     walls: removeWallId ? geometry.walls.filter(({ id }) => id !== removeWallId) : geometry.walls,
     [layer]: replace ? geometry[layer].map((item) => item === existing ? opening : item) : [...geometry[layer], opening],
   };
-  const issue = geometryEditIssue(geometry, next);
+  const issue = geometryEditIssue(geometry, next, false, incremental);
   return issue ? { issue } : { next, opening };
 }
 
 export function alignedOpeningOptions(geometry: GeometryDocument, layer: OpeningLayer, firstWallId: string,
-  secondWallId: string, openingId: string, replace = false, removeWallId?: string,
+  secondWallId: string, openingId: string, replace = false, removeWallId?: string, incremental = false,
 ): { options: PlacedOpening[]; issue?: never } | { issue: string; options?: never } {
   const first = geometry.walls.find(({ id }) => id === firstWallId);
   const second = geometry.walls.find(({ id }) => id === secondWallId);
@@ -747,7 +769,7 @@ export function alignedOpeningOptions(geometry: GeometryDocument, layer: Opening
   const pairs = [first.start, first.end].flatMap((start) => [second.start, second.end].map((end) =>
     ({ start, end, distance: sourceDistance(start, end) }))).sort((a, b) => a.distance - b.distance);
   const evaluated = pairs.map(({ start, end }) => placeGeometryOpening(geometry, layer, "ALIGNED_GAP",
-    { point: start, wallId: firstWallId }, { point: end, wallId: secondWallId }, openingId, replace, removeWallId));
+    { point: start, wallId: firstWallId }, { point: end, wallId: secondWallId }, openingId, replace, removeWallId, incremental));
   const options = evaluated.filter((result): result is PlacedOpening => !!result.next);
   // If every pair fails, report the validator's reason for the closest endpoints.
   return options.length ? { options } : { issue: evaluated[0].issue! };
@@ -755,7 +777,7 @@ export function alignedOpeningOptions(geometry: GeometryDocument, layer: Opening
 
 export function proposeGeometryOpening(geometry: GeometryDocument, layer: OpeningLayer, mode: OpeningPlacementMode,
   first: ReturnType<typeof openingAnchors>, second: ReturnType<typeof openingAnchors>,
-  openingId: string, replace = false, removeWallId?: string): ReturnType<typeof placeGeometryOpening> {
+  openingId: string, replace = false, removeWallId?: string, incremental = false): ReturnType<typeof placeGeometryOpening> {
   if (!first.length || !second.length) return { issue: "Select both edges of the opening." };
   if (first.length * second.length > 256) {
     return { issue: "Too many supports are near these points. Zoom in or choose the supporting walls by name." };
@@ -764,7 +786,7 @@ export function proposeGeometryOpening(geometry: GeometryDocument, layer: Openin
   let failure = "No compatible placement was found.";
   const valid = first.flatMap((start) => second.flatMap((end) => {
     const distance = start.distance + end.distance;
-    const result = placeGeometryOpening(geometry, layer, mode, start, end, openingId, replace, removeWallId);
+    const result = placeGeometryOpening(geometry, layer, mode, start, end, openingId, replace, removeWallId, incremental);
     if (result.next) return [{ result, distance }];
     if (distance < closest) {
       closest = distance;

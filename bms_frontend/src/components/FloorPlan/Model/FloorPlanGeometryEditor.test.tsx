@@ -435,11 +435,68 @@ it("locates verified issue walls, previews changes and applies only the selected
   expect(button("Apply Selected Repairs")).toBeDisabled();
   fireEvent.click(screen.getByRole("checkbox", { name: /Walls first and second/ }));
   fireEvent.click(button("Apply Selected Repairs"));
+  expect(changed).not.toHaveBeenCalled();
+  fireEvent.click(button("Confirm batch"));
   expect(changed).toHaveBeenCalledTimes(1);
   expect(current()?.walls[0].end).toEqual([34.5, 20]);
   expect(current()?.walls[2]).toBe(repairPlan.walls[2]);
   expect(screen.getByText("1 unresolved issue · 1 safe repair")).toBeVisible();
   expect(screen.queryByLabelText("Proposed wall first")).toBeNull();
+});
+
+it("stages numeric coordinates, an exact endpoint snap, and a drawn wall for one confirmed application", async () => {
+  const initial: GeometryDocument = {
+    ...geometry, source: { ...geometry.source, width: 900, height: 800 },
+    buildingBoundary: { polygon: [[0, 0], [900, 0], [900, 800], [0, 800]] }, windows: [],
+    walls: [
+      { id: "Wall 7", start: [100, 653], end: [303, 653], thicknessPx: 6 },
+      { id: "Wall 14", start: [300.1, 525], end: [300.1, 652.9], thicknessPx: 6 },
+      { id: "upper", start: [300.1, 400], end: [300.1, 490], thicknessPx: 6 },
+      { id: "numeric", start: [120, 720], end: [200, 720], thicknessPx: 6 },
+    ],
+    doors: [{ id: "Door", placementMode: "ALIGNED_GAP", start: [300.1, 490], end: [300.1, 525],
+      widthPx: 35, wallRefs: ["upper", "Wall 14"] }],
+  };
+  const { changed, current } = open(initial, { wallId: "Wall 14" });
+  await loadPlan(900, 800);
+  expect(screen.getByLabelText("Endpoint on Wall 14")).toHaveValue("end");
+  fireEvent.change(screen.getByLabelText("Snap target endpoint"), { target: { value: '["Wall 7","end"]' } });
+  fireEvent.click(button("Stage endpoint snap"));
+  expect(screen.getByLabelText("Proposed wall Wall 14")).toHaveAttribute("points", "300.1,525 303,653");
+  select("walls", "numeric");
+  fireEvent.change(screen.getByLabelText("Endpoint on numeric"), { target: { value: "end" } });
+  fireEvent.change(screen.getByLabelText("Endpoint X (px)"), { target: { value: "225.5" } });
+  fireEvent.submit(screen.getByRole("form", { name: "Wall endpoint coordinates" }));
+  fireEvent.click(button("Add wall"));
+  planClick([440, 330]);
+  planClick([480, 330]);
+  expect(screen.getByLabelText("Proposed wall numeric")).toHaveAttribute("points", "120,720 225.5,720");
+  expect(screen.getByLabelText("Staged corrections")).toHaveTextContent("Add wall (440, 330)");
+  fireEvent.click(button("Apply Selected Repairs"));
+  fireEvent.click(button("Cancel confirmation"));
+  expect(changed).not.toHaveBeenCalled();
+  fireEvent.click(button("Apply Selected Repairs"));
+  expect(screen.getByRole("group", { name: "Confirm repair batch" })).toHaveTextContent("3 selected corrections");
+  fireEvent.click(button("Confirm batch"));
+  expect(changed).toHaveBeenCalledTimes(1);
+  expect(current()?.walls[1]).toMatchObject({ start: [300.1, 525], end: [303, 653] });
+  expect(current()?.walls[3].end).toEqual([225.5, 720]);
+  expect(current()?.walls).toHaveLength(5);
+  expect(current()?.doors[0]).toMatchObject(initial.doors[0]);
+});
+
+it("blocks confirmation when two staged coordinates edit the same endpoint", async () => {
+  const { changed } = open(geometry, { wallId: "right" });
+  await loadPlan();
+  const x = screen.getByLabelText("Endpoint X (px)");
+  const form = screen.getByRole("form", { name: "Wall endpoint coordinates" });
+  fireEvent.change(x, { target: { value: "51" } });
+  fireEvent.submit(form);
+  fireEvent.change(x, { target: { value: "52" } });
+  fireEvent.submit(form);
+  expect(screen.getByText(/same wall endpoint/)).toBeVisible();
+  expect(button("Apply Selected Repairs")).toBeDisabled();
+  expect(changed).not.toHaveBeenCalled();
 });
 
 function navigationViewport() {

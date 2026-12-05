@@ -85,7 +85,7 @@ function validationMessage(error: unknown) {
 
 function GeometryDiagnostics({ issues, onLocate, onRepair }: {
   issues: readonly RepairIssue[];
-  onLocate?: (issue: RepairIssue, wallId: string) => void;
+  onLocate?: (issue: RepairIssue, wallId?: string) => void;
   onRepair?: () => void;
 }) {
   if (!issues.length) return null;
@@ -105,7 +105,9 @@ function GeometryDiagnostics({ issues, onLocate, onRepair }: {
               <ul className="mt-1 space-y-1">
                 {matches.filter((issue) => issue.type === type).map((issue) => <li key={issue.id} className="flex flex-wrap items-center gap-x-2">
                   <span>{issue.message}</span>
-                  {onLocate && issue.wallIds.map((id) => <BmsButton key={id} type="button" size="sm" variant="secondary"
+                  {onLocate && (issue.opening || issue.type === "boundary") && <BmsButton type="button" size="sm"
+                    variant="secondary" onClick={() => onLocate(issue)}>Locate and Repair {issue.opening?.id ?? "building boundary"}</BmsButton>}
+                  {onLocate && !issue.opening && issue.type !== "boundary" && issue.wallIds.map((id) => <BmsButton key={id} type="button" size="sm" variant="secondary"
                     aria-label={`Locate and Repair ${id}`} onClick={() => onLocate(issue, id)}>Locate and Repair {id}</BmsButton>)}
                 </li>)}
               </ul>
@@ -175,8 +177,9 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const visibleGeometry = view === "published" ? model.published?.geometry :
     view === "latest" ? newestBase?.geometry : working?.geometry ?? model.draft?.geometry ??
       (previewOnPublishedGeometry ? model.published?.geometry : undefined);
-  const mountedWallIds = useMemo(() => equipment?.placements.flatMap((item) =>
-    item.mountingMode === "WALL" && item.wallId ? [item.wallId] : []) ?? [], [equipment]);
+  const mountedWallIds = useMemo(() => [...new Set([
+    ...equipment?.placements ?? [], ...equipmentPreview?.drafts ?? [],
+  ].flatMap((item) => item.mountingMode === "WALL" && item.wallId ? [item.wallId] : []))], [equipment, equipmentPreview]);
   const editorIssues = useMemo(() => diagnoseGeometry(editorGeometry, editorScene, mountedWallIds), [editorGeometry, editorScene, mountedWallIds]);
   const visibleIssues = useMemo(() => visibleGeometry === editorGeometry && scene === editorScene ? editorIssues :
     diagnoseGeometry(visibleGeometry, scene, mountedWallIds), [visibleGeometry, scene, editorGeometry, editorScene, editorIssues, mountedWallIds]);
@@ -632,6 +635,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           repairIssues={editorIssues}
           repairTarget={repairTarget}
           repairBaseline={editorScene}
+          mountedWallIds={mountedWallIds}
           onChange={recordGeometry}
           onVerification={(ready) => setVerifiedSource(ready ? editorSourceKey : undefined)}
           undo={activeHistory?.past.length ? () => restoreGeometry("undo") : undefined}
