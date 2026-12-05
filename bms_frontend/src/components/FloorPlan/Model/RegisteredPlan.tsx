@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState,
+import { useCallback, useEffect, useEffectEvent, useImperativeHandle, useRef, useState,
   type Dispatch, type MouseEvent, type PointerEvent, type ReactNode, type Ref, type SetStateAction,
 } from "react";
 import type { GeometryDocument } from "./geometry";
@@ -39,6 +39,7 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
     panning: boolean;
     canNavigate: () => boolean;
     onViewChange: Dispatch<SetStateAction<PlanView>>;
+    resetNavigationRef?: Ref<() => void>;
   };
 }) {
   const [result, setResult] = useState<{ wrapperUrl: string | null; raster?: Blob; sha256: string; url?: string; error?: string }>();
@@ -56,6 +57,17 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
   const ready = !!image?.url && image.url === verifiedUrl;
   const navigationReady = ready && !!viewport;
   const grab = navigationReady && (viewport.panning || spaceHeld || grabbing);
+
+  const resetNavigation = useCallback((element = plan.current) => {
+    const gesture = pan.current;
+    pan.current = null;
+    space.current = false;
+    suppressClick.current = false;
+    setSpaceHeld(false);
+    setGrabbing(false);
+    if (gesture && element?.hasPointerCapture(gesture.pointer)) element.releasePointerCapture(gesture.pointer);
+  }, []);
+  useImperativeHandle(viewport?.resetNavigationRef, () => resetNavigation, [resetNavigation]);
 
   function startPan(event: PointerEvent<HTMLDivElement>) {
     if (pan.current) return;
@@ -123,6 +135,7 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
     const wheel = (event: WheelEvent) => zoomAtPointer(event, element);
     function holdSpace(event: KeyboardEvent) {
       if (event.code !== "Space" || event.altKey || event.ctrlKey || event.metaKey ||
+          (event.repeat && !space.current) ||
           (!pointerOver.current && document.activeElement !== element)) return;
       const target = event.target;
       if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select"))) return;
@@ -130,33 +143,32 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
       space.current = true;
       setSpaceHeld(true);
     }
-    function releaseSpace(event?: KeyboardEvent) {
-      if (event && event.code !== "Space") return;
-      if (event && space.current) event.preventDefault();
+    function releaseSpace(event: KeyboardEvent) {
+      if (event.code !== "Space") return;
+      if (space.current) event.preventDefault();
       space.current = false;
       setSpaceHeld(false);
     }
-    function blur() {
-      releaseSpace();
-      const gesture = pan.current;
-      pan.current = null;
-      setGrabbing(false);
-      if (gesture && element?.hasPointerCapture(gesture.pointer)) element.releasePointerCapture(gesture.pointer);
+    const reset = () => resetNavigation(element);
+    function resetWhenHidden() {
+      if (document.visibilityState === "hidden") reset();
     }
 
     element.addEventListener("wheel", wheel, { passive: false });
     window.addEventListener("keydown", holdSpace);
     window.addEventListener("keyup", releaseSpace);
-    window.addEventListener("blur", blur);
+    window.addEventListener("blur", reset);
+    document.addEventListener("visibilitychange", resetWhenHidden);
     return () => {
       element.removeEventListener("wheel", wheel);
       window.removeEventListener("keydown", holdSpace);
       window.removeEventListener("keyup", releaseSpace);
-      window.removeEventListener("blur", blur);
+      window.removeEventListener("blur", reset);
+      document.removeEventListener("visibilitychange", resetWhenHidden);
       pointerOver.current = false;
-      blur();
+      reset();
     };
-  }, [navigationReady]);
+  }, [navigationReady, resetNavigation]);
 
   useEffect(() => {
     if (!resolvedImageUrl && !verifiedRaster) return;

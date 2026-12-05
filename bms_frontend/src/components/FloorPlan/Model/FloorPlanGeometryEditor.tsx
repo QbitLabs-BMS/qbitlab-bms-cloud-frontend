@@ -152,6 +152,7 @@ export default function FloorPlanGeometryEditor({
   const fitted = zoom === 1 && center[0] === 0.5 && center[1] === 0.5;
   const [opacity, setOpacity] = useState(1);
   const [panning, setPanning] = useState(false);
+  const resetNavigation = useRef<() => void>(null);
   const drag = useRef<WallDrag | null>(null);
   const [dragPreview, setDragPreview] = useState<WallDrag["preview"]>();
   const [drawingGuide, setDrawingGuide] = useState<SnapGuide>();
@@ -499,6 +500,7 @@ export default function FloorPlanGeometryEditor({
   }
 
   function begin(next: Pick) {
+    resetNavigation.current?.();
     setPick(next);
     setJoin(undefined);
     setPanning(false);
@@ -508,6 +510,7 @@ export default function FloorPlanGeometryEditor({
   }
 
   function cancelPick() {
+    resetNavigation.current?.();
     setPick(undefined);
     setJoin(undefined);
     setDrawingGuide(undefined);
@@ -643,7 +646,10 @@ export default function FloorPlanGeometryEditor({
         <BmsButton type="button" size="sm" variant="secondary" aria-pressed={!panning && !pick}
           disabled={disabled} onClick={() => { setPanning(false); cancelPick(); setProblem(""); }}>Select / drag</BmsButton>
         <BmsButton type="button" size="sm" variant="secondary" aria-pressed={panning}
-          disabled={!verified} onClick={() => setPanning((value) => !value)}>Pan</BmsButton>
+          disabled={!verified} onClick={() => {
+            resetNavigation.current?.();
+            setPanning((value) => !value);
+          }}>Pan</BmsButton>
         <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || zoom <= 1}
           onClick={() => setPlanView((view) => ({ ...view, zoom: Math.max(1, view.zoom / 1.5) }))}>Zoom out</BmsButton>
         <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || zoom >= MAX_PLAN_ZOOM}
@@ -765,7 +771,8 @@ export default function FloorPlanGeometryEditor({
           source={source}
           fillViewport={expanded}
           onReady={(ready) => { setVerified(ready); onVerification(ready); }}
-          viewport={{ view: planView, opacity, panning, canNavigate: () => !drag.current, onViewChange: setPlanView }}
+          viewport={{ view: planView, opacity, panning, canNavigate: () => !drag.current, onViewChange: setPlanView,
+            resetNavigationRef: resetNavigation }}
         >
           {verified && (
             <svg

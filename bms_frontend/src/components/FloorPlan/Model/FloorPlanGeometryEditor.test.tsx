@@ -491,6 +491,73 @@ it("plan navigation pans at fit zoom and consumes temporary pan gestures before 
   expect(changed).not.toHaveBeenCalled();
 });
 
+it.each(["Add door", "Add window"])("%s restores canvas picking after an interrupted Space pan", async (tool) => {
+  const { changed } = open({ ...geometry, doors: [], windows: [] });
+  await loadPlan();
+  const { viewport, overlay, view } = navigationViewport();
+  viewport.hasPointerCapture = vi.fn().mockReturnValue(true);
+  viewport.releasePointerCapture = vi.fn();
+  fireEvent.click(button("Expand editor"));
+  fireEvent.click(button("Zoom in"));
+  const previousView = view();
+  fireEvent.pointerOver(viewport);
+  fireEvent.keyDown(window, { code: "Space" });
+  fireEvent.pointerDown(viewport, { pointerId: 3, button: 0, clientX: 270, clientY: 240 });
+  expect(viewport).toHaveClass("cursor-grabbing");
+  expect(overlay.parentElement).toHaveStyle({ pointerEvents: "none" });
+
+  fireEvent.click(button(tool));
+  fireEvent.keyDown(window, { code: "Space", repeat: true });
+  expect(viewport.releasePointerCapture).toHaveBeenCalledExactlyOnceWith(3);
+  expect(overlay.parentElement).not.toHaveStyle({ pointerEvents: "none" });
+  expect(view()).toEqual(previousView);
+  planClick([30, 10]);
+  planClick([50, 10]);
+  expect(screen.getByLabelText("Snapped first edge")).toHaveAttribute("cx", "30");
+  expect(screen.getByLabelText("Snapped second edge")).toHaveAttribute("cx", "50");
+
+  fireEvent.click(button("Cancel point selection"));
+  fireEvent.keyDown(window, { code: "Space" });
+  expect(overlay.parentElement).toHaveStyle({ pointerEvents: "none" });
+  fireEvent.click(button("Select / drag"));
+  expect(overlay.parentElement).not.toHaveStyle({ pointerEvents: "none" });
+  fireEvent.click(overlay.querySelector('[aria-label="Wall 2 (right)"]')!);
+  expect(screen.getByLabelText("Editing target")).toHaveValue(JSON.stringify(["walls", "right"]));
+  expect(changed).not.toHaveBeenCalled();
+});
+
+it("clears interrupted navigation on blur and tab hiding while retaining intentional Pan mode", async () => {
+  open({ ...geometry, doors: [], windows: [] });
+  await loadPlan();
+  const { viewport, overlay, view } = navigationViewport();
+  viewport.hasPointerCapture = vi.fn().mockReturnValue(false);
+  viewport.releasePointerCapture = vi.fn();
+  fireEvent.click(button("Add door"));
+  fireEvent.pointerOver(viewport);
+  fireEvent.keyDown(window, { code: "Space" });
+  fireEvent.pointerDown(viewport, { pointerId: 3, button: 0, clientX: 270, clientY: 240 });
+
+  fireEvent.blur(window);
+  expect(viewport.releasePointerCapture).not.toHaveBeenCalled();
+  expect(overlay.parentElement).not.toHaveStyle({ pointerEvents: "none" });
+  planClick([30, 10]);
+  expect(screen.getByText("Choose the facing aligned wall endpoint beside the gap.")).toBeVisible();
+  fireEvent.click(button("Cancel point selection"));
+
+  fireEvent.click(button("Pan"));
+  fireEvent.pointerDown(viewport, { pointerId: 4, button: 0, clientX: 270, clientY: 240 });
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange"));
+  visibility.mockRestore();
+  expect(button("Pan")).toHaveAttribute("aria-pressed", "true");
+  expect(viewport).toHaveClass("cursor-grab");
+  expect(viewport).not.toHaveClass("cursor-grabbing");
+  fireEvent.pointerDown(viewport, { pointerId: 5, button: 0, clientX: 270, clientY: 240 });
+  fireEvent.pointerMove(viewport, { pointerId: 5, clientX: 320, clientY: 280 });
+  fireEvent.pointerUp(viewport, { pointerId: 5, button: 0, clientX: 320, clientY: 280 });
+  expect(view()).toEqual({ zoom: 1, center: [0.4, 0.4] });
+});
+
 it("plan navigation anchors wheel zoom at the pointer and keeps position for button zoom", async () => {
   open();
   await loadPlan();
