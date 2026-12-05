@@ -21,12 +21,13 @@ function readSourceImage(imageUrl: string, sha256: string, signal: AbortSignal) 
   });
 }
 
-export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, source, verifiedRaster, viewportLabel = "Plan viewport", onReady, children, imageRef, onPick, fallback, viewport }: {
+export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, source, verifiedRaster, viewportLabel = "Plan viewport", onReady, children, imageRef, onPick, fallback, viewport, fillViewport = false }: {
   resolvedImageUrl: string | null;
   imageLoadError: string | null;
   source: Pick<GeometryDocument["source"], "width" | "height" | "sha256">;
   verifiedRaster?: Blob;
   viewportLabel?: string;
+  fillViewport?: boolean;
   onReady?: (ready: boolean) => void;
   children: ReactNode | ((ready: boolean) => ReactNode);
   fallback?: ReactNode;
@@ -45,6 +46,7 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
   const [verifiedUrl, setVerifiedUrl] = useState<string>();
   const [dimensionError, setDimensionError] = useState(false);
   const plan = useRef<HTMLDivElement>(null);
+  const drawing = useRef<HTMLDivElement>(null);
   const pointerOver = useRef(false);
   const space = useRef(false);
   const suppressClick = useRef(false);
@@ -60,7 +62,8 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
     suppressClick.current = false;
     const panButton = event.button === 1 || event.button === 0 && (viewport?.panning || space.current);
     if (!navigationReady || !panButton || !viewport.canNavigate()) return;
-    const { width, height } = event.currentTarget.getBoundingClientRect();
+    const rect = (drawing.current ?? event.currentTarget).getBoundingClientRect();
+    const width = rect.width / viewport.view.zoom, height = rect.height / viewport.view.zoom;
     if (!width || !height) return;
     event.preventDefault();
     event.stopPropagation();
@@ -99,10 +102,12 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
     if (!viewport || event.deltaY === 0) return;
     event.preventDefault();
     if (pan.current || !viewport.canNavigate()) return;
-    const { left, top, width, height } = element.getBoundingClientRect();
+    const bounds = element.getBoundingClientRect();
+    const rect = (drawing.current ?? element).getBoundingClientRect();
+    const width = rect.width / viewport.view.zoom, height = rect.height / viewport.view.zoom;
     if (!width || !height) return;
-    const x = (event.clientX - left) / width - 0.5;
-    const y = (event.clientY - top) / height - 0.5;
+    const x = (event.clientX - bounds.left - bounds.width / 2) / width;
+    const y = (event.clientY - bounds.top - bounds.height / 2) / height;
     const pixels = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? height : 1);
     viewport.onViewChange((view) => {
       const zoom = Math.max(1, Math.min(MAX_PLAN_ZOOM, view.zoom * Math.exp(-pixels * 0.002)));
@@ -208,14 +213,15 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
     </>
   );
   return (
-    <div className="min-w-0 self-start rounded-xl border border-white/15 bg-slate-950 p-2">
+    <div className={`min-w-0 rounded-xl border border-white/15 bg-slate-950 p-2 ${fillViewport
+      ? "flex min-h-0 flex-col overflow-hidden" : "self-start"}`}>
       {error && <><p role="alert" className="p-2 text-sm text-amber-200">{error}</p>{fallback}</>}
       {!error && !image?.url && <p role="status" className="p-2 text-sm text-slate-300">Verifying original floor plan image…</p>}
       {!error && image?.url && (
         <div
           ref={viewport ? plan : undefined}
-          className={`relative mx-auto ${viewport ? "touch-none overflow-hidden" : ""} ${grab ? grabbing ? "cursor-grabbing" : "cursor-grab" : ""}`}
-          style={{ width: `min(100%, calc(70dvh * ${source.width / source.height}))` }}
+          className={`relative mx-auto ${fillViewport ? "grid min-h-0 w-full flex-1 place-items-center [container-type:size]" : ""} ${viewport ? "touch-none overflow-hidden" : ""} ${grab ? grabbing ? "cursor-grabbing" : "cursor-grab" : ""}`}
+          style={fillViewport ? undefined : { width: `min(100%, calc(70dvh * ${source.width / source.height}))` }}
           aria-label={viewport ? viewportLabel : undefined}
           tabIndex={viewport ? 0 : undefined}
           onPointerEnter={viewport ? () => { pointerOver.current = true; } : undefined}
@@ -229,7 +235,8 @@ export default function RegisteredPlan({ resolvedImageUrl, imageLoadError, sourc
           onAuxClickCapture={viewport ? ignorePanClick : undefined}
         >
           {viewport ? (
-            <div className="relative" style={{
+            <div ref={drawing} className="relative" style={{
+              width: fillViewport ? `min(100cqw, calc(100cqh * ${source.width / source.height}))` : undefined,
               transform: `translate(${(0.5 - viewport.view.center[0]) * viewport.view.zoom * 100}%, ${(0.5 - viewport.view.center[1]) * viewport.view.zoom * 100}%) scale(${viewport.view.zoom})`,
               pointerEvents: grab ? "none" : undefined,
             }}>{imageMarkup}</div>

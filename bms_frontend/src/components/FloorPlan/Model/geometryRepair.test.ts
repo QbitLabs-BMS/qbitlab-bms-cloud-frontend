@@ -105,3 +105,14 @@ it("validates overlapping and stale selections before making any change", () => 
   const baseline = buildGeometryScene(geometry);
   expect(applyGeometryRepairs(geometry, [repair], baseline).geometry?.walls[0].end).toEqual([200.5, 100]);
 });
+
+it("does not repair away a wall carrying an explicit opening", () => {
+  const carrier = wall("carrier", [100, 140], [240, 140]);
+  const geometry = document([carrier, wall("duplicate", [100, 140], [240, 140])]);
+  geometry.doors = [{ id: "opening", placementMode: "WALL_CUT", start: [145, 140], end: [195, 140],
+    widthPx: 50, wallRefs: [carrier.id] }];
+  const forged = { id: "forged", wallIds: [carrier.id], message: "", severity: "warning", type: "duplicate",
+    repair: [{ before: carrier }] } as const;
+  expect(applyGeometryRepairs(geometry, [forged]).error).toMatch(/anchors opening/);
+  expect(geometry.doors[0].wallRefs).toEqual([carrier.id]);
+});

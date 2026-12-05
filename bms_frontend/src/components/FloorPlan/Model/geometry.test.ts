@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 
 import { buildGeometryScene, buildScene, calibrateScale, decodeBuildingModel, decodeFloorPlanDraft,
   disconnectedWallEndpoints, geometryEditIssue, isModelReviewed, isSimpleSourcePolygon, joinGeometryWalls,
-  placeGeometryOpening, reopenGeometryReview, snapWallPoint, sourceToWorld,
-  unresolvedElementCount, type BuildingPlan, type GeometryDocument, type PlanPoint } from "./geometry";
+  moveGeometryWall, openingAnchors, placeGeometryOpening, proposeGeometryOpening, reopenGeometryReview, snapWallPoint, sourceToWorld,
+  unresolvedElementCount, type BuildingPlan, type GeometryDocument, type OpeningPlacementMode, type PlanPoint, type SourcePoint } from "./geometry";
 
 const plan: BuildingPlan = {
   widthPixels: 1000,
@@ -305,34 +305,22 @@ it("protects opening gaps and their wall references while diagnosing disconnecte
   ] })).toMatch(/block the opening/);
 });
 
-it("adds and relocates openings by changing their wall gaps and retaining unrelated rooms and openings", () => {
-  const { geometry: document } = decodeFloorPlanDraft(envelope);
-  const quietRoom = { id: "quiet", polygon: [[3, 52], [17, 52], [17, 68], [3, 68]] as typeof document.rooms[0]["polygon"], ...reviewed };
-  const base = { ...document, rooms: [...document.rooms, quietRoom], walls: [
-    ...document.walls, { id: "run", start: [10, 30] as [number, number], end: [90, 30] as [number, number], thicknessPx: 4, ...reviewed },
-  ] };
-  const added = placeGeometryOpening(base, "doors", [25, 31], [40, 29], 3, () => "split", "door").next!;
-  expect(added.doors[0]).toMatchObject({ start: [25, 30], end: [40, 30], widthPx: 15, wallRefs: ["run", "split"] });
-  const moved = placeGeometryOpening(added, "doors", [50, 30], [60, 30], 3, () => "unused", "door", true).next!;
-  expect(moved.doors[0]).toMatchObject({ start: [50, 30], end: [60, 30], widthPx: 10, wallRefs: ["run", "split"] });
-  expect(moved.walls.find(({ id }) => id === "run")?.end).toEqual([50, 30]);
-  expect(moved.windows[0]).toBe(document.windows[0]);
-  expect(reopenGeometryReview(added, moved).rooms[1]).toBe(quietRoom);
-  expect(buildGeometryScene(moved).frames.length).toBeGreaterThan(0);
-});
-
 const gapWalls: GeometryDocument["walls"] = [
   { id: "near", start: [10, 30], end: [30, 30], thicknessPx: 8 },
   { id: "far", start: [50, 30], end: [95, 30], thicknessPx: 8 },
 ];
+const anchor = (wallId: string, point: SourcePoint) => ({ wallId, point });
+
+function openingDocument(walls = gapWalls): GeometryDocument {
+  return { ...decodeFloorPlanDraft(envelope).geometry, walls, doors: [], windows: [] };
+}
 
 it.each([
-  { thicknessPx: 10, end: [95, 30] as [number, number] },
-  { thicknessPx: 8, end: [95, 33] as [number, number] },
-])("places a renderer-valid opening across irregular, intact walls (%o)", (change) => {
-  const base = { ...decodeFloorPlanDraft(envelope).geometry, walls: [gapWalls[0], { ...gapWalls[1], ...change }], windows: [] };
-  const newWallId = () => { throw new Error("An opening in an existing gap must keep both walls."); };
-  const result = placeGeometryOpening(base, "windows", [51, 30], [29, 30], 2, newWallId, "new");
+  { thicknessPx: 10, end: [95, 30] as SourcePoint },
+  { thicknessPx: 8, end: [95, 33] as SourcePoint },
+])("places an aligned opening across compatible walls (%o)", (change) => {
+  const base = openingDocument([gapWalls[0], { ...gapWalls[1], ...change }]);
+  const result = placeGeometryOpening(base, "windows", "ALIGNED_GAP", anchor("far", [50, 30]), anchor("near", [30, 30]), "new");
   expect(result.issue).toBeUndefined();
   expect(result.next?.walls).toBe(base.walls);
   expect(result.opening).toMatchObject({ start: [50, 30], end: [30, 30], widthPx: 20, wallRefs: ["far", "near"] });
@@ -340,73 +328,152 @@ it.each([
   expect(joinGeometryWalls(result.next!, base.walls[0], base.walls[1], 25)).toBeUndefined();
 });
 
-it("snaps both opening edges to the vertical gap when a nearer perpendicular endpoint competes", () => {
-  const { geometry: document } = decodeFloorPlanDraft(envelope);
-  const base: GeometryDocument = { ...document, source: { ...document.source, height: 500 }, walls: [
-    ...document.walls,
+it("chooses compatible wall ends at a junction and rejects genuine selection ties", () => {
+  const base = openingDocument([
     { id: "wall-candidate-002", start: [45.4, 411.5], end: [58, 411.5], thicknessPx: 6.5 },
     { id: "vertical-top", start: [58.4, 386], end: [58.4, 412.4], thicknessPx: 6.5 },
     { id: "vertical-bottom", start: [58.4, 440], end: [58.4, 470], thicknessPx: 6.5 },
-  ] };
-  const newWallId = () => { throw new Error("Gap placement must keep existing walls."); };
-  const result = placeGeometryOpening(base, "windows", [58, 411.5], [58.4, 440], 2, newWallId, "new");
-  expect(result.issue).toBeUndefined();
-  expect(result.opening).toMatchObject({ start: [58.4, 412.4], end: [58.4, 440], wallRefs: ["vertical-top", "vertical-bottom"] });
-  expect(result.next?.windows.at(-1)).toBe(result.opening);
-  expect(result.next?.windows[0]).toBe(document.windows[0]);
-  expect(result.next?.walls).toBe(base.walls);
-});
-
-it("rejects tied opening pairs at a junction and accepts a more precise selection", () => {
+  ]);
+  base.source = { ...base.source, height: 500 };
+  const propose = (document: GeometryDocument, first: SourcePoint, second: SourcePoint, tolerance = 2) =>
+    proposeGeometryOpening(document, "windows", "ALIGNED_GAP", openingAnchors(document.walls, first, tolerance, true),
+      openingAnchors(document.walls, second, tolerance, true), "new");
+  expect(propose(base, [58, 411.5], [58.4, 440]).opening).toMatchObject({
+    start: [58.4, 412.4], end: [58.4, 440], wallRefs: ["vertical-top", "vertical-bottom"],
+  });
   const walls: GeometryDocument["walls"] = [
-    { id: "upper-left", start: [10, 30], end: [30, 30], thicknessPx: 4 },
-    { id: "upper-right", start: [70, 30], end: [95, 30], thicknessPx: 4 },
-    { id: "lower-left", start: [10, 32], end: [30, 32], thicknessPx: 4 },
-    { id: "lower-right", start: [70, 32], end: [95, 32], thicknessPx: 4 },
+    { id: "upper-left", start: [10, 30], end: [30, 30], thicknessPx: 2 },
+    { id: "upper-right", start: [70, 30], end: [95, 30], thicknessPx: 2 },
+    { id: "lower-left", start: [10, 32], end: [30, 32], thicknessPx: 2 },
+    { id: "lower-right", start: [70, 32], end: [95, 32], thicknessPx: 2 },
   ];
-  const base = { ...decodeFloorPlanDraft(envelope).geometry, walls, windows: [] };
-  const placeAt = (geometry: GeometryDocument, y: number) =>
-    placeGeometryOpening(geometry, "windows", [30, y], [70, y], 2, () => "unused", "new");
-  for (const geometry of [base, { ...base, walls: [...walls].reverse() }]) {
-    expect(placeAt(geometry, 31)).toEqual({ issue: expect.stringMatching(/Multiple wall pairs.*Zoom in/) });
+  expect(propose(openingDocument(walls), [30, 31], [70, 31]).issue).toMatch(/Multiple placements/);
+  expect(propose(openingDocument(walls), [30, 30], [70, 30]).opening?.wallRefs).toEqual(["upper-left", "upper-right"]);
+  const dense = Array.from({ length: 17 }, (_, index) => walls.slice(0, 2).map((wall) => ({ ...wall, id: wall.id + index }))).flat();
+  expect(propose(openingDocument(dense), [30, 30], [70, 30]).issue).toMatch(/Too many supports/);
+});
+
+it("matches backend opening attachment, angle, width and overlap limits", () => {
+  const base = openingDocument([
+    { id: "near", start: [10, 30], end: [30, 30], thicknessPx: 1 },
+    { id: "far", start: [110, 36], end: [140, 36], thicknessPx: 1 },
+  ]);
+  base.source = { ...base.source, width: 150 };
+  const place = (geometry: GeometryDocument, end: SourcePoint = [110, 36]) =>
+    placeGeometryOpening(geometry, "windows", "ALIGNED_GAP", anchor("near", [30, 30]), anchor("far", end), "aligned");
+  const { next, opening } = place(base);
+  expect(next).toBeDefined(); // An offset of exactly 6 px is supported even on thin walls.
+  const widthIssue = (delta: number) => geometryEditIssue(next!, { ...next!, windows: [{ ...opening!, widthPx: opening!.widthPx + delta }] });
+  expect(widthIssue(2)).toBeUndefined();
+  expect(widthIssue(2.001)).toMatch(/within 2 px/);
+  expect(place({ ...base, walls: [base.walls[0], { ...base.walls[1], start: [110, 36.01], end: [140, 36.01] }] }, [110, 36.01]).issue)
+    .toMatch(/within 5° and 6 px/);
+  expect(place({ ...base, walls: [
+    { ...base.walls[0], start: [10, 31.4] }, { ...base.walls[1], start: [110, 30], end: [140, 32.1] },
+  ] }, [110, 30]).issue).toMatch(/within 5°/);
+  expect(place(base, [123, 36]).issue).toMatch(/facing wall ends/);
+  expect(place(base, [109.99, 36]).issue).toMatch(/facing wall ends/);
+  const legacy = { ...opening!, placementMode: undefined, id: "legacy", widthPx: opening!.widthPx + 12 };
+  expect(geometryEditIssue(base, { ...base, doors: [legacy] })).toBeUndefined();
+  expect(place({ ...base, doors: [legacy] }).issue).toMatch(/overlaps another opening/);
+  expect(place({ ...base, doors: [{ ...legacy, id: "aligned", start: [1, 2], end: [3, 2] }] }).issue)
+    .toMatch(/overlaps another opening/);
+
+  const decoded = decodeFloorPlanDraft({ ...envelope, geometry: next });
+  expect(decoded.geometry.windows).toEqual(next!.windows);
+  for (const placementMode of ["UNKNOWN", null]) {
+    expect(decodeFloorPlanDraft({ ...envelope, geometry: { ...next!, windows: [{ ...opening, placementMode }] } }).geometryReadOnly)
+      .toBe(true);
   }
-  expect(placeAt(base, 30).opening?.wallRefs).toEqual(["upper-left", "upper-right"]);
 });
 
-it("asks for a tighter selection before evaluating a dense set of endpoint pairs", () => {
-  const walls: GeometryDocument["walls"] = Array.from({ length: 17 }, (_, index) => [
-    { id: `left-${index}`, start: [10, 20 + index], end: [30, 20 + index], thicknessPx: 4 },
-    { id: `right-${index}`, start: [70, 20 + index], end: [95, 20 + index], thicknessPx: 4 },
-  ] satisfies GeometryDocument["walls"]).flat();
-  const base = { ...decodeFloorPlanDraft(envelope).geometry, walls, windows: [] };
-  expect(placeGeometryOpening(base, "windows", [30, 28], [70, 28], 9, () => "unused", "new"))
-    .toEqual({ issue: expect.stringMatching(/Too many wall ends.*Zoom in/) });
+it("reassigns the backend-fixture entrance, removes an obsolete support atomically and cuts the bathroom wall", () => {
+  const base = openingDocument([
+    { id: "wall-candidate-009", start: [45.4, 411.5], end: [45.4, 513], thicknessPx: 6.7 },
+    { id: "wall-candidate-004", start: [91, 508.9], end: [146.5, 508.9], thicknessPx: 6.7 },
+    { id: "wall-candidate-003", start: [141, 455.6], end: [304, 455.6], thicknessPx: 8.6 },
+    { id: "wall-14", start: [45.4, 508.9], end: [70, 508.9], thicknessPx: 6.7 },
+  ]);
+  base.source = { ...base.source, width: 329, height: 711 };
+  base.doors = [{ id: "entrance", start: [70, 508.9], end: [91, 508.9], widthPx: 21,
+    wallRefs: ["wall-14", "wall-candidate-004"], ...reviewed }];
+  const original = structuredClone(base);
+  const entrance = (removeWallId?: string) => placeGeometryOpening(base, "doors", "CORNER_GAP",
+    anchor("wall-candidate-009", [45.4, 505.85]), anchor("wall-candidate-004", [91, 508.9]), "entrance", true, removeWallId);
+  expect(geometryEditIssue(base, { ...base, walls: base.walls.slice(0, 3) })).toMatch(/Reassign the opening/);
+  expect(entrance().issue).toMatch(/obstructed by wall wall-14/);
+  const corrected = entrance("wall-14").next!;
+  expect(corrected.doors[0]).toMatchObject({ id: "entrance", placementMode: "CORNER_GAP",
+    wallRefs: ["wall-candidate-009", "wall-candidate-004"] });
+  expect(corrected.walls).toEqual(base.walls.slice(0, 3));
+  const bathroom = placeGeometryOpening(corrected, "doors", "WALL_CUT",
+    anchor("wall-candidate-003", [205, 455.6]), anchor("wall-candidate-003", [232, 455.6]), "bathroom").next!;
+  expect(base).toEqual(original);
+  expect(bathroom.walls).toBe(corrected.walls);
+  expect(bathroom.doors[1]).toMatchObject({ wallRefs: ["wall-candidate-003"], widthPx: 27 });
+  expect(decodeFloorPlanDraft({ ...envelope, geometry: bathroom }).geometry.doors).toEqual(bathroom.doors);
+  expect(buildGeometryScene(bathroom).frames).toHaveLength(6);
+
+  const blocker = { id: "blocker", start: [218, 459] as SourcePoint, end: [218, 470] as SourcePoint, thicknessPx: 8 };
+  expect(geometryEditIssue(bathroom, { ...bathroom, walls: [...bathroom.walls, blocker] })).toMatch(/obstructed by wall blocker/);
+  expect(geometryEditIssue(bathroom, { ...bathroom, walls: [...bathroom.walls, { ...blocker, thicknessPx: 6 }] })).toBeUndefined();
+  const carrier = bathroom.walls[2];
+  const translated = moveGeometryWall(bathroom, { ...carrier, start: [141, 475.6], end: [304, 475.6] }).next!;
+  expect(translated.doors[1]).toMatchObject({ id: "bathroom", start: [205, 475.6], end: [232, 475.6], widthPx: 27,
+    wallRefs: ["wall-candidate-003"] });
+  expect(translated.doors[0]).toBe(bathroom.doors[0]);
+  expect(moveGeometryWall(bathroom, { ...carrier, end: [210, 455.6] }).issue).toMatch(/within the selected carrier/);
 });
 
-it("reports the endpoint, alignment, obstruction, overlap and reference failures individually", () => {
-  const base = { ...decodeFloorPlanDraft(envelope).geometry, walls: gapWalls, doors: [], windows: [] };
-  const place = (geometry: GeometryDocument, first: [number, number] = [30, 30], second: [number, number] = [50, 30]) =>
-    placeGeometryOpening(geometry, "windows", first, second, 2, () => "split", "new");
-  expect(place(base, [26, 29]).issue).toMatch(/first point/);
-  expect(place(base, [10, 30], [30, 30]).issue).toMatch(/Leave at least one source pixel of wall/);
-  expect(place(base, [20, 29], [20, 31]).issue).toMatch(/snapped edges on wall near are less than one source pixel/);
-  expect(place({ ...base, walls: [{ ...gapWalls[0], start: [29.5, 30] }, gapWalls[1]] }).issue)
-    .toMatch(/Wall near is shorter than one source pixel/);
-  expect(place({ ...base, walls: [gapWalls[0], { ...gapWalls[1], start: [50, 33], end: [95, 33] }] }, [30, 30], [50, 33]).issue)
-    .toMatch(/more than 5° from wall near/);
-  const offsetWalls: typeof gapWalls = [
-    { ...gapWalls[0], thicknessPx: 1 }, { ...gapWalls[1], start: [60, 32], end: [95, 32] },
-  ];
-  expect(place({ ...base, walls: offsetWalls }, [30, 30], [60, 32]).issue).toMatch(/centreline of wall near/);
-  expect(place({ ...base, walls: [...gapWalls, { id: "cross", start: [40, 21], end: [40, 39], thicknessPx: 4 }] }).issue)
-    .toMatch(/Wall cross crosses/);
+it("accepts either corner order and rejects backwards aligned support", () => {
+  const base = openingDocument([
+    { id: "perpendicular", start: [30, 10], end: [30, 50], thicknessPx: 6 },
+    { id: "aligned", start: [60, 30], end: [90, 30], thicknessPx: 6 },
+  ]);
+  const first = anchor("aligned", [60, 30]), second = anchor("perpendicular", [30, 30]);
+  const corner = placeGeometryOpening(base, "doors", "CORNER_GAP", first, second, "corner").next!;
+  const moved = moveGeometryWall(corner, { ...base.walls[0], start: [29, 10], end: [29, 50] }).next!;
+  expect(moved.doors[0]).toMatchObject({ id: "corner", start: first.point, end: [29, 30], widthPx: 31,
+    wallRefs: ["aligned", "perpendicular"] });
+  const slid = moveGeometryWall(corner, { ...base.walls[1], start: [60, 36], end: [90, 36] }).next!;
+  expect(slid.doors[0]).toMatchObject({ id: "corner", start: [60, 36], end: [30, 36], widthPx: 30,
+    wallRefs: ["aligned", "perpendicular"] });
+  expect(moveGeometryWall(corner, { ...base.walls[0], start: [29, 10], end: [48, 50] }).issue).toMatch(/perpendicular wall/);
+  expect(placeGeometryOpening({ ...base, walls: [base.walls[0], { ...base.walls[1], end: [40, 30] }] },
+    "doors", "CORNER_GAP", first, second, "corner").issue).toMatch(/extending away/);
 
-  const opening = place(base).opening!;
-  expect(place({ ...base, doors: [{ ...opening, id: "existing door" }] }).issue).toMatch(/overlaps opening existing door/);
-  const badReference = { ...base, windows: [{ ...opening, wallRefs: ["near", "missing"] as [string, string] }] };
-  expect(placeGeometryOpening(badReference, "windows", [30, 30], [50, 30], 2, () => "split", opening.id, true).issue)
-    .toMatch(/attached to distinct walls/);
+  const aligned = placeGeometryOpening(openingDocument(), "doors", "ALIGNED_GAP",
+    anchor("near", [30, 30]), anchor("far", [50, 30]), "aligned").next!;
+  const movedAligned = moveGeometryWall(aligned, { ...gapWalls[1], start: [55, 30] }).next!;
+  expect(movedAligned.doors[0]).toMatchObject({ id: "aligned", start: [30, 30], end: [55, 30], widthPx: 25,
+    wallRefs: ["near", "far"] });
 });
+
+it.each(["ALIGNED_GAP", "CORNER_GAP", "WALL_CUT"] as OpeningPlacementMode[])(
+  "renders clear door and window volumes, with a single header and the correct sill for %s", (mode) => {
+    const carrier = { id: "carrier", start: [10, 30] as SourcePoint, end: [95, 30] as SourcePoint, thicknessPx: 8 };
+    const perpendicular = { id: "perpendicular", start: [30, 10] as SourcePoint, end: [30, 50] as SourcePoint, thicknessPx: 8 };
+    const base = openingDocument(mode === "WALL_CUT" ? [carrier] : mode === "CORNER_GAP" ? [perpendicular, gapWalls[1]] : gapWalls);
+    const first = anchor(base.walls[0].id, [30, 30]);
+    const second = anchor(base.walls.at(-1)!.id, [50, 30]);
+    for (const layer of ["doors", "windows"] as const) {
+      const result = placeGeometryOpening(base, layer, mode, first, second, "opening");
+      expect(result.issue).toBeUndefined();
+      const scene = buildGeometryScene({ ...result.next!, scale: { calibrated: true, metersPerPixel: 0.02 } });
+      const through = (height: number) => wallHits(scene, [0.79, height, 0], [0, 0, 1]);
+      expect(through(1.45)).toHaveLength(0);
+      expect(through(2.7)).toHaveLength(1);
+      expect(through(0.4)).toHaveLength(layer === "windows" ? 1 : 0);
+      if (mode === "WALL_CUT") {
+        expect(scene.walls.every(({ wallId }) => wallId === carrier.id)).toBe(true);
+        expect(scene.wallMesh?.exposed.some(({ wallId }) => wallId === carrier.id)).toBe(true);
+      }
+      if (mode === "CORNER_GAP") expect(wallHits(scene, [0.63, 1.45, 0.58], [0, 0, 1])
+        .every(({ point }) => point.z >= 0.68 - 0.00001)).toBe(true);
+      expect(scene.glazing).toHaveLength(layer === "windows" ? 1 : 0);
+    }
+  },
+);
 
 it("unions L, T and cross junctions while preserving exposed side ownership", () => {
   const scene = buildScene({ ...plan, openings: [], walls: [

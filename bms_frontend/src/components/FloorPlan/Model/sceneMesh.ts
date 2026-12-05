@@ -18,7 +18,7 @@ export type WallFace = {
 
 export type WallMesh = { positions: number[]; faces: (WallFace | undefined)[]; exposed: WallFace[] };
 type Solid = ModelBox & { wallId?: string };
-type Footprint = Region & { solid: Solid; bottom: number; top: number };
+type Footprint = Region & { solid: Solid; bottom: number; top: number; originalSides: Polygon };
 
 function cross(a: PlanPoint, b: PlanPoint, p: PlanPoint) {
   return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
@@ -168,10 +168,8 @@ function footprint(solid: Solid): Footprint {
   const cos = Math.cos(rotationY), sin = Math.sin(rotationY);
   const corners: PlanPoint[] = [[-width / 2, -depth / 2], [width / 2, -depth / 2],
     [width / 2, depth / 2], [-width / 2, depth / 2]];
-  return {
-    ...region(corners.map(([u, v]) => [x + u * cos + v * sin, z - u * sin + v * cos])),
-    solid, bottom: y - height / 2, top: y + height / 2,
-  };
+  const originalSides: Polygon = corners.map(([u, v]) => [x + u * cos + v * sin, z - u * sin + v * cos]);
+  return { ...region(originalSides), originalSides, solid, bottom: y - height / 2, top: y + height / 2 };
 }
 
 // Return the interval of an edge covered by a neighboring footprint. A shared edge
@@ -196,8 +194,39 @@ function coveredEdge(a: PlanPoint, b: PlanPoint, other: Polygon, neighborOwnsTie
   return [from, to] as const;
 }
 
-export function buildWallMesh(solids: readonly Solid[]): WallMesh {
-  const footprints = solids.map(footprint);
+function mountingSide({ polygon, solid, originalSides }: Footprint, edge: number): WallFace["side"] | undefined {
+  if (!solid.wallId) return;
+  if (polygon === originalSides) return edge === 0 ? -1 : edge === 2 ? 1 : undefined;
+  for (const side of [0, 2] as const) {
+    const a = originalSides[side], b = originalSides[side + 1];
+    const tolerance = EPSILON * Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (Math.abs(cross(a, b, polygon[edge])) <= tolerance &&
+        Math.abs(cross(a, b, polygon[(edge + 1) % polygon.length])) <= tolerance) return side === 0 ? -1 : 1;
+  }
+}
+
+export function buildWallMesh(solids: readonly Solid[], openings: readonly ModelBox[] = []): WallMesh {
+  const voids = openings.map(footprint);
+  const nearVoid = voids.length ? spatialIndex(voids) : undefined;
+  const footprints = solids.flatMap((solid) => {
+    const wall = footprint(solid);
+    const cuts = (nearVoid?.(wall.bounds) ?? []).map((index) => voids[index])
+      .filter((cut) => cut.bottom < wall.top - EPSILON && cut.top > wall.bottom + EPSILON);
+    if (!cuts.length) return [wall];
+    const elevations = [...new Set([wall.bottom, wall.top, ...cuts.flatMap((cut) =>
+      [Math.max(wall.bottom, cut.bottom), Math.min(wall.top, cut.top)])])].sort((a, b) => a - b);
+    return elevations.slice(1).flatMap((top, index) => {
+      const bottom = elevations[index];
+      if (top - bottom <= EPSILON) return [];
+      let pieces = [wall.polygon];
+      for (const cut of cuts) {
+        if (cut.bottom > bottom + EPSILON || cut.top < top - EPSILON) continue;
+        pieces = pieces.flatMap((piece) => subtract(piece, cut));
+        if (pieces.length > 20_000) throw new RangeError("Wall mesh exceeds the rendering limit");
+      }
+      return pieces.map((piece) => ({ ...wall, ...region(piece), bottom, top }));
+    });
+  });
   const nearby = spatialIndex(footprints);
   const mesh: WallMesh = { positions: [], faces: [], exposed: [] };
   footprints.forEach(({ polygon, bounds, bottom, top, solid }, owner) => {
@@ -228,7 +257,7 @@ export function buildWallMesh(solids: readonly Solid[]): WallMesh {
       const covers = neighbors.flatMap((index) => {
         const other = footprints[index];
         if (other.top <= bottom + EPSILON || other.bottom >= top - EPSILON) return [];
-        const priority = (footprint: Footprint, edgeIndex: number) => footprint.solid.wallId ? edgeIndex % 2 === 0 ? 2 : 1 : 0;
+        const priority = (footprint: Footprint, edgeIndex: number) => footprint.solid.wallId ? mountingSide(footprint, edgeIndex) ? 2 : 1 : 0;
         const own = priority(footprints[owner], edge);
         const interval = coveredEdge(a, b, other.polygon, (otherEdge) => {
           const competing = priority(other, otherEdge);
@@ -249,8 +278,9 @@ export function buildWallMesh(solids: readonly Solid[]): WallMesh {
           const start = interpolate(a, b, from), end = interpolate(a, b, to);
           const [x, z] = start, [u, v] = end;
           mesh.positions.push(x, low, z, u, high, v, u, low, v, x, low, z, x, high, z, u, high, v);
-          const exposed = solid.wallId && (edge === 0 || edge === 2)
-            ? { wallId: solid.wallId, side: edge === 0 ? -1 as const : 1 as const, start, end, bottom: low, top: high }
+          const side = mountingSide(footprints[owner], edge);
+          const exposed = solid.wallId && side
+            ? { wallId: solid.wallId, side, start, end, bottom: low, top: high }
             : undefined;
           mesh.faces.push(exposed, exposed);
           if (exposed) mesh.exposed.push(exposed);

@@ -34,9 +34,11 @@ vi.mock("./BuildingModelViewer", () => ({
 }));
 
 vi.mock("./FloorPlanGeometryEditor", () => ({
-  default: ({ geometry, imageUrl, busy, manual, onChange, onVerification, undo, redo, repairTarget, repairIssues, repairBaseline }:
+  default: ({ geometry, imageUrl, busy, manual, onChange, onVerification, undo, redo, repairTarget, repairIssues, repairBaseline, actions, feedback }:
     ComponentProps<typeof FloorPlanGeometryEditor>) => (
     <div>
+      {actions}
+      {feedback}
       <output aria-label="Editor wall height">{geometry.wallHeightMeters}</output>
       {manual && <>
         <output aria-label="Manual source URL">{imageUrl}</output>
@@ -657,7 +659,7 @@ describe("admin geometry correction", () => {
         { id: "before", start: vertical ? [start[0], start[1] - 20] : [start[0] - 20, start[1]], end: start, thicknessPx: 6.5 },
         { id: "after", start: end, end: vertical ? [end[0], end[1] + 20] : [end[0] + 20, end[1]], thicknessPx: 6.5 },
       ],
-      windows: [{ id: "da9ee658-dfb7-4e7c-9599-7927575eb61f", start, end, widthPx, wallRefs: ["before", "after"] }],
+      windows: [{ id: "da9ee658-dfb7-4e7c-9599-7927575eb61f", start, end, widthPx, wallRefs: ["before", "after"], placementMode: "ALIGNED_GAP" }],
     };
     return { ...modelPayload, revisionNo: 4, geometry };
   }
@@ -679,7 +681,10 @@ describe("admin geometry correction", () => {
       expect(path).toBe(`${modelPath}/drafts/${persisted.revisionId}`);
       const { expectedRevisionNo, geometry } = JSON.parse(options.body) as { expectedRevisionNo: number; geometry: GeometryDocument };
       expect(expectedRevisionNo).toBe(persisted.revisionNo);
-      expect(geometry.windows[0].widthPx).toBe(expectedRevisionNo === 4 ? submittedWidth : storedWidth);
+      expect(geometry.windows[0]).toMatchObject({
+        widthPx: expectedRevisionNo === 4 ? submittedWidth : storedWidth,
+        placementMode: "ALIGNED_GAP", wallRefs: ["before", "after"],
+      });
       persisted = {
         ...persisted, revisionNo: expectedRevisionNo + 1,
         revisionId: expectedRevisionNo === 4 ? savedRevisionId : successorId,
@@ -717,6 +722,8 @@ describe("admin geometry correction", () => {
       { ...stored, id: "another-window" },
       { ...stored, start: [45.00000000000001, 316] },
       { ...stored, wallRefs: ["after", "before"] },
+      { ...stored, placementMode: undefined },
+      { ...stored, placementMode: "CORNER_GAP" },
       { ...stored, manualReview: true },
     ] satisfies GeometryDocument["windows"]) {
       expect(matchesSavedDraft({ ...saved, geometry: { ...saved.geometry, windows: [window] } }, base, base.geometry)).toBe(false);
@@ -794,10 +801,10 @@ describe("admin geometry correction", () => {
     expect(readSignal?.aborted).toBe(true);
 
     openFloorPlan("admin");
-    const check = await screen.findByRole("button", { name: "Check save outcome" });
-    await waitFor(() => expect(check).toBeEnabled());
+    const check = () => screen.getByRole("button", { name: "Check save outcome" });
+    await waitFor(() => expect(check()).toBeEnabled());
     expect(screen.getByRole("button", { name: "Make test correction" })).toBeDisabled();
-    fireEvent.click(check);
+    fireEvent.click(check());
     expect(await screen.findByText("Draft revision 2 saved. Ready to publish.")).toBeVisible();
     expect(putCount()).toBe(1);
   });

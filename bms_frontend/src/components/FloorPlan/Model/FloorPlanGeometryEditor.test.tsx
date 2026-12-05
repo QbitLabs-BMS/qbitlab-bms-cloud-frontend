@@ -53,10 +53,11 @@ async function loadPlan(width = 100, height = 80) {
   fireEvent.load(photo);
 }
 
-function planClick([x, y]: SourcePoint) {
+function planClick([x, y]: SourcePoint, bounds = new DOMRect(20, 40, 500, 400)) {
   const overlay = screen.getByLabelText("Geometry overlay");
-  overlay.getBoundingClientRect = () => new DOMRect(20, 40, 500, 400);
-  fireEvent.click(overlay, { clientX: 20 + x * 5, clientY: 40 + y * 5 });
+  const [, , width, height] = overlay.getAttribute("viewBox")!.split(" ").map(Number);
+  overlay.getBoundingClientRect = () => bounds;
+  fireEvent.click(overlay, { clientX: bounds.x + x * bounds.width / width, clientY: bounds.y + y * bounds.height / height });
 }
 
 function button(name: string | RegExp) {
@@ -119,14 +120,7 @@ it("corrects openings and polygons without clearing review flags or creating orp
   fireEvent.click(button("Move End"));
   planClick([51, 10]);
   expect(current()?.windows[0]).toMatchObject({ end: [51, 10], manualReview: true });
-  fireEvent.click(button("Add wall"));
-  planClick([50, 10]);
-  planClick([50, 30]);
-  const addedId = current()!.walls[2].id;
-  select("windows", "Window");
-  fireEvent.change(screen.getByLabelText("End wall"), { target: { value: addedId } });
-  expect(current()?.windows[0].wallRefs).toEqual(["left", addedId]);
-  select("walls", addedId);
+  select("walls", "right");
   expect(button(/^Remove Wall/)).toBeDisabled();
   select("rooms", "Room");
   fireEvent.click(button("Move Vertex 2"));
@@ -161,7 +155,7 @@ it("draws and corrects a complete manual model in the registered image's pixel f
 
   fireEvent.click(button("Draw building boundary"));
   const boundary: SourcePoint[] = [[5, 5], [95, 5], [95, 75], [5, 75]];
-  boundary.forEach(planClick);
+  boundary.forEach((point) => planClick(point));
   fireEvent.click(button("Finish outline"));
   fireEvent.click(button("Add room"));
   [[8, 15], [92, 15], [92, 70], [8, 70]].forEach(([x, y]) => planClick([x, y]));
@@ -179,7 +173,7 @@ it("draws and corrects a complete manual model in the registered image's pixel f
   fireEvent.click(button("Add door"));
   planClick([29, 10]);
   planClick([70, 18]);
-  expect(screen.getByRole("alert")).toHaveTextContent(/No wall endpoint is close enough to the second point/);
+  expect(screen.getByRole("alert")).toHaveTextContent(/Select a wall endpoint beside the gap/);
   expect(screen.queryByRole("button", { name: "Confirm opening placement" })).not.toBeInTheDocument();
   planClick([51, 10]);
   expect(screen.getByLabelText("Snapped first edge")).toHaveAttribute("cx", "30");
@@ -189,7 +183,7 @@ it("draws and corrects a complete manual model in the registered image's pixel f
   fireEvent.click(button("Move End"));
   planClick([51, 10]);
   expect(current()?.doors[0]).toMatchObject({
-    start: [30, 10], end: [51, 10], widthPx: 21, wallRefs: current()?.walls.map(({ id }) => id),
+    start: [30, 10], end: [51, 10], widthPx: 21, placementMode: "ALIGNED_GAP", wallRefs: current()?.walls.map(({ id }) => id),
   });
   expect(manualGeometryIssue(current()!)).toBeUndefined();
   expect(current()?.reviewConfirmed).toBe(false);
@@ -447,6 +441,7 @@ function navigationViewport() {
   const viewport = screen.getByLabelText("Plan viewport") as HTMLDivElement;
   const overlay = screen.getByLabelText("Geometry overlay");
   viewport.getBoundingClientRect = () => new DOMRect(20, 40, 500, 400);
+  overlay.parentElement!.getBoundingClientRect = () => new DOMRect(20, 40, 500 * view().zoom, 400 * view().zoom);
   viewport.setPointerCapture = vi.fn();
   const view = () => {
     const [x, y, zoom] = overlay.parentElement!.style.transform.match(/-?[\d.]+/g)!.map(Number);
@@ -536,4 +531,111 @@ it("plan navigation centres the located wall and follows next and previous issue
   fireEvent.click(button("Previous issue"));
   expect(view().center[0]).toBeCloseTo(0.125);
   expect(view().center[1]).toBeCloseTo(15 / 80);
+});
+
+it("preserves the editing target, review selection and snapped wall-cut operation across viewport changes", async () => {
+  const { current, changed, verification } = open({
+    ...geometry, doors: [], windows: [], walls: [
+      { id: "carrier", start: [10, 30], end: [90, 30], thicknessPx: 6, manualReview: true },
+    ],
+  });
+  await loadPlan();
+  select("walls", "carrier");
+  const review = screen.getByRole("checkbox", { name: "Building boundary" });
+  fireEvent.click(review);
+  fireEvent.click(button("Zoom in"));
+  const overlay = screen.getByLabelText("Geometry overlay");
+  const transform = overlay.parentElement!.style.transform;
+  fireEvent.click(button("Add window"));
+  fireEvent.change(screen.getByLabelText("Placement mode"), { target: { value: "WALL_CUT" } });
+  planClick([23, 30]);
+  fireEvent.click(button("Expand editor"));
+  fireEvent.change(screen.getByLabelText("Properties panel width"), { target: { value: "36" } });
+  fireEvent.click(button("Collapse properties"));
+  fireEvent.click(button("Show properties"));
+  expect(screen.getByLabelText("Geometry overlay")).toBe(overlay);
+  expect(overlay.parentElement!.style.transform).toBe(transform);
+  expect(review).toBeChecked();
+  expect(screen.getByLabelText("Editing target")).toHaveValue(JSON.stringify(["walls", "carrier"]));
+  planClick([46, 30], new DOMRect(60, 85, 800, 640));
+  fireEvent.click(button("Restore editor"));
+  expect(screen.getByLabelText("Snapped first edge")).toHaveAttribute("cx", "23");
+  expect(screen.getByLabelText("Snapped second edge")).toHaveAttribute("cx", "46");
+  expect(changed).not.toHaveBeenCalled();
+  fireEvent.click(button("Confirm opening placement"));
+  expect(current()?.walls).toHaveLength(1);
+  expect(current()?.windows[0]).toMatchObject({ placementMode: "WALL_CUT", wallRefs: ["carrier"],
+    start: [23, 30], end: [46, 30], widthPx: 23 });
+  expect(verification).toHaveBeenCalledTimes(1);
+});
+
+it("previews and applies the entrance reassignment and obsolete wall removal as one reversible edit", async () => {
+  const original: GeometryDocument = {
+    ...geometry, windows: [],
+    source: { ...geometry.source, width: 329, height: 711 },
+    walls: [
+      { id: "wall-candidate-009", start: [45.4, 411.5], end: [45.4, 513], thicknessPx: 6.7 },
+      { id: "wall-candidate-004", start: [91, 508.9], end: [146.5, 508.9], thicknessPx: 6.7 },
+      { id: "wall-14", start: [45.4, 508.9], end: [70, 508.9], thicknessPx: 6.7 },
+    ],
+    doors: [{ id: "entrance", start: [70, 508.9], end: [91, 508.9], widthPx: 21, wallRefs: ["wall-14", "wall-candidate-004"] }],
+  };
+  const commit = vi.fn();
+  function Harness() {
+    const [history, setHistory] = useState({ current: original } as
+      { current: GeometryDocument; before?: GeometryDocument; after?: GeometryDocument });
+    return <FloorPlanGeometryEditor imageUrl="/plan/file" geometry={history.current} busy={false}
+      onChange={(current) => { commit(current); setHistory({ current, before: history.current }); }}
+      onVerification={() => undefined}
+      undo={history.before ? () => setHistory({ current: history.before!, after: history.current }) : undefined}
+      redo={history.after ? () => setHistory({ current: history.after!, before: history.current }) : undefined} />;
+  }
+  render(<Harness />);
+  await loadPlan(329, 711);
+  select("doors", "entrance");
+  fireEvent.click(button("Reassign opening"));
+  fireEvent.change(screen.getByLabelText("Placement mode"), { target: { value: "CORNER_GAP" } });
+  fireEvent.change(screen.getByLabelText("Perpendicular wall"), { target: { value: "wall-candidate-009" } });
+  fireEvent.change(screen.getByLabelText("Aligned wall"), { target: { value: "wall-candidate-004" } });
+  const pickEdges = () => {
+    planClick([45.4, 505.85]);
+    planClick([91, 508.9]);
+  };
+  pickEdges();
+  expect(screen.getByRole("alert")).toHaveTextContent(/obstructed by wall wall-14/);
+  fireEvent.change(screen.getByLabelText("Remove old supporting wall"), { target: { value: "wall-14" } });
+  pickEdges();
+  expect(screen.getByLabelText("Snapped opening preview")).toBeVisible();
+  expect(screen.getByLabelText("Wall to remove: wall-14")).toBeVisible();
+  expect(commit).not.toHaveBeenCalled();
+  fireEvent.click(button("Confirm reassignment and wall removal"));
+  expect(commit).toHaveBeenCalledTimes(1);
+  expect(commit.mock.lastCall?.[0].doors[0]).toMatchObject({ id: "entrance", placementMode: "CORNER_GAP",
+    wallRefs: ["wall-candidate-009", "wall-candidate-004"], manualReview: true });
+  expect(screen.queryByLabelText("Wall 3 (wall-14)")).toBeNull();
+  fireEvent.click(button("Undo"));
+  expect(screen.getByLabelText("Geometry overlay").querySelector('[aria-label="Wall 3 (wall-14)"]')).toBeVisible();
+  fireEvent.click(button("Redo"));
+  expect(screen.queryByLabelText("Wall 3 (wall-14)")).toBeNull();
+});
+
+it("previews coordinated wall and opening changes and rejects an invalid subsequent move", async () => {
+  const { changed, current } = open({
+    ...geometry, windows: [],
+    doors: [{ ...geometry.doors[0], placementMode: "ALIGNED_GAP" }],
+  });
+  await loadPlan();
+  select("walls", "right");
+  fireEvent.click(button("Move Start"));
+  planClick([56, 10]);
+  expect(changed).not.toHaveBeenCalled();
+  fireEvent.click(button("Confirm wall move"));
+  expect(current()?.doors[0]).toMatchObject({ id: "Door", wallRefs: ["left", "right"] });
+  expect(current()?.doors[0].end[0]).toBeCloseTo(56, 10);
+  expect(current()?.doors[0].widthPx).toBeCloseTo(26, 10);
+  fireEvent.click(button("Move Start"));
+  planClick([55, 35]);
+  expect(screen.getByRole("alert")).toHaveTextContent(/Aligned gap requires/);
+  expect(screen.queryByRole("button", { name: "Confirm wall move" })).toBeNull();
+  expect(changed).toHaveBeenCalledTimes(1);
 });

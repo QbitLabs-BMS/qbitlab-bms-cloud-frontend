@@ -1,5 +1,5 @@
 import { isAlignedPlacement, isStaleWall, type EquipmentLayer } from "@/components/Equipment/equipmentPlacement";
-import { Box, Map, Pencil } from "lucide-react";
+import { Box, Map as MapIcon, Pencil } from "lucide-react";
 import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { floorPlanModelApi, isSameDraftRevision, matchesSavedDraft,
@@ -207,9 +207,31 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     const current = equipment?.placements.filter((item) => item.wallId && item.mountingMode === "WALL" &&
       !isStaleWall(item, published)) ?? [];
     const ids = changedWallIds(published.geometry, draftGeometry);
+    for (const layer of ["doors", "windows"] as const) {
+      const earlier = new Map(published.geometry[layer].map((opening) => [opening.id, opening]));
+      const next = new Map(draftGeometry[layer].map((opening) => [opening.id, opening]));
+      for (const id of new Set([...earlier.keys(), ...next.keys()])) {
+        const before = earlier.get(id);
+        const after = next.get(id);
+        if (!before?.placementMode && !after?.placementMode) continue;
+        const placement = (opening: typeof before) => opening &&
+          [opening.placementMode, opening.wallRefs, opening.start, opening.end];
+        if (JSON.stringify(placement(before)) !== JSON.stringify(placement(after))) {
+          for (const wallId of [...before?.wallRefs ?? [], ...after?.wallRefs ?? []]) ids.add(wallId);
+        }
+      }
+    }
     const heightChanged = published.geometry.wallHeightMeters !== draftGeometry.wallHeightMeters;
     return { current: current.length, affected: current.filter((item) => heightChanged || (item.wallId && ids.has(item.wallId))) };
   }, [audience, draftGeometry, equipment, model.published]);
+
+  const equipmentWallWarning = !!wallBindings?.current && (
+    <p className="text-sm text-amber-200">
+      {wallBindings.affected.length > 0 && `Draft changes affect the mounting walls for ${wallBindings.affected.map((item) => item.itemName).join(", ")}. `}
+      Publishing makes {wallBindings.current} existing {wallBindings.current === 1 ? "wall reference" : "wall references"} stale.
+      Equipment poses are retained.
+    </p>
+  );
 
   const previewAvailable = !!draftScene;
   const saveUnconfirmed = !!working?.attemptedGeometry;
@@ -480,7 +502,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             aria-pressed={view === "plan"}
             onClick={() => setSelectedView("plan")}
           >
-            <Map size={16} aria-hidden /> 2D Plan
+            <MapIcon size={16} aria-hidden /> 2D Plan
           </BmsButton>
           {model.published && (
             <BmsButton type="button" size="sm" variant={view === "published" ? "primary" : "secondary"}
@@ -574,14 +596,8 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           {model.draftProblem && <p className="text-amber-200">{model.draftProblem}</p>}
           {audience === "admin" && <p>Published revision {model.published?.revisionNo ?? "—"} · Draft revision {model.draft?.revisionNo ?? "—"}</p>}
           {working && <p>Unsaved geometry corrections for model revision {working.base.revisionNo}.</p>}
-          {!!wallBindings?.current && (
-            <p className="text-amber-200">
-              {wallBindings.affected.length > 0 && `Draft changes affect the mounting walls for ${wallBindings.affected.map((item) => item.itemName).join(", ")}. `}
-              Publishing makes {wallBindings.current} existing {wallBindings.current === 1 ? "wall reference" : "wall references"} stale.
-              Equipment poses are retained.
-            </p>
-          )}
-          {saveMessage && <p className="text-amber-200">{saveMessage}</p>}
+          {!(canEdit && view === "editor" && originalImageUrl) && equipmentWallWarning}
+          {saveMessage && !(canEdit && view === "editor" && originalImageUrl) && <p className="text-amber-200">{saveMessage}</p>}
         </div>
       </BmsCard>
 
@@ -591,53 +607,56 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
         </div>
       )}
       {showManual && (
-        <div className="space-y-3">
-          <FloorPlanGeometryEditor key={manualSourceKey} manual
-            imageUrl={manual.source.originalFileUrl} geometry={manual.geometry} busy={manualBlocked} repairDisabled
-            onChange={(geometry) => setManual({ ...manual, geometry })}
-            onVerification={(ready) => setVerifiedSource(ready ? manualSourceKey : undefined)} />
-          {manualIssue && <p className="text-sm text-slate-300">{manualIssue}</p>}
-          <div className="flex flex-wrap gap-2">
+        <FloorPlanGeometryEditor key={manualSourceKey} manual
+          imageUrl={manual.source.originalFileUrl} geometry={manual.geometry} busy={manualBlocked} repairDisabled
+          onChange={(geometry) => setManual({ ...manual, geometry })}
+          onVerification={(ready) => setVerifiedSource(ready ? manualSourceKey : undefined)}
+          feedback={manualIssue && <p className="text-sm text-slate-300">{manualIssue}</p>}
+          actions={<>
             <BmsButton type="button" size="sm" disabled={manualBlocked || !!manualIssue || verifiedSource !== manualSourceKey}
               onClick={() => void saveManual()}>{saving ? "Saving…" : "Save manual draft"}</BmsButton>
             <BmsButton type="button" size="sm" variant="secondary" disabled={saving} onClick={() => {
               setManual(undefined);
               setSelectedView("plan");
             }}>Discard manual model</BmsButton>
-          </div>
-        </div>
+          </>} />
       )}
       {canEdit && view === "editor" && originalImageUrl && (
-        <div className="space-y-3">
-          <FloorPlanGeometryEditor
-            key={editorSourceKey}
-            imageUrl={originalImageUrl}
-            originalImage={!!registered}
-            geometry={working?.geometry ?? base.geometry}
-            busy={saving || saveUnconfirmed}
-            repairDisabled={!canRepair}
-            repairIssues={editorIssues}
-            repairTarget={repairTarget}
-            repairBaseline={editorScene}
-            onChange={recordGeometry}
-            onVerification={(ready) => setVerifiedSource(ready ? editorSourceKey : undefined)}
-            undo={activeHistory?.past.length ? () => restoreGeometry("undo") : undefined}
-            redo={activeHistory?.future.length ? () => restoreGeometry("redo") : undefined}
-          />
-          {hasConflict && (!saveUnconfirmed || conflict) && (
-            <p role="alert" className="text-sm text-amber-200">
-              The draft or source changed on the server. Your unsaved corrections remain on the original draft.
-            </p>
-          )}
-          {saveUnconfirmed && !saving && !saveMessage && (
-            <p className="text-sm text-slate-300">Editing is paused while the previous save outcome is unresolved.</p>
-          )}
-          {working && !workingValid && (
-            <p role="alert" className="text-sm text-amber-200">
-              Correct invalid geometry before saving. {workingScene?.invalidElementIds?.join(", ")}
-            </p>
-          )}
-          <div className="flex flex-wrap gap-2">
+        <FloorPlanGeometryEditor
+          key={editorSourceKey}
+          imageUrl={originalImageUrl}
+          originalImage={!!registered}
+          geometry={working?.geometry ?? base.geometry}
+          busy={saving || saveUnconfirmed}
+          repairDisabled={!canRepair}
+          repairIssues={editorIssues}
+          repairTarget={repairTarget}
+          repairBaseline={editorScene}
+          onChange={recordGeometry}
+          onVerification={(ready) => setVerifiedSource(ready ? editorSourceKey : undefined)}
+          undo={activeHistory?.past.length ? () => restoreGeometry("undo") : undefined}
+          redo={activeHistory?.future.length ? () => restoreGeometry("redo") : undefined}
+          feedback={<>
+            {equipmentWallWarning}
+            {hasConflict && (!saveUnconfirmed || conflict) && (
+              <p role="alert" className="text-sm text-amber-200">
+                The draft or source changed on the server. Your unsaved corrections remain on the original draft.
+              </p>
+            )}
+            {saveMessage && <p className="text-sm text-amber-200">{saveMessage}</p>}
+            {saveUnconfirmed && !saving && !saveMessage && (
+              <p className="text-sm text-slate-300">Editing is paused while the previous save outcome is unresolved.</p>
+            )}
+            {working && !workingValid && (
+              <p role="alert" className="text-sm text-amber-200">
+                Correct invalid geometry before saving. {workingScene?.invalidElementIds?.join(", ")}
+              </p>
+            )}
+            {hasConflict && !saveUnconfirmed && checkedLatest && !newestBase && (
+              <p className="text-sm text-slate-300">You can keep editing this local copy or discard it and reload the current model.</p>
+            )}
+          </>}
+          actions={<>
             <BmsButton type="button" size="sm" variant="secondary" disabled={!previewAvailable && !model.published}
               onClick={() => setSelectedView(previewAvailable ? "model" : "published")}>Preview in 3D</BmsButton>
             <BmsButton type="button" size="sm" disabled={!canSave || saving}
@@ -658,11 +677,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
                 {newestBase ? "Discard edits and use latest draft" : "Discard corrections"}
               </BmsButton>
             )}
-          </div>
-          {hasConflict && !saveUnconfirmed && checkedLatest && !newestBase && (
-            <p className="text-sm text-slate-300">You can keep editing this local copy or discard it and reload the current model.</p>
-          )}
-        </div>
+          </>} />
       )}
       {showModel && scene && (
         <div className="space-y-2">
