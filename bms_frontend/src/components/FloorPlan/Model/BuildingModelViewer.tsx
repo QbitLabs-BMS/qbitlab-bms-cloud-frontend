@@ -1,7 +1,15 @@
+import { BmsApi, type HvacDto } from "@/api/bms";
+import { HvacFaultApi } from "@/api/hvacFaults";
+import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
+import { equipmentTelemetry, useSiteHvacTelemetry, type HvacOperationalState } from "@/hooks/useSiteHvacTelemetry";
+import { equipmentLabels, equipmentSubtype, type EquipmentSubtype } from "@/utils/hvacEquipment";
+import { canonicalProtocol } from "@/utils/hvacProtocol";
+import { hasNavigationRole } from "@/utils/siteNavigation";
 import EquipmentDetails from "@/components/Equipment/EquipmentDetails";
 import EquipmentModel from "@/components/Equipment/EquipmentModel";
 import {
-  isStaleWall, mountingSide, normalizedDegrees, projectEquipment, snapToWall, wallFitMessage, wallMountIssue, worldToPlacement,
+  equipmentDimensions, isAlignedPlacement, isStaleWall, mountingSide, normalizedDegrees, placementSize, projectEquipment,
+  snapToWall, wallFitMessage, wallMountIssue, worldToPlacement,
   type EquipmentLayer, type ProjectedEquipment,
 } from "@/components/Equipment/equipmentPlacement";
 import { Html, OrbitControls, TransformControls } from "@react-three/drei";
@@ -25,7 +33,7 @@ import { Box3, Object3D, PerspectiveCamera, Vector3, WebGLRenderer, type Group, 
 import { BmsButton } from "@/components/UI";
 import type { FloorPlanPlacement } from "../types/floorplan.types";
 import EquipmentPlacementEditor, { type EquipmentEditing, type EquipmentTool } from "./EquipmentPlacementEditor";
-import type { BuildingScene, FloorPlanDraft, ModelBox } from "./geometry";
+import type { BuildingScene, FloorPlanDraft, ModelBox, PlanPoint } from "./geometry";
 
 extend({
   BoxGeometry: THREE.BoxGeometry, Color: THREE.Color, CylinderGeometry: THREE.CylinderGeometry,
@@ -86,10 +94,11 @@ function ModelBoxes({
   );
 }
 
-function SceneMesh({ positions, color, roughness = 0.8, opacity = 1, renderOrder = 0, onClick }: {
+function SceneMesh({ positions, color, roughness = 0.8, opacity = 1, renderOrder = 0, floor = false, onClick }: {
   positions: readonly number[];
   color: string;
   roughness?: number;
+  floor?: boolean;
   opacity?: number;
   renderOrder?: number;
   onClick?: (event: ThreeEvent<MouseEvent>) => void;
@@ -103,7 +112,7 @@ function SceneMesh({ positions, color, roughness = 0.8, opacity = 1, renderOrder
   // The geometry is supplied as a primitive and owned by this component.
   useEffect(() => () => geometry.dispose(), [geometry]);
   return (
-    <mesh renderOrder={renderOrder} onClick={onClick}>
+    <mesh renderOrder={renderOrder} onClick={onClick} receiveShadow={floor} castShadow={!floor && opacity === 1}>
       <primitive object={geometry} attach="geometry" />
       {/* Three compiles separate shaders for opaque and transparent materials. */}
       <meshStandardMaterial key={opacity < 1 ? "transparent" : "opaque"}
@@ -121,7 +130,15 @@ export type ViewerFloor = {
   equipment: readonly ProjectedEquipment[];
   position: [number, number, number];
   rotation: number;
+  placementIssues?: string[];
+  staleEquipment?: ReadonlySet<string>;
 };
+
+export function floorPlacementCoordinates(floor: Pick<ViewerFloor, "scene" | "position" | "rotation">, world: Vector3) {
+  const inverse = new THREE.Matrix4().makeRotationY(floor.rotation).setPosition(...floor.position).invert();
+  const local = world.clone().applyMatrix4(inverse);
+  return worldToPlacement(floor.scene, local.x, local.z);
+}
 
 function localBounds(scene: BuildingScene, equipment: readonly ProjectedEquipment[]) {
   const bounds = new Box3();
@@ -205,7 +222,7 @@ function CameraNavigation({ bounds, preset, fitKey }: {
     invalidate();
   }, [bounds, fitKey, invalidate, preset, updateClipping, viewportWidth, viewportHeight]);
 
-  return <OrbitControls ref={controls} makeDefault enableDamping={false} screenSpacePanning
+  return <OrbitControls ref={controls} makeDefault enableDamping dampingFactor={0.19} screenSpacePanning
     onChange={updateClipping} minPolarAngle={0.001} maxPolarAngle={Math.PI / 2 - 0.025} />;
 }
 
@@ -284,7 +301,7 @@ function SceneCanvas({ children, onFailure }: { children: ReactNode; onFailure: 
         }
         renderer = new WebGLRenderer({ canvas: element, context, antialias: true, alpha: true, powerPreference: "high-performance" });
         root = createRoot(element);
-        await root.configure({ gl: renderer, events, size: size(), frameloop: "demand", dpr: [1, 1.5], camera: { fov: 42 } });
+        await root.configure({ gl: renderer, events, size: size(), frameloop: "demand", shadows: "percentage", dpr: [1, 1.5], camera: { fov: 42 } });
       } catch {
         fail("initialization");
         return;
@@ -357,39 +374,251 @@ function EditableEquipment({ item, tool, onCommit }: {
   );
 }
 
-export default function BuildingModelViewer({ scene, floors, alignmentPreview = false, equipment, published, editing, onReturnToPlan }: {
+type OperationalScope = { tenantId: string; siteId: string };
+type ViewerProps = {
   scene: BuildingScene;
   floors?: readonly ViewerFloor[];
   alignmentPreview?: boolean;
   equipment?: EquipmentLayer;
   published?: FloorPlanDraft;
   editing?: EquipmentEditing;
+  operationalScope?: OperationalScope;
   onReturnToPlan: () => void;
-}) {
+};
+
+export default function BuildingModelViewer(props: ViewerProps) {
+  const { operationalScope } = props;
+  return <ScopedBuildingModelViewer key={JSON.stringify([operationalScope?.tenantId, operationalScope?.siteId])} {...props} />;
+}
+
+const controlClass = "min-w-0 max-w-full rounded-lg border border-white/20 bg-slate-950 px-2 py-1 text-sm text-slate-100";
+const states: readonly HvacOperationalState[] = ["Running", "Stopped", "Faulted", "Offline", "Stale", "Unknown"];
+
+function Daylight({ bounds }: { bounds: THREE.Sphere }) {
+  const target = useMemo(() => new Object3D(), []);
+  const radius = Math.max(bounds.radius, 1);
+  return <>
+    <primitive object={target} position={bounds.center} />
+    <hemisphereLight args={["#eaf4ff", "#697480", 2.1]} />
+    <directionalLight position={bounds.center.clone().add(new Vector3(0.75, 1.5, 0.65).multiplyScalar(radius))}
+      target={target} intensity={2.25} color="#fff5e6" castShadow shadow-mapSize={[1024, 1024]}
+      shadow-camera-left={-radius} shadow-camera-right={radius} shadow-camera-top={radius} shadow-camera-bottom={-radius}
+      shadow-camera-near={0.01} shadow-camera-far={4 * radius} shadow-normalBias={0.015} />
+    <directionalLight position={bounds.center.clone().add(new Vector3(-radius, radius, -radius))} intensity={0.55} color="#d9e5ff" />
+  </>;
+}
+
+function roomLabelPosition(positions: readonly number[]): [number, number, number] {
+  let largest = -1;
+  let anchor: [number, number, number] = [0, 0.1, 0];
+  for (let i = 0; i < positions.length; i += 9) {
+    const [ax, , az, bx, , bz, cx, , cz] = positions.slice(i, i + 9);
+    const area = Math.abs((bx - ax) * (cz - az) - (cx - ax) * (bz - az));
+    if (area <= largest) continue;
+    largest = area;
+    anchor = [(ax + bx + cx) / 3, 0.1, (az + bz + cz) / 3];
+  }
+  return anchor;
+}
+
+function insideRoom(x: number, z: number, outline: readonly PlanPoint[]) {
+  let inside = false;
+  for (let i = 0, previous = outline.length - 1; i < outline.length; previous = i++) {
+    const [ax, az] = outline[previous];
+    const [bx, bz] = outline[i];
+    if ((az > z) !== (bz > z) && x < ax + (z - az) * (bx - ax) / (bz - az)) inside = !inside;
+  }
+  return inside;
+}
+
+function useOpenAlarmCounts(scope: OperationalScope | undefined, authorized: boolean) {
+  const [counts, setCounts] = useState<ReadonlyMap<string, number>>();
+  const tenantId = scope?.tenantId;
+  const siteId = scope?.siteId;
+  useEffect(() => {
+    if (!authorized || !tenantId || !siteId) return;
+    const filter = { tenantId, siteId, status: "OPEN" as const };
+    let disposed = false;
+    let pending = false;
+    async function refresh() {
+      if (pending) return;
+      pending = true;
+      try {
+        const alarms = await HvacFaultApi.listFaultAlarms(filter);
+        if (disposed) return;
+        const seen = new Set<string>();
+        const byEquipment = new Map<string, number>();
+        for (const alarm of alarms) {
+          if (alarm.status !== "OPEN" || alarm.tenantId !== tenantId || alarm.siteId !== siteId || seen.has(alarm.id)) continue;
+          seen.add(alarm.id);
+          byEquipment.set(alarm.hvacId, (byEquipment.get(alarm.hvacId) ?? 0) + 1);
+        }
+        setCounts(byEquipment);
+      } catch {
+        if (!disposed) setCounts(undefined);
+      } finally {
+        pending = false;
+      }
+    }
+    void refresh();
+    const interval = window.setInterval(refresh, 30_000);
+    return () => {
+      disposed = true;
+      window.clearInterval(interval);
+    };
+  }, [tenantId, siteId, authorized]);
+  return authorized ? counts : undefined;
+}
+
+function EquipmentActions({ scope, asset, canCommand }: { scope: OperationalScope; asset: HvacDto; canCommand: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [edge, setEdge] = useState<string>();
+  const [error, setError] = useState(false);
+  const { tenantId, siteId } = scope;
+  const { hvacId } = asset;
+  const commandRole = hasNavigationRole("ROOT_ADMIN", "ADMIN", "BMS_ADMIN", "SITE_MANAGER", "TECHNICIAN");
+  const canOpen = Boolean(commandRole && canCommand && asset.lifecycleStatus === "ACTIVE" &&
+    asset.externalDeviceId && canonicalProtocol(asset.protocol));
+  useEffect(() => {
+    if (!open || !canOpen) return;
+    let cancelled = false;
+    void BmsApi.getReadableSiteEdgeAssignment(tenantId, siteId).then(assignment => {
+      if (cancelled) return;
+      if (assignment.tenantId === tenantId && assignment.siteId === siteId && assignment.edgeControllerId?.trim()) {
+        setEdge(assignment.edgeControllerId);
+      } else setError(true);
+    }).catch(() => { if (!cancelled) setError(true); });
+    return () => { cancelled = true; };
+  }, [canOpen, open, siteId, tenantId]);
+  const base = `/tenants/${encodeURIComponent(tenantId)}/sites/${encodeURIComponent(siteId)}`;
+  return <div className="space-y-3">
+    <div className="flex flex-wrap items-center gap-3 text-xs">
+      {hasNavigationRole("ADMIN", "BMS_ADMIN", "TECHNICIAN") && <a className="text-cyan-200 underline"
+        href={`/user${base}/hvacs?hvacId=${encodeURIComponent(hvacId)}`}>HVAC details &amp; maintenance</a>}
+      {hasNavigationRole("ADMIN", "BMS_ADMIN", "SITE_MANAGER", "TECHNICIAN") && <a className="text-cyan-200 underline"
+        href={`${base}/hvacs/${encodeURIComponent(hvacId)}/fault-alarms`}>Fault alarms</a>}
+      {canOpen && <BmsButton type="button" size="sm" variant="secondary" aria-expanded={open}
+        onClick={() => { setEdge(undefined); setError(false); setOpen(value => !value); }}>{open ? "Close commands" : "Open commands"}</BmsButton>}
+      {commandRole && !canOpen && <span>Commands require a current placement and device mapping.</span>}
+    </div>
+    {open && canOpen && (error ? <p role="alert">The site Edge assignment is unavailable.</p>
+      : edge ? <HvacCommandPanel tenantId={tenantId} siteId={siteId} edgeControllerId={edge} selectedHvac={asset} />
+        : <p role="status">Checking the site Edge assignment…</p>)}
+  </div>;
+}
+
+function ScopedBuildingModelViewer({ scene, floors, alignmentPreview = false, equipment, published, editing,
+  operationalScope, onReturnToPlan }: ViewerProps) {
   const container = useRef<HTMLDivElement>(null);
   // SceneCanvas mounts its Three scene after this viewport has been attached.
   const floorLabels = useRef<HTMLDivElement>(null!);
   const [preset, setPreset] = useState<CameraPreset>({ view: alignmentPreview ? "top" : "isometric" });
   const [transparent, setTransparent] = useState(alignmentPreview);
+  const [cutaway, setCutaway] = useState(false);
+  const [roomKey, setRoomKey] = useState("");
+  const [roomEquipmentOnly, setRoomEquipmentOnly] = useState(false);
+  const [zone, setZone] = useState("");
+  const [search, setSearch] = useState("");
+  const [subtype, setSubtype] = useState("");
+  const [status, setStatus] = useState("");
+  const [motion, setMotion] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(() => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false);
+  const telemetry = useSiteHvacTelemetry(operationalScope?.tenantId, operationalScope?.siteId);
+  const canReadAlarms = !!operationalScope && !telemetry.blocked &&
+    hasNavigationRole("ADMIN", "BMS_ADMIN", "SITE_MANAGER", "TECHNICIAN");
+  const alarmCounts = useOpenAlarmCounts(operationalScope, canReadAlarms);
+
+  useEffect(() => {
+    const preference = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    function change() { setReducedMotion(preference?.matches ?? false); }
+    preference?.addEventListener("change", change);
+    return () => preference?.removeEventListener("change", change);
+  }, []);
   const [failure, setFailure] = useState<GraphicsFailure>();
   const onGraphicsFailure = useCallback((reason: GraphicsFailure) => setFailure(reason), []);
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const fullscreen = nativeFullscreen || expanded;
   const [selectedId, setSelectedId] = useState("");
+  const [pendingPlacement, setPendingPlacement] = useState<{ id: string; scene: BuildingScene }>();
   const [tool, setTool] = useState<EquipmentTool>("move");
   const [wallPickError, setWallPickError] = useState("");
   const renderFloors = useMemo<readonly ViewerFloor[]>(() => floors ?? [{
     id: "single-floor", label: "", scene, equipment: projectEquipment(scene, equipment),
     position: [0, 0, 0], rotation: 0,
   }], [equipment, floors, scene]);
-  const equipmentItems = renderFloors.flatMap(floor => floor.equipment);
+  const allEquipment = useMemo(() => renderFloors.flatMap(floor => floor.equipment), [renderFloors]);
+  const liveById = useMemo(() => new Map(allEquipment.map(item => [item.id, equipmentTelemetry(telemetry, item.id)])),
+    [allEquipment, telemetry]);
+  function equipmentSummary(items: readonly ProjectedEquipment[]) {
+    const { faults, reporting, alarms } = items.reduce((total, item) => {
+      const status = liveById.get(item.id);
+      if (status?.fault !== undefined) total.reporting += 1;
+      if (status?.state === "Faulted") total.faults += 1;
+      total.alarms += alarmCounts?.get(item.id) ?? 0;
+      return total;
+    }, { faults: 0, reporting: 0, alarms: 0 });
+    const alarmText = alarmCounts ? ` · ${alarms} open ${alarms === 1 ? "alarm" : "alarms"}` : canReadAlarms ? " · Alarm count unavailable" : "";
+    return `${items.length} placed · ${reporting > 0 ? `${faults} live faults (${reporting} reporting)` : "No fresh fault data"}${alarmText}`;
+  }
+  const rooms = useMemo(() => renderFloors.flatMap(floor => {
+    const outlines = new Map(floor.scene.rooms.map(room => [room.id, room.outline]));
+    return (floor.scene.floorMesh ?? []).flatMap(surface => {
+      const outline = surface.room ? outlines.get(surface.id) : undefined;
+      return outline ? [{
+        key: JSON.stringify([floor.id, surface.id]), floorId: floor.id, outline,
+        name: `Room ${surface.id}`, floor: floor.label, anchor: roomLabelPosition(surface.positions),
+      }] : [];
+    });
+  }), [renderFloors]);
+  const selectedRoom = rooms.find(room => room.key === roomKey);
+  const roomItems = useMemo(() => {
+    if (!selectedRoom || !roomEquipmentOnly) return undefined;
+    const floor = renderFloors.find(item => item.id === selectedRoom.floorId);
+    return new Set(floor?.equipment.filter(({ position: [x, , z] }) => insideRoom(x, z, selectedRoom.outline)).map(item => item.id));
+  }, [renderFloors, roomEquipmentOnly, selectedRoom]);
+  const inventoryById = useMemo(() => new Map(telemetry.inventory.map(asset => [asset.hvacId, asset])), [telemetry.inventory]);
+  const zones = [...new Set(allEquipment.flatMap(item => {
+    const label = inventoryById.get(item.id)?.zone;
+    return label ? [label] : [];
+  }))].sort();
+  const equipmentItems = allEquipment.filter(item =>
+    (!roomItems || roomItems.has(item.id)) &&
+    (!zone || !zones.includes(zone) || inventoryById.get(item.id)?.zone === zone) &&
+    (!subtype || item.subtype === subtype) && (!status || liveById.get(item.id)?.state === status) &&
+    (!search || `${item.name} ${item.hvac.externalDeviceId ?? ""}`.toLowerCase().includes(search.trim().toLowerCase())));
+  const visibleEquipment = new Set(equipmentItems.map(item => item.id));
   const bounds = useMemo(() => visibleBounds(renderFloors), [renderFloors]);
   const selection = equipmentItems.find((item) => item.id === selectedId);
   const mount = selection?.placement.mountingMode;
-  const stale = selection && isStaleWall(selection.placement, published);
-  const canEdit = scene === published?.scene && !!editing && !!published && !!selection && !editing.disabled && !selection.placement.locked;
-  const canPickWall = canEdit && tool === "wall" && mount === "WALL";
+  const editingFloor = !floors ? renderFloors[0] : undefined;
+  const wallModel = scene === published?.scene ? published : undefined;
+  const placementsById = new Map(equipment?.placements.map(item => [item.itemId, item]));
+  const available = editingFloor && editing?.onPlace && editingFloor.scene.floorMesh?.length
+    ? equipment?.hvacs.filter(asset => {
+      if (asset.lifecycleStatus === "DECOMMISSIONED") return false;
+      const current = placementsById.get(asset.hvacId);
+      return !current || !!wallModel && current.mountingMode === "WALL" && !current.locked &&
+        !isAlignedPlacement(current, wallModel.sourceRevision);
+    }) ?? []
+    : [];
+  const placementTarget = pendingPlacement?.scene === scene && !editing?.disabled
+    ? available.find(asset => asset.hvacId === pendingPlacement.id) : undefined;
+  const wallToRealign = placementTarget && placementsById.get(placementTarget.hvacId);
+  const selectedFloor = selection ? renderFloors.find(floor => floor.equipment.includes(selection)) : undefined;
+  const stale = selection && (selectedFloor?.staleEquipment?.has(selection.id) || isStaleWall(selection.placement, published));
+  const live = selection && liveById.get(selection.id);
+  const installed = selection ? inventoryById.get(selection.id) : undefined;
+  const mapped = selection ? telemetry.rows.find(row => row.hvacId === selection.id) : undefined;
+  const commandAsset = !stale && installed && mapped && telemetry.mappedIds.has(installed.hvacId) && mapped.lifecycleStatus === "ACTIVE" && mapped.externalDeviceId &&
+    (installed.externalDeviceId || installed.deviceId || mapped.externalDeviceId).trim().toLowerCase() ===
+      mapped.externalDeviceId.trim().toLowerCase()
+    ? { ...installed, lifecycleStatus: mapped.lifecycleStatus, protocol: mapped.protocol ?? undefined,
+      externalDeviceId: mapped.externalDeviceId } : undefined;
+  const canEditSelection = !!editingFloor && !!editing && !!selection &&
+    (!!wallModel || mount !== "WALL" && mount !== "CEILING");
+  const canEdit = canEditSelection && !editing.disabled && !selection.placement.locked;
+  const canPickWall = !!wallModel && (!!wallToRealign || canEdit && tool === "wall" && mount === "WALL");
   const canTransform = canEdit && tool !== "wall" && !stale &&
     (mount !== "WALL" || !!selection?.placement.wallId && tool !== "rotate") &&
     (tool !== "elevation" || mount !== "FLOOR" && mount !== "CEILING");
@@ -399,29 +628,45 @@ export default function BuildingModelViewer({ scene, floors, alignmentPreview = 
     setWallPickError("");
   }
 
-  function selectEquipment(id: string) {
+  const selectEquipment = useCallback((id: string) => {
+    setPendingPlacement(undefined);
     if (id === selectedId) return;
     setSelectedId(id);
-    chooseTool("move");
+    setTool("move");
+    setWallPickError("");
+  }, [selectedId]);
+
+  function placeOnFloor(event: ThreeEvent<MouseEvent>, floor: ViewerFloor, itemId: string) {
+    if (!floor.scene.source || event.delta >= 5) return;
+    event.stopPropagation();
+    const coordinates = floorPlacementCoordinates(floor, event.point);
+    if (!coordinates || !editing?.onPlace?.(itemId, coordinates.x, coordinates.y, floor.scene.source.revision)) return;
+    selectEquipment(itemId);
   }
 
-  function pickWall(event: ThreeEvent<MouseEvent>) {
-    if (!canPickWall || !published || !selection || !editing || event.delta >= 5) return;
+  function pickWall(event: ThreeEvent<MouseEvent>, floor: ViewerFloor) {
+    const placement = wallToRealign ?? selection?.placement;
+    if (!canPickWall || !wallModel || !placement || !editing || event.delta >= 5) return;
     event.stopPropagation();
-    const face = event.faceIndex == null ? undefined : scene.wallMesh?.faces[event.faceIndex];
-    const wall = face && published.geometry.walls.find(({ id }) => id === face.wallId);
-    const coordinates = worldToPlacement(scene, event.point.x, event.point.z);
+    const face = event.faceIndex == null ? undefined : floor.scene.wallMesh?.faces[event.faceIndex];
+    const wall = face && wallModel.geometry.walls.find(({ id }) => id === face.wallId);
+    const coordinates = floorPlacementCoordinates(floor, event.point);
     if (!face || !wall || !coordinates) {
       setWallPickError("Select an exposed side of a mounting wall.");
       return;
     }
-    const next = snapToWall({ ...selection.placement, ...coordinates, mountingElevationMeters: selection.position[1] },
-      published, wall, face.side, selection.size);
+    const subtype = equipmentSubtype(placementTarget ?? selection?.hvac);
+    const elevation = selection?.position[1] ?? placement.mountingElevationMeters ?? equipmentDimensions[subtype].elevation;
+    const next = snapToWall({
+      ...placement, ...coordinates, mountingElevationMeters: elevation,
+      coordinateFrame: "SOURCE_IMAGE_PERCENT_V1", sourceRevision: wallModel.sourceRevision, alignmentStatus: "CURRENT_SOURCE",
+    }, wallModel, wall, face.side, placementSize(placement, subtype));
     if (!next) {
       setWallPickError(wallFitMessage);
       return;
     }
     editing.onChange(next);
+    selectEquipment(next.itemId);
     chooseTool("move");
   }
 
@@ -531,10 +776,31 @@ export default function BuildingModelViewer({ scene, floors, alignmentPreview = 
         >
           <Layers size={16} aria-hidden /> Transparent walls
         </BmsButton>
-        {equipmentItems.length > 0 && (
+        <BmsButton type="button" size="sm" variant="secondary" aria-pressed={cutaway}
+          disabled={canPickWall} onClick={() => setCutaway(value => !value)}>Cutaway</BmsButton>
+        <BmsButton type="button" size="sm" variant="secondary" onClick={() => setPreset(value => ({ ...value }))}>
+          Fit to model
+        </BmsButton>
+        {rooms.length > 0 && <select aria-label="Select room" className={controlClass} value={selectedRoom?.key ?? ""}
+          onChange={event => setRoomKey(event.target.value)}>
+          <option value="">Select room</option>
+          {rooms.map(room => <option key={room.key} value={room.key}>{room.name}{room.floor && ` · ${room.floor}`}</option>)}
+        </select>}
+        {available.length > 0 && <select aria-label="Equipment to place" className={controlClass}
+          value={placementTarget?.hvacId ?? ""} disabled={editing?.disabled}
+          onChange={event => {
+            selectEquipment("");
+            setPendingPlacement(event.target.value ? { id: event.target.value, scene } : undefined);
+          }}>
+          <option value="">Place equipment</option>
+          {available.map(asset => <option key={asset.hvacId} value={asset.hvacId}>
+            {placementsById.has(asset.hvacId) ? "Rebind wall · " : ""}{asset.hvacName ?? asset.name ?? asset.hvacId}
+          </option>)}
+        </select>}
+        {allEquipment.length > 0 && (
           <select aria-label="Select equipment" value={selection?.id ?? ""}
             onChange={(event) => selectEquipment(event.target.value)}
-            className="min-w-0 max-w-full rounded-lg border border-white/20 bg-slate-950 px-2 py-1 text-sm text-slate-100">
+            className={controlClass}>
             <option value="">Select equipment</option>
             {equipmentItems.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
@@ -544,6 +810,69 @@ export default function BuildingModelViewer({ scene, floors, alignmentPreview = 
           {fullscreen ? "Exit full screen" : "Full screen"}
         </BmsButton>
       </div>
+      {operationalScope && <div className="space-y-2 border-b border-white/10 bg-slate-900 px-3 py-2 text-sm text-slate-200">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <span className="font-medium">{floors && renderFloors.length > 1 ? "Building" : renderFloors[0]?.label || "Floor"} · {equipmentSummary(allEquipment)}</span>
+          {telemetry.blocked ? <span role="alert">HVAC authorization required.</span>
+            : telemetry.loading ? <span role="status">Loading HVAC telemetry…</span>
+            : telemetry.error ? <span role="status">HVAC data unavailable.</span>
+            : telemetry.connection !== "connected" ? <span role="status">
+              {telemetry.connection === "disconnected" ? "Telemetry offline" : "Waiting for live telemetry"}
+            </span> : null}
+          {canReadAlarms && <a className="text-cyan-200 underline"
+              href={`/tenants/${encodeURIComponent(operationalScope.tenantId)}/sites/${encodeURIComponent(operationalScope.siteId)}/fault-alarms`}>Site fault alarms</a>}
+        </div>
+        {allEquipment.length > 0 ? <div className="flex flex-wrap items-center gap-2">
+          <input type="search" aria-label="Search equipment" className={controlClass} placeholder="Search equipment"
+            value={search} onChange={event => { setSearch(event.target.value); selectEquipment(""); }} />
+          <select aria-label="Equipment type" className={controlClass} value={subtype}
+            onChange={event => { setSubtype(event.target.value); selectEquipment(""); }}>
+            <option value="">All equipment types</option>
+            {[...new Set(allEquipment.map(item => item.subtype))].map((type: EquipmentSubtype) =>
+              <option key={type} value={type}>{equipmentLabels[type]}</option>)}
+          </select>
+          <select aria-label="Operational state" className={controlClass} value={status}
+            onChange={event => { setStatus(event.target.value); selectEquipment(""); }}>
+            <option value="">All operational states</option>
+            {states.map(state => <option key={state}>{state}</option>)}
+          </select>
+          {zones.length > 0 && <select aria-label="Equipment zone" className={controlClass} value={zones.includes(zone) ? zone : ""}
+            onChange={event => { setZone(event.target.value); selectEquipment(""); }}>
+            <option value="">All equipment zones</option>
+            {zones.map(label => <option key={label}>{label}</option>)}
+          </select>}
+          {selectedRoom && <label className="inline-flex items-center gap-2">
+            <input type="checkbox" checked={roomEquipmentOnly}
+              onChange={event => { setRoomEquipmentOnly(event.target.checked); selectEquipment(""); }} /> Inside selected room
+          </label>}
+          <label className="inline-flex items-center gap-2">
+            <input type="checkbox" checked={motion && !reducedMotion} disabled={reducedMotion}
+              onChange={event => setMotion(event.target.checked)} /> Animate selected equipment
+          </label>
+          {!equipmentItems.length && <span role="status">No equipment matches these filters.</span>}
+        </div> : <p>No equipment is placed on the visible floors.</p>}
+        {renderFloors.some(floor => floor.placementIssues?.length) && <details>
+          <summary className="cursor-pointer text-amber-200">Equipment placement needs review</summary>
+          <ul className="mt-2 list-disc pl-5">
+            {renderFloors.flatMap(floor => floor.placementIssues?.map(issue =>
+              <li key={`${floor.id}:${issue}`}>{floor.label && `${floor.label} · `}{issue}</li>) ?? [])}
+          </ul>
+        </details>}
+        {allEquipment.length > 0 && <details>
+          <summary className="cursor-pointer">Status legend</summary>
+          <p className="mt-1 text-xs text-slate-300">Running and Stopped use reported operating state. Faulted requires a reported fault. Offline indicates a reported outage or disconnected feed, Stale indicates expired readings, and Unknown indicates missing state.</p>
+        </details>}
+        {renderFloors.length > 1 && <details>
+          <summary className="cursor-pointer">Floor equipment summary</summary>
+          <ul className="mt-2 space-y-1">{renderFloors.map(floor => <li key={floor.id}>
+            {floor.label} · {equipmentSummary(floor.equipment)}
+          </li>)}</ul>
+        </details>}
+      </div>}
+      {placementTarget && <div className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm text-cyan-100">
+        <span role="status">{wallToRealign ? "Select a wall surface to rebind" : "Click the floor surface to place"} {placementTarget.hvacName ?? placementTarget.name ?? placementTarget.hvacId}.</span>
+        <BmsButton type="button" size="sm" variant="secondary" onClick={() => setPendingPlacement(undefined)}>Cancel placement</BmsButton>
+      </div>}
       {(editing?.feedback || wallPickError) && <div className="space-y-1 px-3 py-2">
         {editing?.feedback}
         {wallPickError && <p role="status" className="text-sm text-amber-200">{wallPickError}</p>}
@@ -556,26 +885,42 @@ export default function BuildingModelViewer({ scene, floors, alignmentPreview = 
         >
           {failure ? unavailable : (
             <SceneCanvas onFailure={onGraphicsFailure}>
-              <color attach="background" args={["#0b1423"]} />
-              <hemisphereLight args={["#ecf6ff", "#475569", 2.2]} />
-              <directionalLight position={[6, 11, 5]} intensity={2.0} color="#eff6ff" />
+              <color attach="background" args={["#101c29"]} />
+              <Daylight bounds={bounds} />
               {renderFloors.map((floor, floorIndex) => {
                 const layer = <>
                   {floor.scene.floorMesh?.map((surface, index) => (
                     <SceneMesh key={`${index}:${surface.id}`} positions={surface.positions}
-                      color={alignmentPreview ? ["#5288b5", "#439e91", "#aa8554", "#936cad"][floorIndex % 4]
-                        : surface.room ? "#526a83" : "#33465e"}
-                      opacity={alignmentPreview ? 0.45 : 1} roughness={0.92} />
+                      color={selectedRoom?.key === JSON.stringify([floor.id, surface.id]) && surface.room ? "#156d81"
+                        : alignmentPreview ? ["#5288b5", "#439e91", "#aa8554", "#936cad"][floorIndex % 4]
+                        : surface.room ? (index % 2 ? "#899ca8" : "#778e9f") : "#526577"}
+                      opacity={alignmentPreview ? 0.45 : 1} roughness={0.91} floor
+                      onClick={placementTarget && !wallToRealign && floor === editingFloor ? event => placeOnFloor(event, floor, placementTarget.hvacId)
+                        : surface.room && !canPickWall ? event => {
+                        if (event.delta >= 5) return;
+                        event.stopPropagation();
+                        setRoomKey(JSON.stringify([floor.id, surface.id]));
+                      } : undefined} />
                   ))}
-                  {floor.scene.wallMesh && <SceneMesh positions={floor.scene.wallMesh.positions} color="#a5bcd0"
-                    opacity={transparent ? 0.23 : 1} renderOrder={2} onClick={canPickWall ? pickWall : undefined} />}
-                  <ModelBoxes boxes={floor.scene.frames} color="#64748b" />
-                  <ModelBoxes boxes={floor.scene.glazing} color="#64cef5" opacity={0.42} renderOrder={1} />
-                  {floor.equipment.map(item => item.id === selectedId && canTransform
+                  {(!cutaway || canPickWall) && <>
+                    {floor.scene.wallMesh && <SceneMesh positions={floor.scene.wallMesh.positions} color="#c3ccd1"
+                      opacity={transparent && !canPickWall ? 0.19 : 1} renderOrder={2} onClick={canPickWall ? event => pickWall(event, floor) : undefined} />}
+                    <ModelBoxes boxes={floor.scene.frames} color="#586775" />
+                    <ModelBoxes boxes={floor.scene.glazing} color="#8cd7ea" opacity={0.38} renderOrder={1} />
+                  </>}
+                  {selectedRoom?.floorId === floor.id && <Html portal={floorLabels} position={selectedRoom.anchor} center zIndexRange={[4, 2]}
+                    style={{ pointerEvents: "none", whiteSpace: "nowrap" }}>
+                    <span className="rounded bg-slate-950/95 px-2 py-1 text-xs text-cyan-100">{selectedRoom.name}</span>
+                  </Html>}
+                  {floor.equipment.filter(item => visibleEquipment.has(item.id)).map(item => item.id === selectedId && canTransform
                     ? <EditableEquipment key={item.id} item={item} tool={tool} onCommit={commitTransform} />
                     : <EquipmentModel key={item.id} item={item} selected={item.id === selectedId}
-                        onSelect={() => selectEquipment(item.id)} />)}
-                  {floor.label && <Html portal={floorLabels} zIndexRange={[4, 1]} position={[floor.scene.bounds.center[0], floor.scene.bounds.center[1] * 2 + 0.2, floor.scene.bounds.center[2]]}
+                        state={operationalScope ? liveById.get(item.id)?.state : undefined}
+                        fanSpeed={motion && !reducedMotion && item.id === selectedId &&
+                          !(floor.staleEquipment?.has(item.id) || stale) ? liveById.get(item.id)?.fanSpeed : undefined}
+                        temperature={item.id === selectedId ? liveById.get(item.id)?.temperature : undefined}
+                        labelPortal={floorLabels} onSelect={selectEquipment} />)}
+                  {floor.label && (!selectedRoom || selectedRoom.floorId !== floor.id) && <Html portal={floorLabels} zIndexRange={[4, 1]} position={[floor.scene.bounds.center[0], floor.scene.bounds.center[1] * 2 + 0.2, floor.scene.bounds.center[2]]}
                     center style={{ pointerEvents: "none", whiteSpace: "nowrap" }}>
                     <span className="rounded bg-slate-950/90 px-2 py-1 text-xs text-white">{floor.label}{floor.estimated && " · Estimated"}</span>
                   </Html>}
@@ -587,22 +932,26 @@ export default function BuildingModelViewer({ scene, floors, alignmentPreview = 
               <CameraNavigation bounds={bounds} preset={preset} fitKey={floors ?? scene} />
             </SceneCanvas>
           )}
-          {selection && !failure && !editing && (
+        </div>
+        {selection && !failure && !canEditSelection && (
             <div role="region" aria-label="Equipment information"
-              className="absolute bottom-2 left-2 max-h-[75%] w-72 max-w-[calc(100%-1rem)] overflow-y-auto rounded-xl border border-white/20 bg-slate-950/95 p-3">
+              className="max-h-[40dvh] space-y-2 overflow-y-auto border-white/15 bg-slate-900 p-3 lg:max-h-[60dvh] lg:w-80 lg:shrink-0 lg:border-l">
               <button type="button" className="float-right ml-2 text-lg leading-none text-slate-200" aria-label="Close equipment information"
                 onClick={() => selectEquipment("")}>×</button>
-              <EquipmentDetails hvac={selection.hvac} name={selection.name} />
+              <EquipmentDetails hvac={selection.hvac} name={selection.name} live={live} operational={!!operationalScope}
+                location={selectedFloor?.label} zone={installed?.zone} stale={stale} />
               <p className="mt-2 text-xs text-slate-300">
                 {selection.size.map((dimension) => Number(dimension.toPrecision(4))).join(" × ")} m (width × height × depth)
                 {mount && ` · ${mount.toLowerCase()} mounted`}
               </p>
+              {installed && operationalScope && !telemetry.blocked && <EquipmentActions
+                key={JSON.stringify([selection.id, commandAsset?.externalDeviceId, commandAsset?.protocol])}
+                scope={operationalScope} asset={commandAsset ?? installed} canCommand={!!commandAsset} />}
             </div>
           )}
-        </div>
-        {selection && editing && published && !failure && (
+        {canEditSelection && editing && selection && !failure && (
           <aside className="max-h-[45dvh] space-y-2 overflow-y-auto border-white/10 bg-slate-900 p-2 lg:max-h-none lg:w-80 lg:shrink-0 lg:border-l">
-            <EquipmentPlacementEditor key={selection.id} item={selection} published={published} editing={editing}
+            <EquipmentPlacementEditor key={selection.id} item={selection} scene={scene} published={wallModel} editing={editing}
               tool={tool} onTool={chooseTool} onClose={() => selectEquipment("")} />
             <details className="rounded-lg border border-white/10 p-2 text-xs text-slate-200">
               <summary className="cursor-pointer">Equipment information</summary>

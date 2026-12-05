@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 
 import {
   dimensionFields, isStaleWall, mountingSide, placementSize, snapToWall, wallFitMessage, wallMountIssue,
@@ -6,7 +6,7 @@ import {
 } from "@/components/Equipment/equipmentPlacement";
 import { BmsButton } from "@/components/UI";
 import type { EquipmentMountingMode, FloorPlanPlacement } from "../types/floorplan.types";
-import type { FloorPlanDraft } from "./geometry";
+import type { BuildingScene, FloorPlanDraft } from "./geometry";
 
 export type EquipmentTool = "move" | "rotate" | "elevation" | "wall";
 
@@ -14,6 +14,7 @@ export type EquipmentEditing = {
   disabled: boolean;
   draftIds: readonly string[];
   onChange: (placement: FloorPlanPlacement) => void;
+  onPlace?: (itemId: string, x: number, y: number, sourceRevision: number) => boolean;
   onSave: (itemId: string, locked: boolean) => void;
   onUnlock: (itemId: string) => void;
   onDiscard: (itemId: string) => void;
@@ -23,10 +24,11 @@ export type EquipmentEditing = {
 const fieldClass = "w-full rounded-md border border-white/20 bg-slate-950 px-2 py-1.5 text-slate-100 disabled:opacity-60";
 const dimensionLabels = ["Width (m)", "Height (m)", "Depth (m)"] as const;
 
-export default function EquipmentPlacementEditor({ item, editing, published, tool, onTool, onClose }: {
+export default function EquipmentPlacementEditor({ item, editing, scene, published, tool, onTool, onClose }: {
   item: ProjectedEquipment;
   editing: EquipmentEditing;
-  published: FloorPlanDraft;
+  scene: BuildingScene;
+  published?: FloorPlanDraft;
   tool: EquipmentTool;
   onTool: (tool: EquipmentTool) => void;
   onClose: () => void;
@@ -36,11 +38,11 @@ export default function EquipmentPlacementEditor({ item, editing, published, too
   const [notice, setNotice] = useState("");
   const dirty = editing.draftIds.includes(item.id);
   const stale = isStaleWall(placement, published);
-  const wall = !stale && published.geometry.walls.find((wall) => wall.id === placement.wallId);
-  const side = wall ? mountingSide(placement, published, wall) : 1;
+  const wall = !stale && published?.geometry.walls.find((wall) => wall.id === placement.wallId);
+  const side = wall && published ? mountingSide(placement, published, wall) : 1;
   const awaitingWall = placement.mountingMode === "WALL" && !wall;
   const canElevate = placement.mountingMode !== "FLOOR" && placement.mountingMode !== "CEILING";
-  const pendingMountIssue = dirty && wall && wallMountIssue(placement, published, wall, side, size, item.position[1]);
+  const pendingMountIssue = dirty && wall && published && wallMountIssue(placement, published, wall, side, size, item.position[1]);
   const canManipulate = !editing.disabled && !placement.locked && !awaitingWall;
 
   function change(next: FloorPlanPlacement, nextSide: MountingSide = side) {
@@ -48,16 +50,17 @@ export default function EquipmentPlacementEditor({ item, editing, published, too
     const nextSize = placementSize(next, subtype);
     if (next.mountingMode === "CEILING" || next.mountingMode == null && subtype === "CEILING_CASSETTE" &&
         (next.mountingElevationMeters == null || nextSize[1] !== size[1])) {
-      const elevation = published.geometry.wallHeightMeters - nextSize[1];
+      const elevation = (scene.ceilingHeight ?? 0) - nextSize[1];
       if (elevation < 0) {
         setNotice("Equipment height exceeds the model’s ceiling height.");
         return false;
       }
       next = { ...next, mountingElevationMeters: elevation };
     }
-    if (next.mountingMode === "WALL" && wall) {
+    if (next.mountingMode === "WALL" && wall && published) {
       const elevation = next.mountingElevationMeters ?? item.position[1];
-      if (nextSide !== side || nextSize[0] !== size[0] || nextSize[2] !== size[2]) {
+      if (nextSide !== side || nextSize[0] !== size[0] || nextSize[2] !== size[2] ||
+          next.x !== placement.x || next.y !== placement.y) {
         const snapped = snapToWall(next, published, wall, nextSide, nextSize, elevation);
         if (!snapped) {
           setNotice(wallFitMessage);
@@ -73,6 +76,24 @@ export default function EquipmentPlacementEditor({ item, editing, published, too
     }
     editing.onChange(next);
     return true;
+  }
+
+  function applyPosition(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canManipulate) return;
+    const fields = new FormData(event.currentTarget);
+    const coordinate = (name: string) => {
+      const value = fields.get(name);
+      return typeof value === "string" && value.trim() ? Number(value) : NaN;
+    };
+    const x = coordinate("x"), y = coordinate("y");
+    const rotation = placement.mountingMode === "WALL" ? placement.rotationDegrees : coordinate("rotation");
+    if (![x, y].every(value => Number.isFinite(value) && value >= 0 && value <= 100) ||
+        (placement.mountingMode !== "WALL" && (rotation == null || !Number.isFinite(rotation) || rotation < 0 || rotation >= 360))) {
+      setNotice("Enter coordinates from 0 to 100% and a rotation from 0° up to 360°.");
+      return;
+    }
+    if (change({ ...placement, x, y, rotationDegrees: rotation })) onTool("move");
   }
 
   function changeMount(mode: EquipmentMountingMode | null) {
@@ -119,6 +140,24 @@ export default function EquipmentPlacementEditor({ item, editing, published, too
         <button type="button" className="px-2 text-lg" aria-label="Close equipment editor" onClick={onClose}>×</button>
       </header>
       {stale && <p role="status" className="text-amber-200">Stale wall reference. The saved position is shown. Select a wall on this revision to rebind it.</p>}
+      <form key={JSON.stringify([placement.x, placement.y, placement.rotationDegrees, placement.mountingMode])}
+        aria-label="Numeric equipment position" onSubmit={applyPosition}>
+        <fieldset disabled={!canManipulate} className="space-y-2">
+          <div className="grid grid-cols-3 gap-2">
+            <label className="min-w-0 text-xs">X (% from left)
+              <input className={fieldClass} name="x" type="number" required min={0} max={100} step="any" defaultValue={placement.x} />
+            </label>
+            <label className="min-w-0 text-xs">Y (% from top)
+              <input className={fieldClass} name="y" type="number" required min={0} max={100} step="any" defaultValue={placement.y} />
+            </label>
+            <label className="min-w-0 text-xs">Rotation (°)
+              <input className={fieldClass} name="rotation" type="number" required min={0} max={360} step="any"
+                disabled={placement.mountingMode === "WALL"} defaultValue={placement.rotationDegrees ?? 0} />
+            </label>
+          </div>
+          <BmsButton type="submit" size="sm" variant="secondary">Apply position</BmsButton>
+        </fieldset>
+      </form>
       <fieldset disabled={placement.locked || editing.disabled} className="space-y-2">
         <div className="grid grid-cols-3 gap-2">
           {dimensionFields.map((field, index) => (
@@ -143,8 +182,8 @@ export default function EquipmentPlacementEditor({ item, editing, published, too
               onChange={(event) => changeMount((event.target.value || null) as EquipmentMountingMode | null)}>
               <option value="">Subtype default</option>
               <option value="FLOOR">Floor</option>
-              <option value="WALL">Wall</option>
-              <option value="CEILING">Ceiling</option>
+              {published && <option value="WALL">Wall</option>}
+              {published && <option value="CEILING">Ceiling</option>}
             </select>
           </label>
           <label className="text-xs">Base elevation (m)

@@ -4,7 +4,8 @@ import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import ViewFloorPlan from "./ViewFloorPlan";
 import { useEffect, type ComponentProps, type ReactNode } from "react";
 import type RegisteredPlan from "./Model/RegisteredPlan";
-import type { BuildingScene } from "./Model/geometry";
+import { decodeFloorPlanDraft, type BuildingScene, type FloorPlanDraft } from "./Model/geometry";
+import { snapToWall } from "@/components/Equipment/equipmentPlacement";
 import type { FloorPlanPlacement } from "./types/floorplan.types";
 import { floorPlanEquipmentDragType } from "./Pages/FloorPlanItemsPanel";
 
@@ -17,14 +18,14 @@ const api = vi.hoisted(() => ({
 vi.mock("@/api/bms", () => ({ BmsApi: api }));
 vi.mock("@/hooks/useProtectedImageUrl", () => ({ useProtectedImageUrl: () => ({ resolvedImageUrl: "image", imageLoadError: null, imageLoading: false }) }));
 
-const fixture = vi.hoisted(() => ({ source: false, role: "ADMIN", verified: true }));
+const fixture = vi.hoisted(() => ({ source: false, role: "ADMIN", verified: true, published: undefined as FloorPlanDraft | undefined }));
 const source = { revision: 3, width: 400, height: 300, sha256: "a".repeat(64),
   coordinateFrame: { origin: "top-left", positiveX: "right", positiveY: "down", unit: "source-pixel" } as const,
 };
 vi.mock("@/utils/siteNavigation", () => ({ hasNavigationRole: (...roles: string[]) => roles.includes(fixture.role) }));
 vi.mock("./Model/FloorPlanModelPanel", () => ({
-  default: ({ children }: { children: (source: BuildingScene["source"]) => ReactNode }) =>
-    children(fixture.source ? source : undefined),
+  default: ({ children }: { children: (source: BuildingScene["source"], published?: FloorPlanDraft) => ReactNode }) =>
+    children(fixture.source ? source : undefined, fixture.published),
 }));
 vi.mock("./Model/RegisteredPlan", () => ({
   default: function MockRegisteredPlan({ imageRef, onPick, onReady, children, fallback }: ComponentProps<typeof RegisteredPlan>) {
@@ -50,6 +51,7 @@ beforeEach(() => {
   fixture.source = false;
   fixture.verified = true;
   fixture.role = "ADMIN";
+  fixture.published = undefined;
   vi.spyOn(window, "confirm").mockReturnValue(true);
   api.getFloorPlanFileUrl.mockReturnValue("image");
   api.getFloorPlansByTenantSite.mockResolvedValue([{ floorPlanId: "p", name: "Plan" }]);
@@ -440,4 +442,51 @@ it("does not show a late response from the previous site", async () => {
   resolveOld([{ hvacId: "h1", unitType: "Old site" }]);
   await waitFor(() => expect(screen.queryByText("Old site")).not.toBeInTheDocument());
   expect(screen.getByText("New site")).toBeInTheDocument();
+});
+
+
+it.each(["drag", "click", "numeric"] as const)("keeps the current wall and side when repositioning by %s", async method => {
+  fixture.source = true;
+  const geometry = {
+    schemaVersion: "1.0", source, scale: { calibrated: true, metersPerPixel: 0.04 }, wallHeightMeters: 3,
+    buildingBoundary: { polygon: [[10, 10], [390, 10], [390, 290], [10, 290]] },
+    rooms: [{ id: "room", polygon: [[10, 10], [390, 10], [390, 290], [10, 290]] }],
+    walls: [{ id: "wall", start: [40, 100], end: [360, 100], thicknessPx: 10 }],
+    doors: [], windows: [], reviewConfirmed: true,
+  };
+  const published = decodeFloorPlanDraft({ geometry, sourceRevision: 3, sourceSha256: source.sha256,
+    revisionId: "00000000-0000-4000-8000-000000000030", revisionNo: 1 }, 3);
+  const wall = published.geometry.walls[0];
+  const size: [number, number, number] = [1.2, 0.4, 0.2];
+  const attached = snapToWall({ ...sourcePlacement, widthMeters: size[0], heightMeters: size[1], depthMeters: size[2],
+    mountingElevationMeters: 1 }, published, wall, 1, size)!;
+  fixture.published = published;
+  api.getFloorPlanPlacements.mockResolvedValue([attached]);
+  api.saveFloorPlanPlacements.mockImplementation(async (_tenant, _site, _plan, [request]) => [{ ...attached, ...request }]);
+  open();
+  const image = await sourceImage();
+  const bounds = image.getBoundingClientRect();
+  const clientX = bounds.left + bounds.width * 0.5;
+  const clientY = bounds.top + bounds.height * 0.1;
+  if (method === "drag") {
+    drag(canvasMarker(screen.getByRole("button", { name: "HVAC-MSR" })), image.parentElement!, clientX, clientY);
+  } else {
+    fireEvent.click(screen.getByRole("button", { name: "Reposition: HVAC-MSR" }));
+    if (method === "click") fireEvent.click(image, { clientX, clientY });
+    else {
+      fireEvent.change(screen.getByLabelText("X (% from left)"), { target: { value: "50" } });
+      fireEvent.change(screen.getByLabelText("Y (% from top)"), { target: { value: "10" } });
+      fireEvent.click(screen.getByRole("button", { name: "Set position" }));
+    }
+  }
+  const marker = canvasMarker(screen.getByRole("button", { name: "HVAC-MSR" }));
+  expect(parseFloat(marker.style.left)).toBeCloseTo(50);
+  expect(parseFloat(marker.style.top)).toBeCloseTo(attached.y);
+  fireEvent.click(screen.getByRole("button", { name: "Save and Lock" }));
+  await waitFor(() => expect(api.saveFloorPlanPlacements).toHaveBeenCalledExactlyOnceWith("t", "s", "p", [
+    expect.objectContaining({ x: 50, y: attached.y, alignmentConfirmed: true }),
+  ]));
+  const [saved] = vi.mocked(api.saveFloorPlanPlacements).mock.calls[0][3];
+  expect(saved.wallId).toBeUndefined();
+  expect(saved.wallModelRevisionId).toBeUndefined();
 });

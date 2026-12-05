@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { BmsApi, type HvacDto } from "@/api/bms";
 import { type BuildingScope, type PublishedLevel } from "@/api/buildings";
 import { floorPlanModelApi } from "@/api/floorPlanModel";
-import { projectEquipment } from "@/components/Equipment/equipmentPlacement";
+import { isAlignedPlacement, isStaleWall, projectEquipment } from "@/components/Equipment/equipmentPlacement";
 import { actionClass, fieldClass } from "../FloorPlanUploadValidation";
 import BuildingModelViewer, { type ViewerFloor } from "./BuildingModelViewer";
 import type { FloorPlanDraft } from "./geometry";
@@ -10,7 +10,7 @@ import type { FloorPlanPlacement } from "../types/floorplan.types";
 import { useHvacLifecycleRefresh } from "@/utils/hvacLifecycle";
 
 type LoadedFloor = { entry: PublishedLevel; draft: FloorPlanDraft; placements: FloorPlanPlacement[] };
-type Read = { floors: LoadedFloor[]; failures: string[] };
+type Read = { scope: string; levels: PublishedLevel[]; floors: LoadedFloor[]; failures: string[] };
 
 export function matchesPublishedLevel(draft: FloorPlanDraft, entry: PublishedLevel) {
   return draft.revisionId.toLowerCase() === entry.publishedRevisionId?.toLowerCase() &&
@@ -26,10 +26,14 @@ export default function BuildingAssembly({ scope, levels, hvacs, onReturn }: {
   onReturn: () => void;
 }) {
   const { tenantId, siteId } = scope;
-  const [read, setRead] = useState<Read>();
+  const scopeKey = JSON.stringify([tenantId, siteId]);
+  const [result, setRead] = useState<Read>();
+  const read = result?.scope === scopeKey && result.levels === levels ? result : undefined;
   const [refresh, setRefresh] = useState(0);
   const [selection, setSelection] = useState("");
   const [mode, setMode] = useState<"assembled" | "exploded" | "alignment">("assembled");
+
+  const [spacing, setSpacing] = useState(1);
 
   useHvacLifecycleRefresh(() => setRefresh(value => value + 1), tenantId, siteId);
 
@@ -49,7 +53,7 @@ export default function BuildingAssembly({ scope, levels, hvacs, onReturn }: {
     setRead(undefined);
     void Promise.allSettled(published.map(load)).then(results => {
       if (controller.signal.aborted) return;
-      const next: Read = { floors: [], failures: [] };
+      const next: Read = { scope: scopeKey, levels, floors: [], failures: [] };
       results.forEach((result, index) => {
         if (result.status === "fulfilled") next.floors.push(result.value);
         else next.failures.push(published[index].level.name);
@@ -57,20 +61,30 @@ export default function BuildingAssembly({ scope, levels, hvacs, onReturn }: {
       setRead(next);
     });
     return () => controller.abort();
-  }, [levels, refresh, siteId, tenantId]);
+  }, [levels, refresh, scopeKey, siteId, tenantId]);
 
   const floors = useMemo(() => {
     const rendered: ViewerFloor[] = [];
-    const seen = new Set<string>();
     const ordered = [...(read?.floors ?? [])].sort((a, b) =>
       a.entry.level.elevationMeters - b.entry.level.elevationMeters || a.entry.level.levelNumber - b.entry.level.levelNumber);
+    const counts = new Map<string, number>();
+    for (const { placements } of ordered) {
+      for (const { itemId } of placements) counts.set(itemId, (counts.get(itemId) ?? 0) + 1);
+    }
+    const scopedHvacs = hvacs.filter(hvac => (!hvac.tenantId || hvac.tenantId === tenantId) &&
+      (!hvac.siteId || hvac.siteId === siteId) && hvac.lifecycleStatus !== "DECOMMISSIONED");
+    const inventory = new Set(scopedHvacs.map(hvac => hvac.hvacId));
     const gap = Math.max(2, ...ordered.map(floor => floor.draft.geometry.wallHeightMeters));
     ordered.forEach(({ entry, draft, placements }, index) => {
       const level = entry.level;
-      const equipment = projectEquipment(draft.scene, { placements, hvacs }).filter(item => {
-        if (seen.has(item.id)) return false;
-        seen.add(item.id);
-        return true;
+      const equipment = projectEquipment(draft.scene, {
+        placements: placements.filter(item => counts.get(item.itemId) === 1), hvacs: scopedHvacs,
+      });
+      const placementIssues = placements.filter(item => inventory.has(item.itemId)).flatMap(item => {
+        const reason = (counts.get(item.itemId) ?? 0) > 1 ? "Conflicting floor placements"
+          : !isAlignedPlacement(item, draft.sourceRevision) ? "Placement needs source alignment"
+          : isStaleWall(item, draft) ? "Wall binding needs rebind" : undefined;
+        return reason ? [`${item.itemName}: ${reason}`] : [];
       });
       if (selection && selection !== level.levelId) return;
       rendered.push({
@@ -79,12 +93,14 @@ export default function BuildingAssembly({ scope, levels, hvacs, onReturn }: {
         estimated: level.alignmentStatus === "ESTIMATED" || draft.scene.estimatedScale,
         scene: draft.scene,
         equipment,
-        position: [level.offsetXMeters, level.elevationMeters + (mode === "exploded" && !selection ? index * gap : 0), -level.offsetYMeters],
+        placementIssues: [...new Set(placementIssues)],
+        staleEquipment: new Set(equipment.filter(item => isStaleWall(item.placement, draft)).map(item => item.id)),
+        position: [level.offsetXMeters, level.elevationMeters + (mode === "exploded" && !selection ? index * gap * spacing : 0), -level.offsetYMeters],
         rotation: level.orientationDegrees * Math.PI / 180,
       });
     });
     return rendered;
-  }, [hvacs, mode, read, selection]);
+  }, [hvacs, mode, read, selection, siteId, spacing, tenantId]);
 
   const partial = read?.floors.some(({ entry, draft }) =>
     entry.level.alignmentStatus === "ESTIMATED" || draft.scene.estimatedScale);
@@ -109,12 +125,17 @@ export default function BuildingAssembly({ scope, levels, hvacs, onReturn }: {
         <button type="button" className={actionClass} onClick={onReturn}>Back to floor plans</button>
       </div>
       {partial && <p className="text-amber-200">Estimated alignment. Floors without calibrated scale have independent preview proportions. Calibrate their scale and confirm their offsets before using this view for physical alignment.</p>}
-      {mode === "exploded" && <p>Exploded spacing is for display only.</p>}
+      {mode === "exploded" && <label className="flex flex-wrap items-center gap-2 text-sm">
+        Exploded floor spacing
+        <input type="range" min="0.25" max="3" step="0.25" value={spacing}
+          onChange={event => setSpacing(event.target.valueAsNumber)} />
+        <output>{spacing}×</output>
+      </label>}
       {!read && <p role="status">Loading published floors…</p>}
       {!!read?.failures.length && <p role="alert">Could not verify {read.failures.join(", ")}. Reopen the building model to check for updated revisions.</p>}
       {read && floors.length === 0 && <p role="status">No verified published model is available for this selection.</p>}
       {floors.length > 0 && <BuildingModelViewer key={mode === "alignment" ? "alignment" : "building"}
-        scene={floors[0].scene} floors={floors} alignmentPreview={mode === "alignment"} onReturnToPlan={onReturn} />}
+        scene={floors[0].scene} floors={floors} operationalScope={{ tenantId, siteId }} alignmentPreview={mode === "alignment"} onReturnToPlan={onReturn} />}
     </section>
   );
 }

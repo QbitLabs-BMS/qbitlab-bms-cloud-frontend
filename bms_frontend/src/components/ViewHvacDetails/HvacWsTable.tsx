@@ -1,14 +1,11 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import {
-  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
   type FC,
 } from "react";
-import { Client, type IMessage, type StompSubscription } from "@stomp/stompjs";
-import SockJS from "sockjs-client";
 import {
   Activity,
   AlertCircle,
@@ -20,50 +17,17 @@ import {
   Boxes,
 } from "lucide-react";
 
-import type { HvacCurrentState, HvacSiteDetailsDto } from "../../types/hvac";
-import { api } from "@/api/http";
-import { keycloak, onSessionLoss } from "@/keycloak";
-
-import { BmsApi, type HvacDto } from "@/api/bms";
-import { POINT_STALE_MS, readingValue } from "@/utils/hvacPointTelemetry";
-import type { HvacPointTelemetry } from "@/types/hvac";
+import type { HvacDto } from "@/api/bms";
+import type { HvacSiteDetailsDto } from "@/types/hvac";
+import { equipmentTelemetry, isFreshHvacReading, useSiteHvacTelemetry } from "@/hooks/useSiteHvacTelemetry";
+import { readingValue } from "@/utils/hvacPointTelemetry";
 import { selectTemperatureReading, siteAverageTemperature } from "@/utils/siteTemperature";
-import { lifecycleStatusLabel, useHvacLifecycleRefresh, withoutLiveReadings } from "@/utils/hvacLifecycle";
+import { lifecycleStatusLabel } from "@/utils/hvacLifecycle";
 import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
 
-function resolveExternalDeviceId(row: any): string | undefined {
-  if (row.externalDeviceId) return row.externalDeviceId;
-  if (row.deviceId) return row.deviceId;
-  if (row.device_id) return row.device_id;
-
-  const match = row.unitName?.match(/HVAC-(\d+)/i);
-  if (match?.[1]) return `hvac-${match[1]}`;
-
-  return undefined;
-}
-
-/**
- * SockJS expects an HTTP/HTTPS endpoint, not ws:// or wss://.
- *
- * Recommended:
- * - Set VITE_WS_BASE_URL in .env
- *
- * Example:
- * VITE_WS_BASE_URL=http://localhost:8084/ws
- * or
- * VITE_WS_BASE_URL=https://localhost:8084/ws
- */
-function resolveSockJsEndpoint(): string {
-  const envUrl = import.meta.env.VITE_WS_BASE_URL?.trim();
-
-  if (envUrl) {
-    return envUrl;
-  }
-
-  const protocol = window.location.protocol === "https:" ? "https" : "http";
-  const hostname = window.location.hostname || "localhost";
-
-  return `${protocol}://${hostname}:8084/ws`;
+function resolveExternalDeviceId(row: HvacSiteDetailsDto & { deviceId?: string; device_id?: string }) {
+  return row.externalDeviceId || row.deviceId || row.device_id ||
+    row.unitName?.match(/HVAC-(\d+)/i)?.[1]?.replace(/^/, "hvac-");
 }
 
 type HvacWsTableProps = {
@@ -92,521 +56,37 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
   onSelectHvac,
   selectedHvacId,
 }) => {
-  const [rows, setRows] = useState<HvacSiteDetailsDto[]>([]);
-  const [selectedHvac, setSelectedHvac] = useState<any | null>(null);
-  const [pointEvents, setPointEvents] = useState<Record<string, HvacPointTelemetry>>({});
-  const [pointConnected, setPointConnected] = useState(false);
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => { setPointEvents({}); }, [tenantId, siteId, edgeControllerId]);
-  const pointSubscriptionRef = useRef<StompSubscription | null>(null);
+  const telemetry = useSiteHvacTelemetry(tenantId, siteId);
+  const { rows, pointEvents, now, loading, blocked, error } = telemetry;
+  const pointConnected = telemetry.connection === "connected";
+  const [selection, setSelection] = useState<{ scope: string; id: string; device?: string }>();
   const restoredSelectionRef = useRef<string | null>(null);
+  const scope = JSON.stringify([tenantId, siteId, edgeControllerId]);
+  const selectedRow = selection?.scope === scope ? rows.find(row =>
+    row.hvacId === selection.id && resolveExternalDeviceId(row) === selection.device) : undefined;
+  const selectedHvac = selectedRow ? { ...selectedRow, externalDeviceId: resolveExternalDeviceId(selectedRow) } : null;
+  const canUseCommandPanel = Boolean(edgeControllerId?.trim());
 
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const scopeRef = useRef({ tenantId, siteId });
-  scopeRef.current = { tenantId, siteId };
-  const generationRef = useRef(0);
-  const requestRef = useRef(0);
-  const liveAfter = useRef(new Map<string, number>());
-  const blockedRef = useRef(false);
-  const [blocked, setBlocked] = useState(false);
-
-  const clientRef = useRef<Client | null>(null);
-  const subscriptionRef = useRef<StompSubscription | null>(null);
-
-  const rowsRef = useRef<HvacSiteDetailsDto[]>([]);
-  const liveByDeviceIdRef = useRef<Map<string, HvacCurrentState>>(new Map());
-  const hasLoadedOnceRef = useRef<boolean>(false);
-
-  /**
-   * Prevents normal React cleanup / Vite refresh WebSocket closes
-   * from being treated as real connection errors.
-   */
-  const manuallyClosingRef = useRef<boolean>(false);
-
-  const canUseCommandPanel = Boolean(edgeControllerId && edgeControllerId.trim());
-
-  const mergeMappedRowsWithLiveData = useCallback(
-    (mappedRows: HvacSiteDetailsDto[]): HvacSiteDetailsDto[] => {
-      const liveByDeviceId = liveByDeviceIdRef.current;
-
-      return mappedRows.map((mappedRow) => {
-        const externalKey = (mappedRow.externalDeviceId || "")
-          .trim()
-          .toLowerCase();
-
-        if (!externalKey || mappedRow.lifecycleStatus !== "ACTIVE") {
-          return mappedRow;
-        }
-
-        const live = liveByDeviceId.get(externalKey);
-
-        if (!live) {
-          return mappedRow;
-        }
-
-        return {
-          ...mappedRow,
-          unitName: mappedRow.unitName || live.unitName || mappedRow.hvacName,
-          temperature: live.temperature,
-          setpoint: live.setpoint,
-          onState: live.onState,
-          fanSpeed: live.fanSpeed,
-          flowRate: live.flowRate,
-          fault: live.fault,
-          telemetryTime: live.telemetryTime,
-        };
-      });
-    },
-    []
-  );
-
-  const updateRows = useCallback(
-    (updater: (current: HvacSiteDetailsDto[]) => HvacSiteDetailsDto[]) => {
-      const next = updater(rowsRef.current);
-      rowsRef.current = next;
-      setRows(next);
-    },
-    []
-  );
-
-  const loadMappedRows = useCallback(
-    async (showInitialLoader = false) => {
-      if (!tenantId || !siteId || blockedRef.current || !keycloak.authenticated) return;
-      const generation = generationRef.current;
-      const request = ++requestRef.current;
-      const isCurrent = () => request === requestRef.current && generation === generationRef.current && !blockedRef.current && keycloak.authenticated &&
-        scopeRef.current.tenantId === tenantId && scopeRef.current.siteId === siteId;
-
-      try {
-        if (showInitialLoader) {
-          setLoading(true);
-        }
-
-        setError(null);
-
-        const [data, inventory] = await Promise.all([
-          api<HvacSiteDetailsDto[]>(`/api/tenants/${tenantId}/sites/${siteId}/hvacs/details`),
-          BmsApi.getHvacsByTenantSite(tenantId, siteId, false, false),
-        ]);
-
-        if (!isCurrent()) return;
-        const inScope = (row: { tenantId?: string | null; siteId?: string | null }) =>
-          (!row.tenantId || row.tenantId === tenantId) && (!row.siteId || row.siteId === siteId);
-        const byId = new Map(inventory.filter(inScope).map(row => [row.hvacId, row]));
-        const previousById = new Map(rowsRef.current.map(row => [row.hvacId, row]));
-        const mappedRows = data.filter(row => inScope(row) && row.lifecycleStatus !== "DECOMMISSIONED" &&
-          byId.has(row.hvacId) && byId.get(row.hvacId)?.lifecycleStatus !== "DECOMMISSIONED").map(row => {
-          const lifecycleStatus = row.lifecycleStatus === "INACTIVE" ? "INACTIVE" : byId.get(row.hvacId)?.lifecycleStatus;
-          const current = { ...row, lifecycleStatus };
-          if (lifecycleStatus !== "ACTIVE") return withoutLiveReadings(current);
-          const previous = previousById.get(row.hvacId);
-          if (previous && previous.lifecycleStatus !== "ACTIVE" && !liveAfter.current.has(row.hvacId)) {
-            liveAfter.current.set(row.hvacId, Date.now());
-          }
-          const minimum = liveAfter.current.get(row.hvacId);
-          return minimum !== undefined && !(Date.parse(row.telemetryTime ?? "") >= minimum)
-            ? withoutLiveReadings(current) : current;
-        });
-        const activeRows = mappedRows.filter(row => row.lifecycleStatus === "ACTIVE");
-        const activeDevices = new Set(activeRows.map(row => row.externalDeviceId?.trim().toLowerCase()));
-        for (const device of liveByDeviceIdRef.current.keys()) {
-          if (!activeDevices.has(device)) liveByDeviceIdRef.current.delete(device);
-        }
-        setPointEvents(current => {
-          const activeById = new Map(activeRows.map(row => [row.hvacId, row.externalDeviceId]));
-          return Object.fromEntries(Object.entries(current).filter(([id, event]) => activeById.get(id) === event.externalDeviceId));
-        });
-        const mergedRows = mergeMappedRowsWithLiveData(mappedRows);
-
-        rowsRef.current = mergedRows;
-        setRows(mergedRows);
-        setSelectedHvac((current: HvacSiteDetailsDto | null) => {
-          if (!current) return null;
-          const row = mergedRows.find(candidate => candidate.hvacId === current.hvacId &&
-            resolveExternalDeviceId(candidate) === current.externalDeviceId);
-          return row ? { ...row, externalDeviceId: resolveExternalDeviceId(row) } : null;
-        });
-        hasLoadedOnceRef.current = true;
-      } catch (err) {
-        if (!isCurrent()) return;
-        if (err && typeof err === "object" && "status" in err &&
-            (err.status === 401 || err.status === 403)) {
-          blockedRef.current = true;
-          setBlocked(true);
-          liveByDeviceIdRef.current.clear();
-          rowsRef.current = [];
-          setRows([]);
-          setSelectedHvac(null);
-          setPointEvents({});
-          void clientRef.current?.deactivate();
-        }
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Failed to load mapped HVAC rows."
-        );
-
-        if (!hasLoadedOnceRef.current) {
-          rowsRef.current = [];
-          setRows([]);
-        }
-      } finally {
-        if (isCurrent()) {
-          setLoading(false);
-        }
-      }
-    },
-    [tenantId, siteId, mergeMappedRowsWithLiveData]
-  );
-
-  /**
-   * Reload mapped HVAC rows when tenant/site changes.
-   *
-   * This resets local live-state cache so data from another site
-   * is not accidentally shown.
-   */
   useEffect(() => {
-    blockedRef.current = false;
-    liveAfter.current.clear();
-    setBlocked(false);
-    hasLoadedOnceRef.current = false;
-    liveByDeviceIdRef.current = new Map();
-    rowsRef.current = [];
+    if (selection && !selectedRow) setSelection(undefined);
+  }, [selection, selectedRow]);
 
-    setRows([]);
-    setSelectedHvac(null);
-    setError(null);
-    setLoading(true);
-    setPointEvents({});
-    setPointConnected(false);
-
-    loadMappedRows(true);
-    return () => { generationRef.current += 1; };
-  }, [tenantId, siteId, loadMappedRows]);
-
-  /**
-   * Background refresh for mapped rows.
-   *
-   * WebSocket updates live telemetry, but this interval catches:
-   * - new mappings
-   * - renamed HVACs
-   * - backend changes
-   */
-  useEffect(() => {
-    if (!tenantId || !siteId) return;
-
-    const interval = window.setInterval(() => {
-      setNow(Date.now());
-      loadMappedRows(false);
-    }, 15000);
-
-    return () => window.clearInterval(interval);
-  }, [tenantId, siteId, loadMappedRows]);
-
-  /**
-   * WebSocket/STOMP subscription for live HVAC telemetry.
-   *
-   * Only this component updates live telemetry state, avoiding
-   * full dashboard refreshes for every telemetry message.
-   */
-  useEffect(() => {
-    if (!tenantId || !siteId) return;
-
-    let disposed = false;
-    let connectionGeneration = 0;
-    const isCurrent = () => !disposed && !blockedRef.current && Boolean(keycloak.authenticated) &&
-      scopeRef.current.tenantId === tenantId && scopeRef.current.siteId === siteId;
-    const deny = () => {
-      if (disposed) return;
-      blockedRef.current = true;
-      setBlocked(true);
-      setLoading(false);
-      setError("HVAC telemetry authorization ended. Sign in again or select an authorized site.");
-      liveByDeviceIdRef.current.clear();
-      rowsRef.current = [];
-      setRows([]);
-      setSelectedHvac(null);
-      setPointEvents({});
-      void client.deactivate();
-    };
-
-    const clearTemperatures = () => {
-      liveByDeviceIdRef.current.clear();
-      updateRows(current => current.map(row => ({ ...row, temperature: null, telemetryTime: null })));
-      setPointEvents({});
-      setPointConnected(false);
-    };
-
-    const wsEndpoint = resolveSockJsEndpoint();
-    const topic = `/topic/tenants/${tenantId}/sites/${siteId}/hvac`;
-
-    manuallyClosingRef.current = false;
-
-    if (clientRef.current) {
-      manuallyClosingRef.current = true;
-      subscriptionRef.current?.unsubscribe();
-      subscriptionRef.current = null;
-      clientRef.current.deactivate();
-      clientRef.current = null;
-      manuallyClosingRef.current = false;
-    }
-
-    const client = new Client({
-      webSocketFactory: () => new SockJS(wsEndpoint) as unknown as WebSocket,
-
-      beforeConnect: async () => {
-        client.connectHeaders = {};
-        try {
-          if (!isCurrent()) { deny(); return; }
-          await keycloak.updateToken(30);
-          if (!isCurrent()) { void client.deactivate(); return; }
-          if (!keycloak.token || keycloak.isTokenExpired(0)) { deny(); return; }
-          client.connectHeaders = { Authorization: `Bearer ${keycloak.token}` };
-        } catch {
-          deny();
-        }
-      },
-      reconnectDelay: 5000,
-      heartbeatIncoming: 10000,
-      heartbeatOutgoing: 10000,
-
-      /**
-       * Keep this disabled in production/dev performance testing.
-       * Too much STOMP logging can make Chrome/Vivaldi CPU usage high.
-       */
-      debug: () => undefined,
-
-      onConnect: () => {
-        const connection = ++connectionGeneration;
-        if (!isCurrent()) { void client.deactivate(); return; }
-        subscriptionRef.current?.unsubscribe();
-
-        pointSubscriptionRef.current?.unsubscribe();
-        setPointConnected(true);
-        setPointEvents({});
-        pointSubscriptionRef.current = client.subscribe(`${topic}-points`, (message: IMessage) => {
-          if (!isCurrent() || connection !== connectionGeneration) return;
-          try {
-            const event: HvacPointTelemetry = JSON.parse(message.body);
-            const mapped = rowsRef.current.find(row => row.hvacId === event.hvacId && row.externalDeviceId === event.externalDeviceId);
-            if (mapped?.lifecycleStatus !== "ACTIVE" || Date.parse(event.timestamp) < (liveAfter.current.get(event.hvacId) ?? 0) || event.tenantId !== tenantId || event.siteId !== siteId ||
-              !Number.isSafeInteger(event.configVersion) || event.configVersion < 1 ||
-              typeof event.source !== "string" || !Number.isFinite(Date.parse(event.timestamp)) ||
-              !Array.isArray(event.readings) || event.readings.some(reading => !reading || typeof reading.pointId !== "string" || typeof reading.pointKey !== "string" || typeof reading.valueType !== "string") || new Set(event.readings.map(reading => reading.pointId)).size !== event.readings.length || Date.parse(event.timestamp) > Date.now() + POINT_STALE_MS) return;
-            setNow(Date.now());
-            setPointEvents(current => {
-              const previous = current[event.hvacId];
-              if (previous && previous.externalDeviceId === event.externalDeviceId && (event.configVersion < previous.configVersion ||
-                event.configVersion === previous.configVersion && Date.parse(event.timestamp) < Date.parse(previous.timestamp))) return current;
-              const readings = new Map(previous && previous.configVersion === event.configVersion && previous.externalDeviceId === event.externalDeviceId
-                ? previous.readings.map(reading => [reading.pointId, reading]) : []);
-              for (const reading of event.readings) readings.set(reading.pointId, { ...reading, observedAt: event.timestamp });
-              return { ...current, [event.hvacId]: { ...event, readings: [...readings.values()] } };
-            });
-          } catch { /* Invalid frames cannot replace verified scoped readings. */ }
-        });
-        subscriptionRef.current = client.subscribe(topic, (message: IMessage) => {
-          if (!isCurrent() || connection !== connectionGeneration) return;
-          try {
-            setNow(Date.now());
-            const parsed = JSON.parse(message.body);
-
-            const liveRows = Array.isArray(parsed)
-              ? (parsed as HvacCurrentState[])
-              : ([parsed] as HvacCurrentState[]);
-
-            const nextLiveMap = new Map(liveByDeviceIdRef.current);
-
-            for (const row of liveRows) {
-              if (row.tenantId && row.tenantId !== tenantId || row.siteId && row.siteId !== siteId) continue;
-              const key = (row.deviceId || "").trim().toLowerCase();
-
-              const mapped = rowsRef.current.find(candidate => candidate.lifecycleStatus === "ACTIVE" &&
-                candidate.externalDeviceId?.trim().toLowerCase() === key);
-              if (!mapped || !key) continue;
-              const minimum = liveAfter.current.get(mapped.hvacId);
-              const timestamp = Date.parse(row.telemetryTime);
-              if (minimum !== undefined && !(timestamp >= minimum)) continue;
-              const previousTimestamp = Date.parse(nextLiveMap.get(key)?.telemetryTime ?? "");
-              if (Number.isFinite(previousTimestamp) && !(timestamp >= previousTimestamp)) continue;
-              nextLiveMap.set(key, row);
-            }
-
-            liveByDeviceIdRef.current = nextLiveMap;
-
-            updateRows((currentRows) => {
-              if (!isCurrent()) return [];
-              if (!currentRows.length) return currentRows;
-
-              return currentRows.map((mappedRow) => {
-                const externalKey = (mappedRow.externalDeviceId || "")
-                  .trim()
-                  .toLowerCase();
-
-                if (!externalKey || mappedRow.lifecycleStatus !== "ACTIVE") {
-                  return mappedRow;
-                }
-
-                const live = nextLiveMap.get(externalKey);
-
-                if (!live) {
-                  return mappedRow;
-                }
-
-                return {
-                  ...mappedRow,
-                  unitName:
-                    mappedRow.unitName || live.unitName || mappedRow.hvacName,
-                  temperature: live.temperature,
-                  setpoint: live.setpoint,
-                  onState: live.onState,
-                  fanSpeed: live.fanSpeed,
-                  flowRate: live.flowRate,
-                  fault: live.fault,
-                  telemetryTime: live.telemetryTime,
-                };
-              });
-            });
-
-            /**
-             * Keep command panel selected HVAC fresh when live telemetry arrives.
-             */
-            setSelectedHvac((current: any | null) => {
-              if (!isCurrent()) return null;
-              if (!current || current.lifecycleStatus !== "ACTIVE") return current;
-
-              const currentKey = (
-                current.externalDeviceId ||
-                current.deviceId ||
-                ""
-              )
-                .trim()
-                .toLowerCase();
-
-              if (!currentKey) return current;
-
-              const live = nextLiveMap.get(currentKey);
-
-              if (!live) return current;
-
-              return {
-                ...current,
-                unitName: current.unitName || live.unitName || current.hvacName,
-                temperature: live.temperature,
-                setpoint: live.setpoint,
-                onState: live.onState,
-                fanSpeed: live.fanSpeed,
-                flowRate: live.flowRate,
-                fault: live.fault,
-                telemetryTime: live.telemetryTime,
-              };
-            });
-          } catch (parseError) {
-            console.error("[HVAC WS] Error parsing payload:", parseError);
-          }
-        });
-      },
-
-      onStompError: (frame) => {
-        void frame;
-        deny();
-      },
-
-      onWebSocketError: (event) => {
-        connectionGeneration++;
-        if (!disposed) clearTemperatures();
-        console.error("[HVAC WS] WebSocket error:", event);
-      },
-
-      onWebSocketClose: (event) => {
-        connectionGeneration++;
-        if (!disposed) clearTemperatures();
-        if (manuallyClosingRef.current) {
-          return;
-        }
-
-        console.warn("[HVAC WS] WebSocket closed:", event);
-      },
-    });
-
-    const removeSessionListener = onSessionLoss(deny);
-    clientRef.current = client;
-    client.activate();
-
-    return () => {
-      disposed = true;
-      removeSessionListener();
-      manuallyClosingRef.current = true;
-
-      subscriptionRef.current?.unsubscribe();
-      subscriptionRef.current = null;
-
-      pointSubscriptionRef.current?.unsubscribe();
-      pointSubscriptionRef.current = null;
-      client.deactivate();
-      clientRef.current = null;
-    };
-  }, [tenantId, siteId, edgeControllerId, updateRows]);
-
-  /**
-   * Refresh mapped rows when browser tab becomes active again.
-   */
-  useEffect(() => {
-    const handleFocus = () => {
-      loadMappedRows(false);
-    };
-
-    window.addEventListener("focus", handleFocus);
-    return () => window.removeEventListener("focus", handleFocus);
-  }, [loadMappedRows]);
-
-  useHvacLifecycleRefresh(change => {
-    const changed = new Set(change.hvacIds);
-    const now = Date.now();
-    for (const id of changed) liveAfter.current.set(id, now);
-    for (const row of rowsRef.current) {
-      if (!changed.has(row.hvacId)) continue;
-      const key = row.externalDeviceId?.trim().toLowerCase();
-      if (key) liveByDeviceIdRef.current.delete(key);
-    }
-    const remaining = rowsRef.current.filter(row => !changed.has(row.hvacId));
-    rowsRef.current = remaining;
-    setRows(remaining);
-    setPointEvents(current => Object.fromEntries(Object.entries(current).filter(([id]) => !changed.has(id))));
-    setSelectedHvac((current: HvacSiteDetailsDto | null) => current && changed.has(current.hvacId) ? null : current);
-    void loadMappedRows();
-  }, tenantId, siteId);
-
-  // Restore Details navigation from already-loaded, authorized rows only.
-  // This does not select a command target or change the telemetry lifecycle.
   useEffect(() => {
     if (!selectedHvacId) {
       restoredSelectionRef.current = null;
       return;
     }
-    if (!keycloak.authenticated || blockedRef.current || !onSelectHvac) return;
-    const row = rowsRef.current.find((candidate) => candidate.hvacId === selectedHvacId);
-    if (!row) return;
-    const selectionKey = `${tenantId}/${siteId}/${selectedHvacId}/${row.lifecycleStatus}`;
+    const row = rows.find(candidate => candidate.hvacId === selectedHvacId);
+    if (!row || blocked || !onSelectHvac) return;
+    const selectionKey = JSON.stringify([scope, selectedHvacId, row.lifecycleStatus, resolveExternalDeviceId(row)]);
     if (restoredSelectionRef.current === selectionKey) return;
     restoredSelectionRef.current = selectionKey;
-    onSelectHvac({
-      ...row,
-      externalDeviceId: resolveExternalDeviceId(row),
-    } as HvacDto);
-  }, [rows, selectedHvacId, onSelectHvac, tenantId, siteId]);
+    onSelectHvac({ ...row, externalDeviceId: resolveExternalDeviceId(row) } as HvacDto);
+  }, [rows, selectedHvacId, onSelectHvac, scope, blocked]);
 
-  const activeUnits = useMemo(
-    () => rows.filter((row) => row.onState).length,
-    [rows]
-  );
-
-  const faultCount = useMemo(
-    () => rows.filter((row) => row.fault).length,
-    [rows]
-  );
+  const operational = useMemo(() => rows.map(row => equipmentTelemetry(telemetry, row.hvacId)), [rows, telemetry]);
+  const activeUnits = operational.filter(item => item.state === "Running").length;
+  const faultCount = operational.filter(item => item.state === "Faulted").length;
 
   const avgTemp = useMemo(
     () => pointConnected
@@ -633,7 +113,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
     }
   };
 
-  if (blocked || !keycloak.authenticated) {
+  if (blocked) {
     return <div role="alert">HVAC telemetry is unavailable. Authorization required.</div>;
   }
 
@@ -750,7 +230,9 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                   const cached = pointEvents[row.hvacId];
                   const event = row.lifecycleStatus === "ACTIVE" && cached?.tenantId === tenantId && cached?.siteId === siteId && cached?.externalDeviceId === row.externalDeviceId ? cached : null;
                   const physical = ["MODBUS_TCP", "MODBUS_RTU", "BACNET"].includes(row.protocol ?? "");
-                  const hasLegacyTelemetry = row.lifecycleStatus === "ACTIVE" && (Boolean(row.telemetryTime) || (!event && !physical));
+                  const hasLegacyTelemetry = row.lifecycleStatus === "ACTIVE" && (isFreshHvacReading(row.telemetryTime, now) ||
+                    (!row.telemetryTime && !event && !physical && telemetry.connection !== "disconnected"));
+                  const state = operational[index].state;
                   const temperature = selectTemperatureReading(event, now)?.reading;
                   const lastUpdate = event && (!row.telemetryTime || Date.parse(event.timestamp) > Date.parse(row.telemetryTime)) ? event.timestamp : row.telemetryTime;
                   const isSelected =
@@ -784,7 +266,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                           telemetryTime: row.telemetryTime ?? undefined,
                         };
 
-                        setSelectedHvac(selected);
+                        setSelection({ scope, id: row.hvacId, device: externalDeviceId });
                         onSelectHvac?.(selected as HvacDto);
                       }}
                       className={`cursor-pointer border-t border-white/10 text-slate-100 transition ${
@@ -803,9 +285,9 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                             }`}
                           >
                             <div
-                              className={row.onState ? "animate-spin" : ""}
+                              className={state === "Running" ? "motion-safe:animate-spin" : ""}
                               style={
-                                row.onState
+                                state === "Running"
                                   ? { animationDuration: "1.2s" }
                                   : undefined
                               }
@@ -821,7 +303,7 @@ const HvacWsTable: FC<HvacWsTableProps> = ({
                             <p className="text-xs text-slate-500">
                               {row.externalDeviceId || row.hvacId || "No ID"}
                             </p>
-                            {row.lifecycleStatus !== "ACTIVE" && <p className="text-xs text-amber-200">{lifecycleStatusLabel(row.lifecycleStatus)}</p>}
+                            <p className="text-xs text-slate-300">{row.lifecycleStatus === "ACTIVE" ? state : lifecycleStatusLabel(row.lifecycleStatus)}</p>
                           </div>
                         </div>
                       </td>

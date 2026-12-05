@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ clients: [] as any[], listeners: new Set<() => void>(), api: vi.fn(), auth: { authenticated: true, token: 'fresh', updateToken: vi.fn(), isTokenExpired: vi.fn(() => false) } }));
 vi.mock('@/keycloak', () => ({ keycloak: mocks.auth, onSessionLoss: (fn: () => void) => { mocks.listeners.add(fn); return () => mocks.listeners.delete(fn); } }));
@@ -13,6 +13,7 @@ vi.mock('@stomp/stompjs', () => ({ Client: class {
   subscribe(topic: string, callback: any) { this.callbacks[topic] = callback; this.topic = topic; this.callback = callback; return { unsubscribe: this.unsubscribe }; }
 } }));
 import { publishHvacLifecycleChange } from '@/utils/hvacLifecycle';
+import { equipmentTelemetry, useSiteHvacTelemetry } from "@/hooks/useSiteHvacTelemetry";
 import HvacWsTable from './HvacWsTable';
 import { siteAverageTemperature } from '@/utils/siteTemperature';
 vi.mock('@/utils/siteTemperature', async importOriginal => {
@@ -231,4 +232,81 @@ it("clears deactivated and deleted readings and rejects late frames", async () =
   act(send);
   expect(screen.queryByText("Simulator")).toBeNull();
   expect(cachedEvents()).toEqual({});
+});
+
+
+it("shares a site connection with an operational viewer and clears expired and disconnected operation", async () => {
+  mocks.api.mockResolvedValue([{ hvacId: "h", hvacName: "RTU Supply", externalDeviceId: "hvac-1", lifecycleStatus: "ACTIVE", protocol: "MODBUS_RTU" }]);
+  const table = render(<HvacWsTable tenantId="t" siteId="s" />);
+  const viewer = renderHook(() => useSiteHvacTelemetry("t", "s"));
+  await screen.findByText("RTU Supply");
+  expect(mocks.clients).toHaveLength(1);
+  const client = mocks.clients[0];
+  await connect(client);
+  const read = () => equipmentTelemetry(viewer.result.current, "h");
+  expect(read().state).toBe("Unknown");
+
+  const send = (patch: Record<string, unknown> = {}) => act(() => client.callback({ body: JSON.stringify({
+    deviceId: "hvac-1", source: "EDGE:one", telemetryTime: new Date().toISOString(), ...patch,
+  }) }));
+  send({ source: "SIMULATOR", onState: true, fault: true });
+  expect(read().state).toBe("Unknown");
+  send({ telemetryTime: new Date(Date.now() - 61000).toISOString(), onState: true, fanSpeed: 40, fault: true });
+  expect(read().state).toBe("Stale");
+  expect(read().fanSpeed).toBeUndefined();
+  send({ onState: true, fanSpeed: 40, setpoint: 20, flowRate: 13, fault: false });
+  expect(read()).toMatchObject({ state: "Running", fanSpeed: 40, setpoint: 20, flowRate: 13, fault: false });
+  expect(screen.getByText("Running")).toBeInTheDocument();
+  send({ onState: false, fanSpeed: 0, fault: false });
+  expect(read()).toMatchObject({ state: "Stopped", fanSpeed: 0 });
+  send({ onState: true, fault: true });
+  expect(read().state).toBe("Faulted");
+
+  table.unmount();
+  expect(client.deactivate).not.toHaveBeenCalled();
+  const late = client.callback;
+  act(() => client.onWebSocketClose({}));
+  expect(read().state).toBe("Offline");
+  expect(read().fanSpeed).toBeUndefined();
+  await connect(client);
+  act(() => late({ body: JSON.stringify({ deviceId: "hvac-1", telemetryTime: new Date().toISOString(), onState: true }) }));
+  expect(read().state).toBe("Unknown");
+  viewer.unmount();
+  expect(client.deactivate).toHaveBeenCalledTimes(1);
+});
+
+it("expires operation without another WebSocket message and preserves engineering values", async () => {
+  const viewer = renderHook(() => useSiteHvacTelemetry("t", "s"));
+  await waitFor(() => expect(viewer.result.current.rows).toHaveLength(1));
+  const client = mocks.clients[0];
+  await connect(client);
+  const timestamp = new Date(Date.now() - 59800).toISOString();
+  act(() => {
+    client.callback({ body: JSON.stringify({ deviceId: "hvac-1", telemetryTime: timestamp, onState: true, fanSpeed: 55 }) });
+    client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({ body: JSON.stringify({
+      ...pointFrame, timestamp, readings: [{ ...pointFrame.readings[0], numericValue: 77, engineeringUnit: "°F" }],
+    }) });
+  });
+  expect(equipmentTelemetry(viewer.result.current, "h")).toMatchObject({ state: "Running", temperature: "77 °F" });
+  await waitFor(() => expect(equipmentTelemetry(viewer.result.current, "h").state).toBe("Stale"));
+  const expired = equipmentTelemetry(viewer.result.current, "h");
+  expect(expired.temperature).toBeUndefined();
+  expect(expired.fanSpeed).toBeUndefined();
+});
+
+it("rejects ambiguous device mappings across logical equipment identities", async () => {
+  mocks.api.mockResolvedValue([
+    { hvacId: "h", externalDeviceId: "shared", lifecycleStatus: "ACTIVE" },
+    { hvacId: "h2", externalDeviceId: "SHARED", lifecycleStatus: "ACTIVE" },
+  ]);
+  const viewer = renderHook(() => useSiteHvacTelemetry("t", "s"));
+  await waitFor(() => expect(viewer.result.current.rows).toHaveLength(2));
+  const client = mocks.clients[0];
+  await connect(client);
+  act(() => client.callback({ body: JSON.stringify({
+    deviceId: "shared", telemetryTime: new Date().toISOString(), onState: true,
+  }) }));
+  expect(viewer.result.current.mappedIds.size).toBe(0);
+  expect(equipmentTelemetry(viewer.result.current, "h").state).toBe("Unknown");
+  expect(equipmentTelemetry(viewer.result.current, "h2").state).toBe("Unknown");
 });

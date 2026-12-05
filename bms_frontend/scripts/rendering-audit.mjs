@@ -6,7 +6,9 @@ import { chromium } from "playwright";
 import { createServer } from "vite";
 
 const baseline = process.argv.includes("--baseline");
-const buildings = process.argv.includes("--buildings");
+const operations = process.argv.includes("--operations");
+const placementAudit = process.argv.includes("--placement");
+const buildings = placementAudit || operations || process.argv.includes("--buildings");
 const output = resolve(process.env.RENDERING_AUDIT_OUTPUT ?? "/tmp/qbitlabs-rendering-audit");
 await mkdir(output, { recursive: true });
 const cacheDir = await mkdtemp(resolve(tmpdir(), "qbitlabs-rendering-vite-"));
@@ -25,7 +27,10 @@ const server = await createServer({
     },
   }],
   resolve: { alias: { "@": resolve("src") } },
-  define: { global: "window", ...(buildings ? { "import.meta.env.VITE_API_BASE_URL": "window.location.origin" } : {}) },
+  define: { global: "window", ...(buildings ? {
+    "import.meta.env.VITE_API_BASE_URL": "window.location.origin",
+    "import.meta.env.VITE_WS_BASE_URL": "window.location.origin + '/ws'",
+  } : {}) },
   server: { host: "127.0.0.1", port: 0, hmr: false, watch: null },
 });
 
@@ -297,23 +302,39 @@ async function buildingAcceptance({ page, origin, button, networkWrites, errors 
     offsetXMeters: 0, offsetYMeters: 0, orientationDegrees: 0, alignmentStatus: "CALIBRATED", ...level,
   }));
   const legacyLevel = { ...levels[1], levelId: uuid(109), floorPlanId: uuid(39), name: "Legacy workshop", alignmentStatus: "ESTIMATED" };
-  const published = level => ({
-    geometry: level.name === "Terrace" ? { ...assets.geometry, scale: { metersPerPixel: null } } : assets.geometry,
-    sourceRevision: 1, sourceSha256: assets.sha256, revisionNo: 1, revisionId: modelRevision,
-  });
+  const upperGeometry = structuredClone(assets.geometry);
+  if (operations) {
+    const translate = ([x, y]) => [30 + x * 0.64, 25 + y * 0.72];
+    upperGeometry.source = { ...upperGeometry.source, width: 640, height: 480, sha256: "a".repeat(64) };
+    upperGeometry.buildingBoundary.polygon = upperGeometry.buildingBoundary.polygon.map(translate);
+    for (const room of upperGeometry.rooms) room.polygon = room.polygon.map(translate);
+    for (const segment of [...upperGeometry.walls, ...upperGeometry.doors, ...upperGeometry.windows]) {
+      segment.start = translate(segment.start);
+      segment.end = translate(segment.end);
+    }
+    upperGeometry.scale = { calibrated: true, metersPerPixel: 0.035 };
+    upperGeometry.wallHeightMeters = 2.8;
+  }
+  const published = level => {
+    const geometry = level.name === "Terrace" ? { ...assets.geometry, scale: { metersPerPixel: null } }
+      : level.name === "Upper" ? upperGeometry : assets.geometry;
+    return { geometry, sourceRevision: 1, sourceSha256: geometry.source.sha256,
+      revisionNo: (operations || placementAudit) && level.name === "Ground" ? 10 : 1, revisionId: modelRevision };
+  };
   const entries = (items = levels) => items.map(level => {
     const modelStatus = !level.floorPlanId ? "MISSING" : level.name === "East level" || level.name === "Roof" || level.name === "Annex" ? "UNPUBLISHED" :
       level.name === "West level" ? "STALE" : "PUBLISHED";
     const ready = modelStatus === "PUBLISHED";
     return { level, modelStatus, modelUrl: ready ? planPath(level.floorPlanId) + "/model/published" : null,
-      publishedRevisionId: ready ? modelRevision : null, publishedRevisionNo: ready ? 1 : null,
-      sourceRevision: level.floorPlanId ? 1 : null, sourceSha256: level.floorPlanId ? assets.sha256 : null,
-      publishedWallHeightMeters: ready ? 3.15 : null };
+      publishedRevisionId: ready ? modelRevision : null, publishedRevisionNo: ready ? published(level).revisionNo : null,
+      sourceRevision: level.floorPlanId ? 1 : null, sourceSha256: level.floorPlanId ? published(level).sourceSha256 : null,
+      publishedWallHeightMeters: ready ? published(level).geometry.wallHeightMeters : null };
   });
-  const movable = uuid(50), locked = uuid(51), basement = uuid(52), decommissioned = uuid(53);
-  const hvacs = [movable, locked, basement, decommissioned].map((hvacId, index) => ({
-    hvacId, tenantId: tenant, siteId: site, hvacName: ["Ground AHU", "Locked unit", "Basement unit", "Retired unit"][index],
-    visualEquipmentSubtype: "AIR_HANDLING_UNIT", lifecycleStatus: index === 3 ? "DECOMMISSIONED" : "ACTIVE",
+  const movable = uuid(50), locked = uuid(51), basement = uuid(52), decommissioned = uuid(53), newUnit = uuid(54);
+  const hvacs = [movable, locked, basement, decommissioned, ...(placementAudit ? [newUnit] : [])].map((hvacId, index) => ({
+    hvacId, tenantId: tenant, siteId: site, hvacName: ["Ground AHU", "Locked unit", "Basement unit", "Retired unit", "New HVAC"][index],
+    protocol: "MODBUS_TCP", externalDeviceId: `hvac-${index}`,
+    visualEquipmentSubtype: index === 4 ? "WALL_MOUNTED_AC" : operations && index === 0 ? "OUTDOOR_CONDENSER" : "AIR_HANDLING_UNIT", lifecycleStatus: index === 3 ? "DECOMMISSIONED" : "ACTIVE",
   }));
   const placement = (hvacId, elevation, locked = false) => ({
     itemId: hvacId, itemType: "HVAC", itemName: hvacs.find(hvac => hvac.hvacId === hvacId).hvacName,
@@ -332,6 +353,7 @@ async function buildingAcceptance({ page, origin, button, networkWrites, errors 
   const virtual = { buildingId: legacy, tenantId: tenant, siteId: site, name: "Legacy workshop", virtual: true, levels: [legacyLevel] };
   const upload = (id, name) => ({ floorPlanId: id, name, sourceRevision: 1, sha256: assets.sha256 });
 
+  let edgeAssigned = false;
   await page.route(url => url.origin === origin && url.pathname.startsWith("/api/"), async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -340,6 +362,19 @@ async function buildingAcceptance({ page, origin, button, networkWrites, errors 
     assert.equal(request.headers().authorization, "Bearer local-rendering-fixture");
     if (method !== "GET") mutations.push({ method, path, body: request.headers()["content-type"]?.includes("json") ? request.postDataJSON() : undefined });
     if (path.endsWith("/hvacs/floor-plan-details")) return json([]);
+    if (path === siteApi + "/hvacs/details" || path === `/api/hvacs/query/${tenant}/sites/${site}`) return json(hvacs);
+    if (path === siteApi + "/edge-assignment") return edgeAssigned
+      ? json({ tenantId: tenant, siteId: site, edgeControllerId: uuid(60) })
+      : json({ message: "Fixture has no Edge assignment." }, 404);
+    if (path === "/api/me") return json({ roles: ["BMS_ADMIN"] });
+    if (path === "/api/hvac-fault-alarms") return json([
+      { id: uuid(61), tenantId: tenant, siteId: site, hvacId: movable, status: "OPEN" },
+      { id: uuid(62), tenantId: tenant, siteId: uuid(99), hvacId: movable, status: "OPEN" },
+    ]);
+    if (path === `/api/admin/tenants/${tenant}/sites/${site}/hvac-commands`) return json([]);
+    if (path === `/api/admin/tenants/${tenant}/sites/${site}/hvacs/${movable}/lifecycle`) {
+      return json({ tenantId: tenant, siteId: site, hvacId: movable, lifecycleStatus: "ACTIVE" });
+    }
     if (path.endsWith("/hvacs")) return json(hvacs);
     if (path === siteApi + "/buildings" && method === "GET") {
       const legacyAssigned = savedBuildings.some(item => item.levels.some(level => level.floorPlanId === legacyLevel.floorPlanId));
@@ -410,15 +445,44 @@ async function buildingAcceptance({ page, origin, button, networkWrites, errors 
       floorPlanId: drawing.drawingId, name: drawing.name, siteId: site,
     })), ...[legacyLevel, ...levels].filter(level => level.floorPlanId)
       .map(level => ({ floorPlanId: level.floorPlanId, name: level.name, siteId: site }))]);
-    if (path.endsWith("/original-file")) return route.fulfill({ body: raw, contentType: "image/png" });
+    if (path.endsWith("/original-file")) {
+      const body = placementAudit && path === planPath(levels[4].floorPlanId) + "/original-file"
+        ? Buffer.concat([raw, Buffer.from([0])]) : raw;
+      return route.fulfill({ body, contentType: "image/png" });
+    }
     const floor = [...levels, legacyLevel].find(level => level.floorPlanId && path.startsWith(planPath(level.floorPlanId) + "/"));
     if (floor) {
       const suffix = path.slice(planPath(floor.floorPlanId).length);
       if (suffix === "/file") return route.fulfill({ body: assets.wrapper, contentType: "image/svg+xml" });
       if (suffix === "/model/published") return json(published(floor));
-      if (suffix === "/model/draft") return json({ ...published(floor), revisionId: uuid(91), revisionNo: 2 });
+      if (suffix === "/model/source") {
+        const { source } = published(floor).geometry;
+        return json({ floorPlanId: floor.floorPlanId, sourceRevision: source.revision, sha256: source.sha256,
+          width: source.width, height: source.height, coordinateFrame: source.coordinateFrame,
+          originalFileUrl: planPath(floor.floorPlanId) + "/original-file",
+          parentDrawingId: null, parentSourceRevision: null, parentSourceSha256: null, crop: null });
+      }
+      if (suffix === "/model/draft") {
+        const model = published(floor);
+        return json({ ...model, revisionId: uuid(91), revisionNo: 2,
+          geometry: placementAudit ? { ...model.geometry, reviewConfirmed: false } : model.geometry });
+      }
       if (suffix === "/model/status" || suffix === "/model/generation/status") return json({ floorPlanId: floor.floorPlanId,
         sourceRevision: 1, recognitionEnabled: true, state: "DRAFT" });
+      if (suffix === "/placements" && placementAudit && method === "PUT") {
+        const [request] = route.request().postDataJSON();
+        const owned = [...placements].some(([id, items]) =>
+          id !== floor.floorPlanId && items.some(item => item.itemId === request.itemId));
+        if (owned) return json({ message: "Equipment is assigned to another floor." }, 409);
+        assert.equal(request.sourceRevision, 1);
+        assert.equal(request.alignmentConfirmed, true);
+        const items = placements.get(floor.floorPlanId) ?? [];
+        const previous = items.find(item => item.itemId === request.itemId);
+        const { alignmentConfirmed, ...fields } = request;
+        const saved = { ...previous, ...fields, alignmentStatus: "CURRENT_SOURCE" };
+        placements.set(floor.floorPlanId, [...items.filter(item => item.itemId !== request.itemId), saved]);
+        return json([saved]);
+      }
       if (suffix === "/placements") return json(placements.get(floor.floorPlanId) ?? []);
       if (suffix === `/placements/${movable}/move` && method === "POST") {
         if (conflict) { conflict = false; return json({ message: "Move rejected by fixture." }, 409); }
@@ -437,6 +501,35 @@ async function buildingAcceptance({ page, origin, button, networkWrites, errors 
     throw new Error(`Unexpected fixture request ${method} ${path}`);
   });
 
+  const subscriptions = new Map();
+  let socket;
+  if (operations) {
+    await page.route(`${origin}/ws/info*`, route => route.fulfill({
+      json: { websocket: true, cookie_needed: false, origins: ["*:*"], entropy: 12345 },
+    }));
+    await page.routeWebSocket(/\/ws\/[^/]+\/[^/]+\/websocket$/, ws => {
+      socket = ws;
+      subscriptions.clear();
+      const send = frame => ws.send("a" + JSON.stringify([frame]));
+      ws.onMessage(message => {
+        for (const frame of JSON.parse(message)) {
+          if (frame.startsWith("CONNECT")) {
+            assert.match(frame, /Authorization:Bearer local-rendering-fixture/);
+            send("CONNECTED\nversion:1.2\nheart-beat:0,0\n\n\0");
+          } else if (frame.startsWith("SUBSCRIBE")) {
+            subscriptions.set(frame.match(/destination:([^\n]+)/)[1], frame.match(/id:([^\n]+)/)[1]);
+          }
+        }
+      });
+      ws.send("o");
+    });
+  }
+  const broadcast = (suffix, payload) => {
+    const topic = `/topic/tenants/${tenant}/sites/${site}/hvac${suffix}`;
+    const frame = `MESSAGE\ndestination:${topic}\nsubscription:${subscriptions.get(topic)}\nmessage-id:fixture\n\n${JSON.stringify(payload)}\0`;
+    socket.send("a" + JSON.stringify([frame]));
+  };
+
   const names = ["Basement", "Ground", "Upper", "Terrace"];
   const floorApi = page.getByRole("region", { name: "Buildings and floors" });
   const choose = (name, value) => page.getByLabel(name, { exact: true }).selectOption(value);
@@ -448,7 +541,180 @@ async function buildingAcceptance({ page, origin, button, networkWrites, errors 
   const fit = ({ groups }) => assert.ok(groups.every(group => group.corners.every(point => point.every(value => Math.abs(value) <= 1))));
   const admin = origin + `/audit/${tenant}/${site}/admin`;
   const user = origin + `/audit/${tenant}/${site}/user`;
+  if (placementAudit) {
+    const upperId = levels[2].floorPlanId;
+    const canvas = page.locator("main canvas");
+    const placementEditor = page.getByLabel("Equipment placement editor", { exact: true });
+    const positionEditor = page.getByRole("form", { name: "Numeric equipment position" });
+    const frame = async () => {
+      await canvas.scrollIntoViewIfNeeded();
+      await page.waitForFunction(() => window.auditReadScene()?.drawCalls > 0);
+    };
+    const clickModel = async (x, y, z) => {
+      await frame();
+      const [left, top] = await page.evaluate(args => window.auditProject(...args), [x, y, z]);
+      await page.mouse.click(left, top);
+    };
+    const verifyPosition = async (x, y, tolerance = 0.001) => {
+      const actual = await Promise.all([
+        positionEditor.getByLabel("X (% from left)").inputValue(),
+        positionEditor.getByLabel("Y (% from top)").inputValue(),
+      ]);
+      assert.ok(Math.abs(Number(actual[0]) - x) < tolerance && Math.abs(Number(actual[1]) - y) < tolerance,
+        `Expected coordinates ${x}, ${y}; observed ${actual.join(", ")}`);
+    };
+    const openFloor = async url => {
+      await page.goto(url);
+      const chooser = page.locator("select").filter({ has: page.getByRole("option", { name: "Upper", exact: true }) });
+      await chooser.selectOption(upperId);
+      await page.getByAltText("Original floor plan").waitFor();
+    };
+    const save = async (confirm = true) => {
+      page.once("dialog", dialog => confirm ? dialog.accept() : dialog.dismiss());
+      await placementEditor.getByRole("button", { name: "Save", exact: true }).click();
+    };
+    await openFloor(admin);
+    await button("3D Draft").click();
+    await page.getByText("Draft equipment placement.", { exact: false }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "Open commands" }).count(), 0);
+    await choose("Equipment to place", newUnit);
+    await button("Cancel placement").click();
+    assert.equal(await page.getByLabel("Equipment to place").inputValue(), "");
+    await choose("Equipment to place", newUnit);
+    await button("Top-down").click();
+    await clickModel(400 * 0.022, 0, 260 * 0.022);
+    await placementEditor.waitFor();
+    await verifyPosition(400 / 950 * 100, 260 / 600 * 100, 0.25);
+    await placementEditor.getByRole("button", { name: "Discard", exact: true }).click();
+    await placementEditor.waitFor({ state: "hidden" });
+    assert.deepEqual(mutations, []);
+    await choose("Equipment to place", newUnit);
+    await clickModel(400 * 0.022, 0, 260 * 0.022);
+    await placementEditor.waitFor();
+    assert.equal(await placementEditor.getByLabel("Mounting", { exact: true }).locator("option[value=WALL]").count(), 0);
+
+    await frame();
+    const beforeDrag = Number(await positionEditor.getByLabel("X (% from left)").inputValue());
+    const [start, end] = await page.evaluate(async () => {
+      const entry = performance.getEntriesByType("resource").find(item =>
+        new URL(item.name).pathname.endsWith("/@react-three_fiber.js"));
+      const { _roots } = await import(entry.name);
+      const { scene } = _roots.get(document.querySelector("main canvas")).store.getState();
+      const controls = scene.getObjectByProperty("isTransformControls", true);
+      const handle = controls.gizmo.picker.translate.children.find(child => child.name === "X");
+      handle.geometry.computeBoundingBox();
+      const point = handle.localToWorld(handle.geometry.boundingBox.getCenter(handle.position.clone()));
+      return [window.auditProject(point.x, point.y, point.z), window.auditProject(point.x + 1, point.y, point.z)];
+    });
+    await page.mouse.move(...start);
+    await page.mouse.down();
+    await page.mouse.move(...end, { steps: 6 });
+    await page.mouse.up();
+    assert.ok(Number(await positionEditor.getByLabel("X (% from left)").inputValue()) > beforeDrag + 2);
+
+    // The draft can move through 2D and back to the same 3D pose before saving.
+    await button("2D Plan").click();
+    const plan = page.getByAltText("Original floor plan");
+    await plan.waitFor();
+    const marker = page.getByRole("button", { name: "New HVAC", exact: true });
+    await marker.waitFor();
+    await page.getByText("Unsaved position", { exact: true }).waitFor();
+    await button("3D Draft").click();
+    await choose("Select equipment", newUnit);
+    await positionEditor.getByLabel("X (% from left)").fill("32");
+    await positionEditor.getByLabel("Y (% from top)").fill("64");
+    await positionEditor.getByLabel("Rotation (°)").fill("75");
+    await button("Apply position").click();
+    await verifyPosition(32, 64);
+    await placementEditor.getByLabel("Width (m)").fill("1.05");
+    await save(false);
+    assert.deepEqual(mutations, []);
+    await save();
+    await page.waitForFunction(() => document.querySelector('[aria-label="Equipment placement editor"]')?.textContent.includes("Unlocked"));
+    assert.equal(placements.get(upperId).length, 1);
+    assert.deepEqual([placements.get(upperId)[0].x, placements.get(upperId)[0].y, placements.get(upperId)[0].rotationDegrees,
+      placements.get(upperId)[0].widthMeters], [32, 64, 75, 1.05]);
+
+    await openFloor(admin);
+    await marker.waitFor();
+    await button("Published 3D model").click();
+    await choose("Select equipment", newUnit);
+    await verifyPosition(32, 64);
+    // A second floor cannot claim an existing unit through a placement write.
+    await choose("Equipment to place", basement);
+    await button("Top-down").click();
+    await clickModel(380 * 0.022, 0, 245 * 0.022);
+    await save();
+    await page.getByText("Equipment is assigned to another floor.", { exact: false }).waitFor();
+    assert.equal(placements.get(upperId).length, 1);
+    assert.equal(placements.get(levels[0].floorPlanId)[0].itemId, basement);
+    await placementEditor.waitFor({ state: "hidden" });
+
+    await choose("Select equipment", newUnit);
+    await button("Isometric").click();
+    await placementEditor.getByLabel("Mounting", { exact: true }).selectOption("WALL");
+    await clickModel(300 * 0.022, 2.23, 547 * 0.022);
+    await placementEditor.getByText("Wall south-a", { exact: true }).waitFor();
+    await placementEditor.getByLabel("Base elevation (m)").fill("1.25");
+    await save();
+    await placementEditor.getByText("Unlocked", { exact: true }).waitFor();
+    const wallBound = placements.get(upperId)[0];
+    assert.equal(wallBound.wallId, "south-a");
+    assert.equal(wallBound.wallModelRevisionId, modelRevision);
+    assert.equal(wallBound.mountingElevationMeters, 1.25);
+    await capture("equipment-placement-wall");
+
+    await button("2D Plan").click();
+    await plan.waitFor();
+    await page.getByRole("button", { name: "Reposition: New HVAC" }).click();
+    await page.getByLabel("X (% from left)", { exact: true }).fill("41");
+    await page.getByLabel("Y (% from top)", { exact: true }).fill("30");
+    await button("Set position").click();
+    await page.getByText("Unsaved position", { exact: true }).waitFor();
+    await button("Published 3D model").click();
+    await choose("Select equipment", newUnit);
+    await verifyPosition(41, wallBound.y);
+    await placementEditor.getByText("Wall south-a", { exact: true }).waitFor();
+    await placementEditor.getByRole("button", { name: "Discard", exact: true }).click();
+    await verifyPosition(wallBound.x, wallBound.y);
+
+    await button("Buildings and floors").click();
+    await choose("Building", tower);
+    await button("Building 3D").click();
+    const assembled = await snapshot(4);
+    const upper = assembled.groups.find(group => group.name === "Upper");
+    assert.equal(upper.equipment.filter(item => item.id === `equipment:${newUnit}`).length, 1);
+    const worldElevation = upper.equipment.find(item => item.id === `equipment:${newUnit}`).elevation;
+    assert.ok(Math.abs(worldElevation - 4.65) < 0.001);
+    await button("Exploded view").click();
+    await page.waitForFunction(({ id, expected }) =>
+      window.auditReadBuilding(["Upper"])?.groups[0].equipment.find(item => item.id === id).elevation > expected,
+    { id: `equipment:${newUnit}`, expected: worldElevation });
+    await choose("Visible floors", levels[2].levelId);
+    const isolated = await snapshot(1);
+    assert.ok(Math.abs(isolated.groups[0].equipment[0].elevation - worldElevation) < 0.001);
+    await page.goto(admin);
+    const chooser = page.locator("select").filter({ has: page.getByRole("option", { name: "East level", exact: true }) });
+    await chooser.selectOption(levels[4].floorPlanId);
+    await button("3D Draft").click();
+    await page.getByText("Placement requires a verified source image matching this model.").waitFor();
+    assert.equal(await page.getByLabel("Equipment to place").count(), 0);
+
+    await openFloor(user);
+    await button("3D Model").click();
+    await choose("Select equipment", newUnit);
+    await page.getByRole("region", { name: "Equipment information" }).waitFor();
+    assert.equal(await page.getByLabel("Equipment to place").count(), 0);
+    assert.equal(await placementEditor.count(), 0);
+    assert.deepEqual(networkWrites, ["PUT", "PUT", "PUT"]);
+    assert.deepEqual(errors, []);
+    return;
+  }
   await page.goto(admin);
+  if (operations) await page.evaluate(async path => {
+    const { keycloak } = await import(path);
+    keycloak.isTokenExpired = () => false;
+  }, "/src/keycloak.ts");
   await button("Buildings and floors").click();
   await page.getByRole("option", { name: "Legacy workshop · Legacy floor plan" }).waitFor({ state: "attached" });
   await button("Open Legacy workshop").click();
@@ -460,6 +726,35 @@ async function buildingAcceptance({ page, origin, button, networkWrites, errors 
   for (const status of ["Missing floor plan", "Unpublished", "Stale"]) await floorApi.getByText(status, { exact: true }).first().waitFor();
   await button("Building 3D").click();
   const assembled = await snapshot(4);
+  if (operations) await page.evaluate(async () => {
+    const fiberUrl = performance.getEntriesByType("resource").map(entry => entry.name)
+      .find(url => new URL(url).pathname.endsWith("/@react-three_fiber.js"));
+    const { _roots } = await import(fiberUrl);
+    const renderState = () => _roots.get(document.querySelector("main canvas")).store.getState();
+    window.auditFan = id => {
+      const unit = renderState().scene.getObjectByName(`equipment:${id}`);
+      return { objectId: unit.id, angle: unit.getObjectByName("fan-rotor").rotation.y };
+    };
+    window.auditFootprint = name => {
+      const floor = renderState().scene.getObjectByName(name);
+      const vertices = floor.children.flatMap(mesh => {
+        if (!mesh.receiveShadow) return [];
+        const coordinates = mesh.geometry.attributes.position;
+        const point = mesh.position.clone();
+        return Array.from({ length: coordinates.count }, (_, i) =>
+          mesh.localToWorld(point.fromBufferAttribute(coordinates, i)).toArray());
+      });
+      return [0, 2].flatMap(axis => [Math.min(...vertices.map(point => point[axis])),
+        Math.max(...vertices.map(point => point[axis]))]);
+    };
+  });
+  if (operations) {
+    const footprint = await page.evaluate(() => window.auditFootprint("Upper"));
+    vector(footprint, [
+      12 + (25 + 70 * 0.72) * 0.035, 12 + (25 + 540 * 0.72) * 0.035,
+      -2 - (30 + 850 * 0.64) * 0.035, -2 - (30 + 50 * 0.64) * 0.035,
+    ]);
+  }
   const upper = assembled.groups.find(group => group.name === "Upper");
   vector(upper.points[0], [12, 3.4, -2]);
   vector(upper.points[1], [12, 3.4, -4]);
@@ -474,10 +769,79 @@ async function buildingAcceptance({ page, origin, button, networkWrites, errors 
   await page.getByText("Estimated alignment.", { exact: false }).waitFor();
   await capture("building-assembled");
   await button("Transparent walls").click();
+  if (operations) {
+    await page.getByText(/Building · 3 placed · No fresh fault data · 1 open alarm/).waitFor();
+    await button("Cutaway").click();
+    await page.getByRole("button", { name: "Cutaway", pressed: true }).waitFor();
+    const cutaway = await snapshot(4);
+    assert.deepEqual(cutaway.groups.map(group => group.equipment), assembled.groups.map(group => group.equipment));
+    await capture("building-cutaway");
+    await button("Cutaway").click();
+    await page.getByLabel("Select room", { exact: true }).selectOption({ index: 1 });
+    assert.ok(await page.getByLabel("Select room", { exact: true }).inputValue());
+    await page.getByLabel("Inside selected room").check();
+    assert.deepEqual(await page.getByLabel("Select equipment", { exact: true }).locator("option").allTextContents(),
+      ["Select equipment", "Basement unit"]);
+    await page.getByLabel("Inside selected room").uncheck();
+    await button("Fit to model").click();
+
+    await page.getByLabel("Search equipment", { exact: true }).fill("ground ahu");
+    await choose("Select equipment", movable);
+    const details = page.getByRole("region", { name: "Equipment information" });
+    await details.getByText("Ground AHU", { exact: true }).waitFor();
+    await details.getByText("Ground", { exact: true }).waitFor();
+    await details.getByText("Unknown", { exact: true }).waitFor();
+    const timeout = Date.now() + 5000;
+    while (subscriptions.size !== 2 && Date.now() < timeout) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(subscriptions.size, 2);
+    const parked = await page.evaluate(id => window.auditFan(id), movable);
+    const timestamp = new Date().toISOString();
+    broadcast("", { deviceId: "hvac-0", tenantId: tenant, siteId: site, source: "EDGE:fixture", telemetryTime: timestamp,
+      onState: true, fanSpeed: 45, fault: false });
+    broadcast("-points", { tenantId: tenant, siteId: site, hvacId: movable, externalDeviceId: "hvac-0", configVersion: 1,
+      source: "EDGE:fixture", timestamp, readings: [
+        { pointId: "probe", pointKey: "temperature", valueType: "float32", numericValue: 77, engineeringUnit: "°F" },
+      ] });
+    await details.getByText("Running", { exact: true }).waitFor();
+    await details.getByText("77 °F", { exact: true }).waitFor();
+    await page.getByLabel("Animate selected equipment").check();
+    await page.waitForFunction(({ id, angle }) => window.auditFan(id).angle !== angle, { id: movable, angle: parked.angle });
+    assert.equal((await page.evaluate(id => window.auditFan(id), movable)).objectId, parked.objectId);
+    await capture("building-live-equipment");
+    await details.getByRole("button", { name: "Open commands", exact: true }).click();
+    await details.getByText("The site Edge assignment is unavailable.").waitFor();
+    assert.deepEqual(mutations, []);
+    await details.getByRole("button", { name: "Close commands", exact: true }).click();
+    edgeAssigned = true;
+    await details.getByRole("button", { name: "Open commands", exact: true }).click();
+    await details.getByRole("heading", { name: "HVAC Command Console", exact: true }).waitFor();
+    await details.getByText(/External ID: hvac-0/).waitFor();
+    await details.getByRole("button", { name: "Close commands", exact: true }).click();
+    socket.close();
+    await details.getByText("Offline", { exact: true }).waitFor();
+    assert.equal(await details.getByText("77 °F", { exact: true }).count(), 0);
+    await page.waitForTimeout(150);
+    const stopped = await page.evaluate(id => window.auditFan(id), movable);
+    await page.waitForTimeout(250);
+    assert.deepEqual(await page.evaluate(id => window.auditFan(id), movable), stopped);
+    await page.getByLabel("Search equipment", { exact: true }).clear();
+  }
   await button("Exploded view").click();
   await page.waitForFunction(names => window.auditReadBuilding(names)?.groups.find(item => item.name === "Upper")?.points[0][1] > 4, names);
   const exploded = await snapshot(4);
+  for (const floor of exploded.groups) {
+    const original = assembled.groups.find(group => group.name === floor.name);
+    const shift = floor.points[0][1] - original.points[0][1];
+    for (const item of floor.equipment) {
+      const before = original.equipment.find(candidate => candidate.id === item.id);
+      assert.ok(Math.abs(item.elevation - before.elevation - shift) < 0.001);
+    }
+  }
   fit(exploded);
+  if (operations) {
+    await page.getByLabel("Exploded floor spacing").press("End");
+    await page.waitForFunction(names => window.auditReadBuilding(names)?.groups.find(item => item.name === "Upper")?.points[0][1] > 15, names);
+  }
   await capture("building-exploded");
   await choose("Visible floors", levels[2].levelId);
   const isolated = await snapshot(1);
@@ -488,6 +852,10 @@ async function buildingAcceptance({ page, origin, button, networkWrites, errors 
   await capture("building-alignment");
   assert.deepEqual(mutations, []);
   assert.deepEqual(networkWrites, []);
+  if (operations) {
+    assert.deepEqual(errors, []);
+    return;
+  }
 
   await button("Floors").click();
   await button("Register building").click();

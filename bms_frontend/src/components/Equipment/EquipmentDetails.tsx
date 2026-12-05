@@ -2,14 +2,26 @@ import { lifecycleStatusLabel } from "@/utils/hvacLifecycle";
 import type { HvacDto } from "@/api/bms";
 import { equipmentLabels, equipmentSubtype } from "@/utils/hvacEquipment";
 import { isFailedHvac } from "@/utils/hvac.utils";
+import { readingValue } from "@/utils/hvacPointTelemetry";
+import type { EquipmentTelemetry } from "@/hooks/useSiteHvacTelemetry";
 import EquipmentIcon from "./EquipmentIcon";
 
-export default function EquipmentDetails({ hvac, name }: { hvac?: HvacDto; name: string }) {
+export default function EquipmentDetails({ hvac, name, live, operational = false, location, stale, zone }: {
+  hvac?: HvacDto;
+  name: string;
+  live?: EquipmentTelemetry;
+  operational?: boolean;
+  location?: string;
+  stale?: boolean;
+  zone?: string;
+}) {
   const subtype = equipmentSubtype(hvac);
   const inactive = hvac?.lifecycleStatus === "INACTIVE";
-  const failed = !inactive && isFailedHvac(hvac);
-  const seen = inactive ? undefined : hvac?.lastSeenAt;
+  const failed = operational ? live?.state === "Faulted" : !inactive && isFailedHvac(hvac);
+  const seen = operational ? live?.seen : inactive ? undefined : hvac?.lastSeenAt;
   const date = seen ? new Date(seen) : undefined;
+  const status = inactive ? lifecycleStatusLabel("INACTIVE") : operational ? live?.state ?? "Unknown" : hvac?.status || "—";
+  const temperature = operational ? live?.temperature ?? "—" : inactive || hvac?.temperature == null ? "—" : `${hvac.temperature.toFixed(1)}°C`;
 
   return (
     <div className="text-sm text-slate-200">
@@ -25,8 +37,17 @@ export default function EquipmentDetails({ hvac, name }: { hvac?: HvacDto; name:
           ["Equipment", equipmentLabels[subtype]],
           ["Protocol", hvac?.protocol || "—"],
           ["Unit Type", hvac?.unitType || "—"],
-          ["Status", inactive ? lifecycleStatusLabel("INACTIVE") : hvac?.status || "—"],
-          ["Temperature", inactive || hvac?.temperature == null ? "—" : `${hvac.temperature.toFixed(1)}°C`],
+          ["Status", status],
+          ["Temperature", temperature],
+          ...(operational ? [
+            ["Placement", stale ? "Stale wall binding · rebind required" : "Placed"],
+            ...(location ? [["Floor", location]] : []),
+            ...(zone ? [["Equipment zone", zone]] : []),
+            ["Setpoint", live?.setpoint == null ? "—" : `${live.setpoint} °C`],
+            ["Fan speed", live?.fanSpeed == null ? "—" : `${live.fanSpeed}%`],
+            ["Airflow", live?.flowRate == null ? "—" : `${live.flowRate} m³/h`],
+            ["Fault", live?.fault == null ? "—" : live.fault ? "Fault reported" : "No fault reported"],
+          ] : []),
           ["Last Seen", date && Number.isFinite(date.getTime()) ? date.toLocaleString() : seen || "—"],
         ].map(([label, value]) => (
           <div key={label}>
@@ -35,6 +56,15 @@ export default function EquipmentDetails({ hvac, name }: { hvac?: HvacDto; name:
           </div>
         ))}
       </dl>
+      {!!live?.readings.length && <details className="mt-3">
+        <summary className="cursor-pointer text-cyan-200">Additional live readings</summary>
+        <dl className="mt-2 grid grid-cols-2 gap-2">
+          {live.readings.map(reading => <div key={reading.pointId} className="min-w-0 break-words">
+            <dt className="text-xs text-slate-400">{reading.pointKey}</dt>
+            <dd>{readingValue(reading)}{reading.engineeringUnit && ` ${reading.engineeringUnit}`}</dd>
+          </div>)}
+        </dl>
+      </details>}
     </div>
   );
 }

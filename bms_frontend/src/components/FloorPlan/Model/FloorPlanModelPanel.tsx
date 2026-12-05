@@ -11,8 +11,9 @@ import { buildGeometryScene, changedWallIds, emptyManualGeometry, isModelReviewe
   type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
 import { diagnoseGeometry, geometryIssueLabels, type RepairIssue } from "./geometryRepair";
 import type { EquipmentEditing } from "./EquipmentPlacementEditor";
+import { inspectRaster } from "./sourcePlanImage";
 import {
-  errorStatus, readModelRevisions, useDraftCorrections, useFloorPlanModel,
+  errorStatus, readModelRevisions, useDraftCorrections, useFloorPlanImage, useFloorPlanModel,
   type FloorPlanModelReader, type ModelAudience, type SourceRegistration,
 } from "./useFloorPlanModel";
 
@@ -79,6 +80,8 @@ function validationMessage(error: unknown) {
   if (errorStatus(error) === 422) {
     const message = typeof error === "object" && error !== null && "message" in error ? error.message : undefined;
     const detail = typeof message === "string" && message !== "Request failed (422)" ? message.slice(0, 240) : undefined;
+    if (detail && /calibrat|scale/i.test(detail)) return `The server rejected the model calibration. ${detail}`;
+    if (detail && /equipment|wall binding/i.test(detail)) return `The server rejected an equipment reference. ${detail}`;
     return detail ? `The server rejected the geometry. ${detail}` : "The server rejected the geometry. Check the geometry and try again.";
   }
 }
@@ -99,7 +102,7 @@ function GeometryDiagnostics({ issues, onLocate, onRepair }: {
           if (!matches.length) return null;
           const types = [...new Set(matches.map(({ type }) => type))];
           return <section key={severity} aria-label={severity === "error" ? "Errors" : "Warnings"}>
-            <h3 className="font-semibold">{severity === "error" ? "Errors" : "Warnings"} ({matches.length})</h3>
+            <h3 className="font-semibold">{severity === "error" ? "Errors" : "Advisory warnings"} ({matches.length})</h3>
             {types.map((type) => <details className="mt-1 pl-3" key={type}>
               <summary className="cursor-pointer">{geometryIssueLabels[type]} ({matches.filter((issue) => issue.type === type).length})</summary>
               <ul className="mt-1 space-y-1">
@@ -130,6 +133,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const [saveMessage, setSaveMessage] = useState("");
   const [conflict, setConflict] = useState(false);
   const [publicationConflict, setPublicationConflict] = useState(false);
+  const [publicationBaseline, setPublicationBaseline] = useState<FloorPlanDraft>();
   const [checkedLatest, setCheckedLatest] = useState(false);
   const [history, setHistory] = useState<GeometryHistory>();
   const [manual, setManual] = useState<{ source: RegisteredFloorPlanSource; geometry: GeometryDocument; conflict?: boolean }>();
@@ -141,6 +145,15 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const model = useFloorPlanModel(scope, audience, reader);
   const registered = model.sourceChanged ? undefined : model.source;
   const registeredKey = registered && sourceKey(registered);
+  const currentRevision = model.draft ?? model.published;
+  const publicationSourceChanged = publicationBaseline && (
+    !!model.status && model.status.sourceRevision !== publicationBaseline.sourceRevision ||
+    !!registered && (registered.geometrySource.revision !== publicationBaseline.sourceRevision ||
+      registered.geometrySource.sha256.toLowerCase() !== publicationBaseline.sourceSha256.toLowerCase())
+  );
+  const publicationRevisionChanged = publicationBaseline && currentRevision &&
+    currentRevision.sourceRevision === publicationBaseline.sourceRevision &&
+    !isSameDraftRevision(publicationBaseline, currentRevision);
   const originalImageUrl = registered?.originalFileUrl ?? imageUrl;
   const manualSourceKey = manual && sourceKey(manual.source);
   const currentBase = model.draft ?? model.published;
@@ -194,7 +207,36 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const showManual = audience === "admin" && view === "manual" && !!manual;
   const manualBlocked = !!manual && (manual.conflict || manualSourceKey !== registeredKey || !canStartManual);
   const manualIssue = useMemo(() => manual && manualGeometryIssue(manual.geometry), [manual]);
-  const editing = audience === "admin" && (view === "published" || view === "model" && previewOnPublishedGeometry)
+  const publishedPlacementView = !!scene && scene === model.published?.scene && (view === "published" || view === "model" && previewOnPublishedGeometry);
+  const draftPlacementView = view === "model" && !working && !!scene && scene === model.draft?.scene &&
+    !!scene.floorMesh?.length;
+  const placementView = audience === "admin" && equipmentEditing && (publishedPlacementView || draftPlacementView);
+  const sceneSource = scene?.source;
+  const registeredSource = registered?.geometrySource;
+  const placementSource = placementView && equipmentEditing.onPlace && registered && sceneSource &&
+    sceneSource.revision === registeredSource?.revision && sceneSource.sha256.toLowerCase() === registeredSource.sha256.toLowerCase() &&
+    sceneSource.width === registeredSource.width && sceneSource.height === registeredSource.height ? registered : undefined;
+  const { verifiedRaster, verificationError, imageLoadError } = useFloorPlanImage(
+    placementSource?.originalFileUrl ?? "", placementSource?.geometrySource.sha256,
+  );
+  const [rasterCheck, setRasterCheck] = useState<{ raster: Blob; source: string; valid: boolean }>();
+  const placementSourceKey = placementSource && sourceKey(placementSource);
+  const sourceWidth = placementSource?.geometrySource.width;
+  const sourceHeight = placementSource?.geometrySource.height;
+  useEffect(() => {
+    if (!verifiedRaster || !placementSourceKey) return;
+    let cancelled = false;
+    function finish(valid: boolean) {
+      if (!cancelled && verifiedRaster && placementSourceKey) setRasterCheck({ raster: verifiedRaster, source: placementSourceKey, valid });
+    }
+    void verifiedRaster.arrayBuffer().then(bytes => {
+      const { dimensions } = inspectRaster(new Uint8Array(bytes));
+      finish(dimensions?.width === sourceWidth && dimensions?.height === sourceHeight);
+    }).catch(() => finish(false));
+    return () => { cancelled = true; };
+  }, [placementSourceKey, sourceHeight, sourceWidth, verifiedRaster]);
+  const currentRasterCheck = rasterCheck?.raster === verifiedRaster && rasterCheck?.source === placementSourceKey ? rasterCheck : undefined;
+  const editing = placementView && (equipmentEditing.onPlace ? currentRasterCheck?.valid : publishedPlacementView)
     ? equipmentEditing : undefined;
   const activeEquipmentPreview = audience === "admin" && (view === "model" || editing) ? equipmentPreview : undefined;
   const displayedEquipment = activeEquipmentPreview ?? equipment;
@@ -242,9 +284,14 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const workingValid = !!workingScene && !workingScene.invalidElementIds?.length;
   const canSave = !!working && canEdit && !saveUnconfirmed && workingValid && verified && !model.busy &&
     !model.problem && !model.draftProblem && !hasConflict;
-  const canPublish = !!model.draft && !model.draft.geometryReadOnly && !model.draft.scene.invalidElementIds?.length &&
-    isModelReviewed(model.draft.geometry) && !working &&
-    !model.busy && !model.problem && !publicationConflict;
+  const publicationBlockers = model.draft ? [
+    model.draft.geometryReadOnly && "The draft geometry is read-only.",
+    !!model.draft.scene.invalidElementIds?.length && "Invalid geometry must be corrected before publication.",
+    !isModelReviewed(model.draft.geometry) && "Complete the required administrator review and save the draft.",
+    !!working && "Save the current geometry corrections before publishing.",
+    publicationConflict && "Reload source and model revisions to confirm publication state.",
+  ].filter(Boolean) : [];
+  const canPublish = !!model.draft && !publicationBlockers.length && !model.busy && !model.problem;
 
   useEffect(() => {
     const abort = () => pending.current?.abort();
@@ -436,6 +483,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
       const published = await reader.publishDraft(scope, requestSignal(controller), draft);
       if (controller.signal.aborted) return;
       model.adoptRevisions({ published });
+      setPublicationBaseline(undefined);
       setSelectedView("published");
       setSaveMessage(`Model revision ${published.revisionNo} published.`);
     } catch (error) {
@@ -444,9 +492,16 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
         setSaveMessage(validationMessage(error) ?? "Check the geometry and review before publishing again.");
       } else {
         setPublicationConflict(true);
-        setSaveMessage(errorStatus(error) === 409 || errorStatus(error) === 404
-          ? "The draft or source changed on the server. Reload model revisions before publishing."
-          : "Could not confirm publication. Reload model revisions to check the outcome.");
+        if (errorStatus(error) === 409 || errorStatus(error) === 404) setPublicationBaseline(draft);
+        const sourceChanged = model.sourceChanged || (registered && (
+          registered.geometrySource.revision !== draft.sourceRevision ||
+          registered.geometrySource.sha256.toLowerCase() !== draft.sourceSha256.toLowerCase()
+        ));
+        setSaveMessage(sourceChanged
+          ? "The floor plan source revision changed. Reload model revisions for the current source."
+          : errorStatus(error) === 409 || errorStatus(error) === 404
+            ? "The draft or source changed on the server. Reload model revisions before publishing."
+            : "Could not confirm publication. Reload model revisions to check the outcome.");
       }
     } finally {
       finishRequest(controller);
@@ -575,7 +630,13 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           {model.draft ? <p>{statusLabels.DRAFT}</p> : model.status &&
             (model.status.state !== "DRAFT" || model.busy) &&
             (model.status.state !== "NOT_REQUESTED" || !model.published) && <p>{statusLabels[model.status.state]}</p>}
-          {(model.published || model.scene) && <p>Published 3D model available.</p>}
+          {(model.published || audience === "published" && model.scene) && <p>Published 3D model available.</p>}
+          {audience === "admin" && publicationBlockers.length > 0 && <ul aria-label="Publication blockers" className="space-y-1 text-amber-200">
+            {publicationBlockers.map(message => <li key={String(message)}>{message}</li>)}
+          </ul>}
+          {publicationSourceChanged ? <p>The registered floor plan source has changed since the attempted publication.</p>
+            : publicationRevisionChanged && <p>The server model is now revision {currentRevision.revisionNo}. Review that revision before publishing.</p>}
+          {audience === "admin" && model.draft?.scene.estimatedScale && <p>Scale is unverified. The 3D preview uses estimated proportions.</p>}
           {model.status?.detail && <p>{model.status.detail}</p>}
           {model.status?.error && !model.status.findings?.some(({ message }) => message === model.status?.error) &&
             <p className="text-amber-200">{model.status.error}</p>}
@@ -692,12 +753,19 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             </p>
           )}
           {view === "model" && working && <p className="text-sm text-slate-300">Preview of unsaved geometry corrections.</p>}
+          {draftPlacementView && editing && <p className="text-sm text-amber-200">Draft equipment placement. Wall and ceiling attachment are available on the published model.</p>}
+          {placementView && equipmentEditing.onPlace && !editing && <p role="status" className="text-sm text-amber-200">
+            {!placementSource || verificationError || imageLoadError || currentRasterCheck?.valid === false
+              ? "Placement requires a verified source image matching this model."
+              : "Verifying the source image for equipment placement…"}
+          </p>}
           <ul className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-amber-200" aria-label="Model review notes">
             {unsavedEquipment.length > 0 && <li>Unsaved equipment placements: {unsavedEquipment.map((item) => item.itemName).join(", ")}.</li>}
             {displayedEquipment?.placements.some((item) => isAlignedPlacement(item, alignmentRevision) &&
               (item.widthMeters == null || item.heightMeters == null || item.depthMeters == null)) && <li>Equipment without custom dimensions uses subtype estimates.</li>}
             {!!staleWallEquipment?.length && <li>Stale wall references: {staleWallEquipment.map((item) => item.itemName).join(", ")}.</li>}
             {scene.reviewRequired && <li>Manual review required.</li>}
+            {scene.frames.length === 0 && scene.glazing.length === 0 && <li>Optional opening details are unavailable.</li>}
             <li>{scene.estimatedScale ? "Uncalibrated scale. Estimated preview proportions." : "Calibrated plan scale."}</li>
             {(scene.frames.length > 0 || scene.glazing.length > 0) && (
               scene.estimatedScale ? <li>Opening heights are estimated.</li> : (
@@ -715,6 +783,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             <Suspense fallback={<p role="status" className="p-4 text-slate-300">Loading 3D viewer…</p>}>
               <BuildingModelViewer scene={scene} equipment={displayedEquipment}
                 editing={editing} published={model.published}
+                operationalScope={audience === "published" && scene === model.scene && !scene.reviewRequired && !scene.invalidElementIds?.length ? scope : undefined}
                 onReturnToPlan={() => setSelectedView(working ? "editor" : "plan")} />
             </Suspense>
           </ViewerBoundary>
