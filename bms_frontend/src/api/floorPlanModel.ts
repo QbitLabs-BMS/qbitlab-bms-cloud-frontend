@@ -98,15 +98,37 @@ function orderedGeometry(geometry: GeometryDocument) {
   });
 }
 
+function isAdjacentStoredWidth(saved: number, submitted: number) {
+  if (saved === submitted || !Number.isFinite(saved) || !Number.isFinite(submitted) || saved <= 0 || submitted <= 0 ||
+      Number.isInteger(submitted)) return false;
+
+  // Positive binary64 values are ordered by their unsigned bit patterns.
+  const bits = new DataView(new ArrayBuffer(8));
+  bits.setFloat64(0, Math.min(saved, submitted));
+  bits.setBigUint64(0, bits.getBigUint64(0) + 1n);
+  return bits.getFloat64(0) === Math.max(saved, submitted);
+}
+
+function matchesCorrectionGeometry(saved: GeometryDocument, submitted: GeometryDocument) {
+  // MySQL's JSON round-trip can shift a fractional window width by one representable value.
+  const windows = saved.windows.map((window, index) => {
+    const expected = submitted.windows[index];
+    return expected?.id === window.id && isAdjacentStoredWidth(window.widthPx, expected.widthPx)
+      ? { ...window, widthPx: expected.widthPx }
+      : window;
+  });
+  return orderedGeometry({ ...saved, windows }) === orderedGeometry(submitted);
+}
+
 export function isSameDraftRevision(current: FloorPlanDraft, base: FloorPlanDraft) {
   return sameSource(current, base) && current.revisionNo === base.revisionNo &&
     current.revisionId.toLowerCase() === base.revisionId.toLowerCase();
 }
 
 export function matchesSavedDraft(saved: FloorPlanDraft, base: FloorPlanDraft, geometry: GeometryDocument) {
-  return sameSource(saved, base) && saved.revisionNo === base.revisionNo + 1 &&
+  return !saved.geometryReadOnly && sameSource(saved, base) && saved.revisionNo === base.revisionNo + 1 &&
     saved.revisionId.toLowerCase() !== base.revisionId.toLowerCase() &&
-    orderedGeometry(saved.geometry) === orderedGeometry(geometry);
+    matchesCorrectionGeometry(saved.geometry, geometry);
 }
 
 function decodeGeneration(scope: FloorPlanModelScope, payload: unknown): GenerationStatus {

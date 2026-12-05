@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useEffect, type ComponentProps } from "react";
 import { BmsApi } from "@/api/bms";
+import { matchesSavedDraft } from "@/api/floorPlanModel";
 import { BACKEND_URL } from "@/utils/config";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
@@ -13,7 +14,7 @@ import FloorPlanModelPanel from "./FloorPlanModelPanel";
 import { applyGeometryRepairs } from "./geometryRepair";
 import type FloorPlanGeometryEditor from "./FloorPlanGeometryEditor";
 import type RegisteredPlan from "./RegisteredPlan";
-import { decodeFloorPlanDraft, InvalidModelGeometryError, reopenGeometryReview, type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
+import { decodeFloorPlanDraft, InvalidModelGeometryError, reopenGeometryReview, type BuildingScene, type FloorPlanDraft, type GeometryDocument, type SourcePoint } from "./geometry";
 import { discardDraftCorrections, type FloorPlanModelReader, type ModelAudience } from "./useFloorPlanModel";
 
 const viewedGeometry = vi.hoisted(() => vi.fn());
@@ -323,8 +324,8 @@ function reviewedGeometry(geometry: GeometryDocument): GeometryDocument {
   };
 }
 
-function openFloorPlan(audience: ModelAudience) {
-  sourceTransport.mockImplementation(async () => registeredSource);
+function openFloorPlan(audience: ModelAudience, source = registeredSource) {
+  sourceTransport.mockImplementation(async () => source);
   return render(
     <MemoryRouter initialEntries={[`/floor/${tenantId}/${siteId}`]}>
       <Routes>
@@ -640,6 +641,90 @@ describe("admin geometry correction", () => {
   function putCount() {
     return transport.mock.calls.filter(([, options]) => options?.method === "PUT").length;
   }
+
+  const diningStart: SourcePoint = [45, 316];
+  const diningEnd: SourcePoint = [45.4, 411.5];
+  const diningWidth = 95.50083769266111;
+  const storedDiningWidth = 95.50083769266112;
+  const savedRevisionId = "f9c82773-dabd-43bf-b00c-1a25e4b12b53";
+
+  function draftWithWindow(start: SourcePoint, end: SourcePoint, widthPx: number) {
+    const vertical = Math.abs(end[1] - start[1]) > Math.abs(end[0] - start[0]);
+    const geometry: GeometryDocument = {
+      ...testDraft.geometry,
+      source: { ...testDraft.geometry.source, width: 1600, height: 500 },
+      walls: [
+        { id: "before", start: vertical ? [start[0], start[1] - 20] : [start[0] - 20, start[1]], end: start, thicknessPx: 6.5 },
+        { id: "after", start: end, end: vertical ? [end[0], end[1] + 20] : [end[0] + 20, end[1]], thicknessPx: 6.5 },
+      ],
+      windows: [{ id: "da9ee658-dfb7-4e7c-9599-7927575eb61f", start, end, widthPx, wallRefs: ["before", "after"] }],
+    };
+    return { ...modelPayload, revisionNo: 4, geometry };
+  }
+
+  it.each([
+    { name: "the dining-room PUT", start: diningStart, end: diningEnd,
+      submittedWidth: diningWidth, storedWidth: storedDiningWidth, timeout: false },
+    { name: "the reproduced MySQL drift after a timeout", start: [50, 20] as SourcePoint, end: [1490.2757264685285, 20] as SourcePoint,
+      submittedWidth: 1440.2757264685285, storedWidth: 1440.2757264685283, timeout: true },
+  ])("adopts $name and saves again without refreshing or replaying the first write", async ({ start, end, submittedWidth, storedWidth, timeout }) => {
+    expect(Math.hypot(end[0] - start[0], end[1] - start[1])).toBe(submittedWidth);
+    const initial = draftWithWindow(start, end, submittedWidth);
+    let persisted = initial;
+    transport.mockImplementation(async (path: string, options: { method: string; body: string }) => {
+      if (path === `${modelPath}/status`) return status;
+      if (path === `${modelPath}/draft`) return persisted;
+      if (path === `${modelPath}/published`) throw missing;
+      expect(options.method).toBe("PUT");
+      expect(path).toBe(`${modelPath}/drafts/${persisted.revisionId}`);
+      const { expectedRevisionNo, geometry } = JSON.parse(options.body) as { expectedRevisionNo: number; geometry: GeometryDocument };
+      expect(expectedRevisionNo).toBe(persisted.revisionNo);
+      expect(geometry.windows[0].widthPx).toBe(expectedRevisionNo === 4 ? submittedWidth : storedWidth);
+      persisted = {
+        ...persisted, revisionNo: expectedRevisionNo + 1,
+        revisionId: expectedRevisionNo === 4 ? savedRevisionId : successorId,
+        geometry: { ...geometry, windows: [{ ...geometry.windows[0], widthPx: storedWidth }] },
+      };
+      if (expectedRevisionNo === 4 && timeout) throw new DOMException("Timed out", "TimeoutError");
+      return persisted;
+    });
+    openFloorPlan("admin", { ...registeredSource, width: 1600, height: 500 });
+    fireEvent.click(await screen.findByRole("button", { name: "Edit geometry" }));
+    changeDraft();
+    const save = () => fireEvent.click(screen.getByRole("button", { name: "Save corrected draft" }));
+    save();
+    expect(await screen.findByText(/Draft revision 5 saved/)).toBeVisible();
+    expect(putCount()).toBe(1);
+    expect(transport.mock.calls.filter(([path]) => path === `${modelPath}/draft`)).toHaveLength(timeout ? 2 : 1);
+    const edit = screen.getByRole("button", { name: "Make test correction" });
+    expect(edit).toBeEnabled();
+    fireEvent.click(edit);
+    save();
+    expect(await screen.findByText(/Draft revision 6 saved/)).toBeVisible();
+    expect(putCount()).toBe(2);
+  });
+
+  it("allows one step for a fractional window width and compares other fields exactly", () => {
+    const initial = draftWithWindow(diningStart, diningEnd, diningWidth);
+    const base = decodeFloorPlanDraft(initial);
+    const stored = { ...base.geometry.windows[0], widthPx: storedDiningWidth };
+    const saved = decodeFloorPlanDraft({
+      ...initial, revisionNo: 5, revisionId: savedRevisionId, geometry: { ...initial.geometry, windows: [stored] },
+    });
+    expect(matchesSavedDraft(saved, base, base.geometry)).toBe(true);
+    for (const window of [
+      { ...stored, widthPx: 95.50083769266114 },
+      { ...stored, id: "another-window" },
+      { ...stored, start: [45.00000000000001, 316] },
+      { ...stored, wallRefs: ["after", "before"] },
+      { ...stored, manualReview: true },
+    ] satisfies GeometryDocument["windows"]) {
+      expect(matchesSavedDraft({ ...saved, geometry: { ...saved.geometry, windows: [window] } }, base, base.geometry)).toBe(false);
+    }
+    expect(matchesSavedDraft({ ...saved, revisionId: base.revisionId }, base, base.geometry)).toBe(false);
+    expect(matchesSavedDraft({ ...saved, geometry: { ...saved.geometry, windows: [] } }, base, base.geometry)).toBe(false);
+    expect(matchesSavedDraft({ ...saved, geometryReadOnly: true }, base, base.geometry)).toBe(false);
+  });
 
   it("automatically verifies a committed save after timeout without replaying the PUT", async () => {
     const reordered = JSON.parse(JSON.stringify(successor, (_key, value: unknown) =>
