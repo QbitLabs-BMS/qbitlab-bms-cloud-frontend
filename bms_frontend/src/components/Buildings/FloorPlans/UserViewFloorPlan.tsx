@@ -10,7 +10,7 @@ import BackButton from "@/components/common/BackButton";
 import { sitesParent } from "@/utils/siteNavigation";
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   Sparkles,
   Map as MapIcon,
@@ -27,14 +27,16 @@ import { isFailedHvac } from "@/utils/hvac.utils";
 
 import type { FloorPlanPlacement } from "@/components/FloorPlan/types/floorplan.types";
 
-export default function UserViewFloorPlan() {
+export default function UserViewFloorPlan({ workspace = false }: { workspace?: boolean }) {
   const { tenantId, siteId } = useParams<{ tenantId: string; siteId: string }>();
-  return <SiteFloorPlan key={JSON.stringify([tenantId, siteId])} tenantId={tenantId} siteId={siteId} />;
+  return <SiteFloorPlan key={JSON.stringify([tenantId, siteId])} tenantId={tenantId} siteId={siteId} workspace={workspace} />;
 }
 
-function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: string }) {
+function SiteFloorPlan({ tenantId, siteId, workspace }: { tenantId?: string; siteId?: string; workspace: boolean }) {
   const navigate = useNavigate();
-  const [showBuilding, setShowBuilding] = useState(false);
+  const [searchParams] = useSearchParams();
+  const preferredPlanId = searchParams.get("floorPlanId");
+  const [showBuilding, setShowBuilding] = useState(workspace);
   const loadGeneration = useRef(0);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -135,10 +137,10 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
   }
 
   useEffect(() => {
-    void loadData();
+    void loadData(preferredPlanId);
     return () => { loadGeneration.current++; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tenantId, siteId]);
+  }, [tenantId, siteId, preferredPlanId]);
 
   useHvacLifecycleRefresh(change => {
     const changed = new Set(change.hvacIds);
@@ -230,6 +232,17 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
     );
   }
 
+  if (showBuilding && tenantId && siteId) return (
+    <div className="space-y-4">
+      <BackButton label={sitesParent(tenantId).label} onClick={() => navigate(sitesParent(tenantId).path)} />
+      <BuildingWorkspace scope={{ tenantId, siteId }} administrator={false} selectedPlanId={selectedFloorPlanId}
+        hvacs={hvacs} onOpenFloor={id => {
+          setShowBuilding(false);
+          void loadData(id);
+        }} />
+    </div>
+  );
+
   if (loading) {
     return (
       <BmsCard variant="section" className="p-6 text-slate-300">
@@ -261,22 +274,9 @@ function SiteFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: strin
   }
 
   const buildingButton = (
-    <button type="button" className={actionClass} onClick={() => setShowBuilding(true)}>Buildings and floors</button>
+    <button type="button" className={actionClass} onClick={() => setShowBuilding(true)}>Live Building View</button>
   );
 
-  if (showBuilding) return (
-    <div className="space-y-4">
-      <button type="button" className={actionClass} onClick={() => {
-        setShowBuilding(false);
-        void loadData(selectedFloorPlanId);
-      }}>Back to single-floor view</button>
-      <BuildingWorkspace scope={{ tenantId, siteId }} administrator={false} selectedPlanId={selectedFloorPlanId}
-        hvacs={hvacs} onOpenFloor={id => {
-          setShowBuilding(false);
-          void loadData(id);
-        }} />
-    </div>
-  );
 
   if (!selectedFloorPlanId || !selectedFloorPlan || !floorPlanImageUrl) {
     return (

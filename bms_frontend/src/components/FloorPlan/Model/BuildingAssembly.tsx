@@ -1,16 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { BmsApi, type HvacDto } from "@/api/bms";
-import { type BuildingScope, type PublishedLevel } from "@/api/buildings";
+import { type BuildingScope, type DraftLevel, type PublishedLevel, type PublishedSnapshot } from "@/api/buildings";
 import { floorPlanModelApi } from "@/api/floorPlanModel";
 import { isAlignedPlacement, isStaleWall, projectEquipment } from "@/components/Equipment/equipmentPlacement";
 import { actionClass, fieldClass } from "../FloorPlanUploadValidation";
 import BuildingModelViewer, { type ViewerFloor } from "./BuildingModelViewer";
-import type { FloorPlanDraft } from "./geometry";
+import { decodeFloorPlanDraft, type FloorPlanDraft } from "./geometry";
 import type { FloorPlanPlacement } from "../types/floorplan.types";
 import { useHvacLifecycleRefresh } from "@/utils/hvacLifecycle";
 
-type LoadedFloor = { entry: PublishedLevel; draft: FloorPlanDraft; placements: FloorPlanPlacement[] };
-type Read = { scope: string; levels: PublishedLevel[]; floors: LoadedFloor[]; failures: string[] };
+type ModelLevel = PublishedLevel | DraftLevel;
+export type LoadedFloor = { entry: ModelLevel; draft: FloorPlanDraft; placements: FloorPlanPlacement[] };
+type Read = { scope: string; levels: ModelLevel[]; floors: LoadedFloor[]; failures: string[] };
 
 export function matchesPublishedLevel(draft: FloorPlanDraft, entry: PublishedLevel) {
   return draft.revisionId.toLowerCase() === entry.publishedRevisionId?.toLowerCase() &&
@@ -19,25 +20,54 @@ export function matchesPublishedLevel(draft: FloorPlanDraft, entry: PublishedLev
     draft.geometry.wallHeightMeters === entry.publishedWallHeightMeters;
 }
 
-export default function BuildingAssembly({ scope, levels, hvacs, onReturn }: {
+export function snapshotFloors(snapshot: PublishedSnapshot) {
+  const floors: LoadedFloor[] = [];
+  const failures: string[] = [];
+  for (const entry of snapshot.model.levels.filter(level => level.modelStatus === "PUBLISHED")) {
+    try {
+      const floor = snapshot.floors.find(item => item.levelId === entry.level.levelId);
+      if (!floor) throw new Error("Missing published floor");
+      const draft = decodeFloorPlanDraft({ geometry: floor.geometry, revisionId: floor.modelRevisionId,
+        revisionNo: entry.publishedRevisionNo, sourceRevision: entry.sourceRevision, sourceSha256: entry.sourceSha256 });
+      if (!matchesPublishedLevel(draft, entry)) throw new Error("Published revision changed");
+      floors.push({ entry, draft, placements: floor.placements });
+    } catch {
+      failures.push(entry.level.name);
+    }
+  }
+  return { floors, failures };
+}
+
+export default function BuildingAssembly({ scope, levels, hvacs, onReturn, supplied, buildingId, administrator = false, draftPreview = false, onRefresh }: {
   scope: BuildingScope;
-  levels: PublishedLevel[];
+  levels: ModelLevel[];
   hvacs: readonly HvacDto[];
-  onReturn: () => void;
+  onReturn?: () => void;
+  onRefresh?: () => void;
+  supplied?: { floors: LoadedFloor[]; failures: string[] };
+  buildingId?: string;
+  administrator?: boolean;
+  draftPreview?: boolean;
 }) {
   const { tenantId, siteId } = scope;
   const scopeKey = JSON.stringify([tenantId, siteId]);
   const [result, setRead] = useState<Read>();
-  const read = result?.scope === scopeKey && result.levels === levels ? result : undefined;
+  const legacyRead = !supplied && !draftPreview;
+  const { floors: suppliedFloors, failures: suppliedFailures } = supplied ?? {};
+  const suppliedRead = useMemo(() => suppliedFloors && suppliedFailures
+    ? { scope: scopeKey, levels, floors: suppliedFloors, failures: suppliedFailures } : undefined,
+  [levels, scopeKey, suppliedFailures, suppliedFloors]);
+  const read = suppliedRead ?? (legacyRead && result?.scope === scopeKey && result.levels === levels ? result : undefined);
   const [refresh, setRefresh] = useState(0);
   const [selection, setSelection] = useState("");
   const [mode, setMode] = useState<"assembled" | "exploded" | "alignment">("assembled");
 
   const [spacing, setSpacing] = useState(1);
 
-  useHvacLifecycleRefresh(() => setRefresh(value => value + 1), tenantId, siteId);
+  useHvacLifecycleRefresh(() => onRefresh ? onRefresh() : setRefresh(value => value + 1), tenantId, siteId);
 
   useEffect(() => {
+    if (!legacyRead) return;
     const controller = new AbortController();
     async function load(entry: PublishedLevel): Promise<LoadedFloor> {
       const { floorPlanId } = entry.level;
@@ -49,7 +79,7 @@ export default function BuildingAssembly({ scope, levels, hvacs, onReturn }: {
       if (!matchesPublishedLevel(draft, entry)) throw new Error("Published model changed.");
       return { entry, draft, placements };
     }
-    const published = levels.filter(entry => entry.modelStatus === "PUBLISHED" && entry.modelUrl);
+    const published = levels.filter((entry): entry is PublishedLevel => entry.modelStatus === "PUBLISHED" && !!entry.modelUrl);
     setRead(undefined);
     void Promise.allSettled(published.map(load)).then(results => {
       if (controller.signal.aborted) return;
@@ -61,7 +91,7 @@ export default function BuildingAssembly({ scope, levels, hvacs, onReturn }: {
       setRead(next);
     });
     return () => controller.abort();
-  }, [levels, refresh, scopeKey, siteId, tenantId]);
+  }, [legacyRead, levels, refresh, scopeKey, siteId, tenantId]);
 
   const floors = useMemo(() => {
     const rendered: ViewerFloor[] = [];
@@ -92,6 +122,7 @@ export default function BuildingAssembly({ scope, levels, hvacs, onReturn }: {
         label: level.name,
         estimated: level.alignmentStatus === "ESTIMATED" || draft.scene.estimatedScale,
         scene: draft.scene,
+        modelRevisionId: draft.revisionId,
         equipment,
         placementIssues: [...new Set(placementIssues)],
         staleEquipment: new Set(equipment.filter(item => isStaleWall(item.placement, draft)).map(item => item.id)),
@@ -122,7 +153,7 @@ export default function BuildingAssembly({ scope, levels, hvacs, onReturn }: {
           onClick={() => setMode(value => value === "exploded" ? "assembled" : "exploded")}>Exploded view</button>
         <button type="button" className={actionClass} disabled={!!selection} aria-pressed={mode === "alignment"}
           onClick={() => setMode(value => value === "alignment" ? "assembled" : "alignment")}>Alignment preview</button>
-        <button type="button" className={actionClass} onClick={onReturn}>Back to floor plans</button>
+        {onReturn && <button type="button" className={actionClass} onClick={onReturn}>View floor plans in 2D</button>}
       </div>
       {partial && <p className="text-amber-200">Estimated alignment. Floors without calibrated scale have independent preview proportions. Calibrate their scale and confirm their offsets before using this view for physical alignment.</p>}
       {mode === "exploded" && <label className="flex flex-wrap items-center gap-2 text-sm">
@@ -131,11 +162,13 @@ export default function BuildingAssembly({ scope, levels, hvacs, onReturn }: {
           onChange={event => setSpacing(event.target.valueAsNumber)} />
         <output>{spacing}×</output>
       </label>}
-      {!read && <p role="status">Loading published floors…</p>}
+      {!read && <p role="status">Loading floor models…</p>}
       {!!read?.failures.length && <p role="alert">Could not verify {read.failures.join(", ")}. Reopen the building model to check for updated revisions.</p>}
-      {read && floors.length === 0 && <p role="status">No verified published model is available for this selection.</p>}
+      {read && floors.length === 0 && <p role="status">No floor model is available for this selection.</p>}
       {floors.length > 0 && <BuildingModelViewer key={mode === "alignment" ? "alignment" : "building"}
-        scene={floors[0].scene} floors={floors} operationalScope={{ tenantId, siteId }} alignmentPreview={mode === "alignment"} onReturnToPlan={onReturn} />}
+        scene={floors[0].scene} floors={floors} operationalScope={draftPreview ? undefined : { tenantId, siteId }}
+        roomBuilding={!draftPreview && buildingId ? { id: buildingId, administrator, hvacs } : undefined}
+        alignmentPreview={mode === "alignment"} onReturnToPlan={onReturn} />}
     </section>
   );
 }

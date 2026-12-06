@@ -82,7 +82,7 @@ function ScopedUserSites({ tenantId }: { tenantId?: string }) {
     if (!tenantId || !siteId) return;
 
     navigate(
-      `/buildings/user/tenants/${tenantId}/sites/${siteId}/floor-plans/view`
+      `/buildings/user/tenants/${tenantId}/sites/${siteId}/building-workspace`
     );
   }
 
@@ -161,7 +161,7 @@ function ScopedUserSites({ tenantId }: { tenantId?: string }) {
             </h1>
 
             <p className="mt-2 max-w-2xl text-sm text-slate-300">
-              Select a site to view floor plans, HVAC equipment, or compliance
+              Select a site to view buildings, HVAC equipment, or compliance
               evidence reports.
             </p>
           </div>
@@ -251,7 +251,7 @@ function ScopedUserSites({ tenantId }: { tenantId?: string }) {
                       onClick: () => handleViewHvacs(siteId, site.siteName),
                     },
                     {
-                      label: <><LayoutTemplate className="h-4 w-4 shrink-0" />View Plans</>,
+                      label: <><LayoutTemplate className="h-4 w-4 shrink-0" />Live Building View</>,
                       variant: "ghost",
                       onClick: () => handleViewPlans(siteId),
                     },

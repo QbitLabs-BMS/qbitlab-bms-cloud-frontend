@@ -182,3 +182,15 @@ export default function FloorPlanUploadValidation({ onUpload, combined = false }
     </form>
   );
 }
+
+export const drawingFileAccept = ".png,.jpg,.jpeg,.pdf,image/png,image/jpeg,application/pdf";
+
+export function drawingFilesIssue(files: File[]) {
+  if (files.length < 1 || files.length > 20) return "Select between 1 and 20 drawings.";
+  if (files.some(file => !/\.(png|jpe?g|pdf)$/i.test(file.name) || file.size === 0)) {
+    return "Choose non-empty PNG, JPEG or PDF drawings.";
+  }
+  if (files.reduce((bytes, file) => bytes + file.size, 0) > 200_000_000) {
+    return "Select at most 200 MB of drawings per upload.";
+  }
+}

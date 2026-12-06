@@ -203,3 +203,44 @@ export default function DrawingRegions({ scope, building, drawing, onRefresh }: 
     </section>
   );
 }
+
+export function DrawingRegionPicker({ scope, drawing, region, onChange, disabled }: {
+  scope: BuildingScope;
+  drawing: Drawing;
+  region?: PixelRectangle;
+  onChange: (region: PixelRectangle) => void;
+  disabled?: boolean;
+}) {
+  const original = useOriginalRaster(scope, drawing.drawingId, drawing.sourceSha256);
+  const [corner, setCorner] = useState<SourcePoint>();
+  const [view, setView] = useState(FITTED_PLAN_VIEW);
+  if (original?.error) return <p role="alert">{original.error}</p>;
+  if (!original?.raster || !original.width || !original.height) return <p role="status">Loading drawing…</p>;
+  const { width, height, raster } = original;
+  function pick(event: MouseEvent<HTMLImageElement>) {
+    if (disabled) return;
+    const point = pointInSourceImage(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect(), width, height);
+    if (!point) return;
+    if (!corner) {
+      setCorner(point);
+      return;
+    }
+    const x = Math.floor(Math.min(corner[0], point[0]));
+    const y = Math.floor(Math.min(corner[1], point[1]));
+    onChange({ x, y, width: Math.ceil(Math.max(corner[0], point[0])) - x,
+      height: Math.ceil(Math.max(corner[1], point[1])) - y });
+    setCorner(undefined);
+  }
+  return <div className="space-y-1">
+    <p className="text-sm">{corner ? "Select the opposite corner." : "Select two opposite corners to change the highlighted floor."}</p>
+    <RegisteredPlan resolvedImageUrl={null} imageLoadError={null} source={{ width, height, sha256: drawing.sourceSha256 }}
+      verifiedRaster={raster} viewportLabel="Drawing region" onPick={pick}
+      viewport={{ view, opacity: 1, panning: false, canNavigate: () => !disabled, onViewChange: setView }}>
+      {ready => ready && region && <div className="pointer-events-none absolute border-2 border-cyan-400 bg-cyan-400/15"
+        style={{ left: `${100 * region.x / width}%`, top: `${100 * region.y / height}%`,
+          width: `${100 * region.width / width}%`, height: `${100 * region.height / height}%` }} />}
+    </RegisteredPlan>
+    {region && checkRegion(region, width, height, { ...drawing, regions: [] }) &&
+      <p role="alert">Select a region within the drawing and no larger than 5,000 pixels per side or 12 million pixels total.</p>}
+  </div>;
+}

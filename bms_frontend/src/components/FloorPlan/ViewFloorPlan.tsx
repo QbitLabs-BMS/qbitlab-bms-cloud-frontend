@@ -58,16 +58,16 @@ function hasStaleSource(placement?: FloorPlanPlacement) {
       placement.sourceRevision == null || !Number.isSafeInteger(placement.sourceRevision) || placement.sourceRevision < 1);
 }
 
-export default function ViewFloorPlan() {
+export default function ViewFloorPlan({ workspace = false }: { workspace?: boolean }) {
   const { tenantId, siteId } = useParams<{ tenantId: string; siteId: string }>();
-  return <AdminFloorPlan key={JSON.stringify([tenantId, siteId])} tenantId={tenantId} siteId={siteId} />;
+  return <AdminFloorPlan key={JSON.stringify([tenantId, siteId])} tenantId={tenantId} siteId={siteId} workspace={workspace} />;
 }
 
-function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: string }) {
+function AdminFloorPlan({ tenantId, siteId, workspace }: { tenantId?: string; siteId?: string; workspace: boolean }) {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const preferredFloorPlanId = searchParams.get("floorPlanId");
-  const [showBuilding, setShowBuilding] = useState(searchParams.get("view") === "buildings");
+  const [showBuilding, setShowBuilding] = useState(workspace || searchParams.get("view") === "buildings");
 
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -597,6 +597,21 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     </div>
   );
 
+  if (showBuilding && tenantId && siteId) return (
+    <div className="space-y-4">
+      <button type="button" className={actionClass} onClick={() => navigate(`/admin/tenants/query/${tenantId}/sites`)}>Back to sites</button>
+      <BuildingWorkspace scope={{ tenantId, siteId }} administrator={canManageBuildings()} selectedPlanId={selectedFloorPlanId}
+        hvacs={displayHvacs} onOpenFloor={(id, edit) => {
+          if (!edit) {
+            navigate(`/buildings/user/tenants/${tenantId}/sites/${siteId}/floor-plans/view?floorPlanId=${encodeURIComponent(id)}`);
+            return;
+          }
+          setShowBuilding(false);
+          void loadData(id);
+        }} />
+    </div>
+  );
+
   if (loading) {
     return (
       <div className={`${glassCard} p-6 text-slate-300`}>
@@ -625,22 +640,9 @@ function AdminFloorPlan({ tenantId, siteId }: { tenantId?: string; siteId?: stri
     <button type="button" className={actionClass} disabled={placementControlsDisabled} onClick={() => {
       if (drafts.length && !window.confirm("Discard unsaved equipment edits and open the building workspace?")) return;
       setShowBuilding(true);
-    }}>Buildings and floors</button>
+    }}>Building Workspace</button>
   );
 
-  if (showBuilding) return (
-    <div className="space-y-4">
-      <button type="button" className={actionClass} onClick={() => {
-        setShowBuilding(false);
-        void loadData(selectedFloorPlanId);
-      }}>Back to single-floor view</button>
-      <BuildingWorkspace scope={{ tenantId, siteId }} administrator={canManageBuildings()} selectedPlanId={selectedFloorPlanId}
-        hvacs={displayHvacs} onOpenFloor={id => {
-          setShowBuilding(false);
-          void loadData(id);
-        }} />
-    </div>
-  );
 
   if (!selectedFloorPlanId || !selectedFloorPlan || !floorPlanImageUrl) {
     return (

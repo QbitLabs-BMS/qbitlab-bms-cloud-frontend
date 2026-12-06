@@ -110,6 +110,13 @@ const AppRoutes: FC = () => {
       />
 
       <Route
+        path="/buildings/user/tenants/:tenantId/sites/:siteId/building-workspace"
+        element={<ProtectedRoute allowedRoles={["ADMIN", "BMS_ADMIN", "TECHNICIAN"]}>
+          <UserViewFloorPlan workspace />
+        </ProtectedRoute>}
+      />
+
+      <Route
         path="/buildings/user/tenants/:tenantId/sites/:siteId/floor-plans/view"
         element={
           <ProtectedRoute
@@ -183,6 +190,13 @@ const AppRoutes: FC = () => {
             <UploadFloorPlanPage />
           </ProtectedRoute>
         }
+      />
+
+      <Route
+        path="/admin/tenants/:tenantId/sites/:siteId/building-workspace"
+        element={<ProtectedRoute allowedRoles={["ADMIN", "BMS_ADMIN"]}>
+          <ViewFloorPlan workspace />
+        </ProtectedRoute>}
       />
 
       <Route

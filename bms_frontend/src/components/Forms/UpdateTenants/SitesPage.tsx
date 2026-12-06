@@ -241,13 +241,13 @@ const SitesPage: FC = () => {
                     label: (
                       <>
                         <Layers className="h-4 w-4" />
-                        View Plans
+                        Building Workspace
                       </>
                     ),
                     variant: "ghost",
                     onClick: () =>
                       nav(
-                        `/admin/tenants/${tenantId}/sites/${site.siteId}/floor-plans/view`
+                        `/admin/tenants/${tenantId}/sites/${site.siteId}/building-workspace`
                       ),
                   },
                   ...(tenantId && site.siteId && hasNavigationRole("ROOT_ADMIN", "ADMIN", "BMS_ADMIN") ? [{
@@ -301,7 +301,7 @@ const SitesPage: FC = () => {
                     label: (
                       <>
                         <Image className="h-4 w-4" />
-                        Add Floor Plan
+                        Upload Drawings
                       </>
                     ),
                     variant: "ghost",

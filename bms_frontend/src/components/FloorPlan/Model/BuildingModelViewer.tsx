@@ -1,3 +1,4 @@
+import BuildingRoomSensor from "../BuildingRoomSensor";
 import { BmsApi, type HvacDto } from "@/api/bms";
 import { HvacFaultApi } from "@/api/hvacFaults";
 import HvacCommandPanel from "@/components/Hvac/HvacCommandPanel";
@@ -126,6 +127,7 @@ export type ViewerFloor = {
   id: string;
   label: string;
   estimated?: boolean;
+  modelRevisionId?: string;
   scene: BuildingScene;
   equipment: readonly ProjectedEquipment[];
   position: [number, number, number];
@@ -383,7 +385,8 @@ type ViewerProps = {
   published?: FloorPlanDraft;
   editing?: EquipmentEditing;
   operationalScope?: OperationalScope;
-  onReturnToPlan: () => void;
+  onReturnToPlan?: () => void;
+  roomBuilding?: { id: string; administrator: boolean; hvacs: readonly HvacDto[] };
 };
 
 export default function BuildingModelViewer(props: ViewerProps) {
@@ -508,7 +511,7 @@ function EquipmentActions({ scope, asset, canCommand }: { scope: OperationalScop
 }
 
 function ScopedBuildingModelViewer({ scene, floors, alignmentPreview = false, equipment, published, editing,
-  operationalScope, onReturnToPlan }: ViewerProps) {
+  operationalScope, onReturnToPlan, roomBuilding }: ViewerProps) {
   const container = useRef<HTMLDivElement>(null);
   // SceneCanvas mounts its Three scene after this viewport has been attached.
   const floorLabels = useRef<HTMLDivElement>(null!);
@@ -566,7 +569,8 @@ function ScopedBuildingModelViewer({ scene, floors, alignmentPreview = false, eq
     return (floor.scene.floorMesh ?? []).flatMap(surface => {
       const outline = surface.room ? outlines.get(surface.id) : undefined;
       return outline ? [{
-        key: JSON.stringify([floor.id, surface.id]), floorId: floor.id, outline,
+        key: JSON.stringify([floor.id, surface.id]), floorId: floor.id, roomId: surface.id,
+        modelRevisionId: floor.modelRevisionId, outline,
         name: `Room ${surface.id}`, floor: floor.label, anchor: roomLabelPosition(surface.positions),
       }] : [];
     });
@@ -575,16 +579,17 @@ function ScopedBuildingModelViewer({ scene, floors, alignmentPreview = false, eq
   const roomItems = useMemo(() => {
     if (!selectedRoom || !roomEquipmentOnly) return undefined;
     const floor = renderFloors.find(item => item.id === selectedRoom.floorId);
-    return new Set(floor?.equipment.filter(({ position: [x, , z] }) => insideRoom(x, z, selectedRoom.outline)).map(item => item.id));
+    return new Set(floor?.equipment.filter(({ placement, position: [x, , z] }) => placement.roomId
+      ? placement.roomId === selectedRoom.roomId : insideRoom(x, z, selectedRoom.outline)).map(item => item.id));
   }, [renderFloors, roomEquipmentOnly, selectedRoom]);
   const inventoryById = useMemo(() => new Map(telemetry.inventory.map(asset => [asset.hvacId, asset])), [telemetry.inventory]);
   const zones = [...new Set(allEquipment.flatMap(item => {
-    const label = inventoryById.get(item.id)?.zone;
+    const label = item.placement.zoneId || inventoryById.get(item.id)?.zone;
     return label ? [label] : [];
   }))].sort();
   const equipmentItems = allEquipment.filter(item =>
     (!roomItems || roomItems.has(item.id)) &&
-    (!zone || !zones.includes(zone) || inventoryById.get(item.id)?.zone === zone) &&
+    (!zone || !zones.includes(zone) || (item.placement.zoneId || inventoryById.get(item.id)?.zone) === zone) &&
     (!subtype || item.subtype === subtype) && (!status || liveById.get(item.id)?.state === status) &&
     (!search || `${item.name} ${item.hvac.externalDeviceId ?? ""}`.toLowerCase().includes(search.trim().toLowerCase())));
   const visibleEquipment = new Set(equipmentItems.map(item => item.id));
@@ -747,7 +752,7 @@ function ScopedBuildingModelViewer({ scene, floors, alignmentPreview = false, eq
       </p>
       <div className="flex flex-wrap justify-center gap-2">
         <BmsButton type="button" onClick={() => setFailure(undefined)}>Retry 3D</BmsButton>
-        <BmsButton type="button" variant="secondary" onClick={onReturnToPlan}>Return to 2D plan</BmsButton>
+        {onReturnToPlan && <BmsButton type="button" variant="secondary" onClick={onReturnToPlan}>Return to 2D plan</BmsButton>}
       </div>
     </div>
   );
@@ -810,6 +815,11 @@ function ScopedBuildingModelViewer({ scene, floors, alignmentPreview = false, eq
           {fullscreen ? "Exit full screen" : "Full screen"}
         </BmsButton>
       </div>
+      {operationalScope && roomBuilding && selectedRoom?.modelRevisionId && <BuildingRoomSensor
+        key={JSON.stringify([roomBuilding.id, selectedRoom.key, selectedRoom.modelRevisionId])}
+        scope={operationalScope} buildingId={roomBuilding.id} levelId={selectedRoom.floorId}
+        roomId={selectedRoom.roomId} modelRevisionId={selectedRoom.modelRevisionId}
+        administrator={roomBuilding.administrator} hvacs={roomBuilding.hvacs} />}
       {operationalScope && <div className="space-y-2 border-b border-white/10 bg-slate-900 px-3 py-2 text-sm text-slate-200">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <span className="font-medium">{floors && renderFloors.length > 1 ? "Building" : renderFloors[0]?.label || "Floor"} · {equipmentSummary(allEquipment)}</span>

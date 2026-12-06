@@ -40,6 +40,8 @@ export type UpsertFloorPlanPlacementRequest = {
     mountingMode?: EquipmentMountingMode | null;
     wallId?: string | null;
     wallModelRevisionId?: string | null;
+    roomId?: string | null;
+    zoneId?: string | null;
     alignmentConfirmed?: true;
 };
 

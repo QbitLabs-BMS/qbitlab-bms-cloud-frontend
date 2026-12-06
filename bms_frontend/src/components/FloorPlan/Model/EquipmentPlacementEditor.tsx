@@ -19,6 +19,7 @@ export type EquipmentEditing = {
   onUnlock: (itemId: string) => void;
   onDiscard: (itemId: string) => void;
   feedback: ReactNode;
+  associations?: boolean;
 };
 
 const fieldClass = "w-full rounded-md border border-white/20 bg-slate-950 px-2 py-1.5 text-slate-100 disabled:opacity-60";
@@ -206,6 +207,19 @@ export default function EquipmentPlacementEditor({ item, editing, scene, publish
             </>
           )}
         </div>
+        {editing.associations && <div className="grid gap-2 sm:grid-cols-2">
+          <label className="text-xs">Room
+            <select className={fieldClass} value={placement.roomId ?? ""}
+              onChange={event => editing.onChange({ ...placement, roomId: event.target.value || null })}>
+              <option value="">No room association</option>
+              {published?.geometry.rooms.map(room => <option key={room.id} value={room.id}>Room {room.id}</option>)}
+            </select>
+          </label>
+          <label className="text-xs">Zone
+            <input className={fieldClass} value={placement.zoneId ?? ""} maxLength={255}
+              onChange={event => editing.onChange({ ...placement, zoneId: event.target.value || null })} />
+          </label>
+        </div>}
         <div className="flex flex-wrap gap-1.5" aria-label="Equipment transform">
           {toolButton("move", "Move", !canManipulate)}
           {toolButton("rotate", "Rotate", !canManipulate || placement.mountingMode === "WALL")}

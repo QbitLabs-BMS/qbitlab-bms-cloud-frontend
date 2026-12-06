@@ -1131,10 +1131,10 @@ export type ComplianceEvidenceReportRequest = {
 };
 
 
-function serializeFloorPlanPlacement({
+export function serializeFloorPlanPlacement({
     itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision, alignmentConfirmed,
     rotationDegrees, mountingElevationMeters, widthMeters, heightMeters, depthMeters,
-    mountingMode, wallId, wallModelRevisionId,
+    mountingMode, wallId, wallModelRevisionId, roomId, zoneId,
 }: UpsertFloorPlanPlacementRequest) {
     if (typeof locked !== "boolean") throw new Error("Placement lock state must be a boolean.");
     if (rotationDegrees != null && (!Number.isFinite(rotationDegrees) || rotationDegrees < 0 || rotationDegrees >= 360)) {
@@ -1149,7 +1149,7 @@ function serializeFloorPlanPlacement({
     }
     return { itemId, itemType, itemName, x, y, locked, coordinateFrame, sourceRevision,
         alignmentConfirmed: alignmentConfirmed === true ? true : undefined, rotationDegrees, mountingElevationMeters,
-        widthMeters, heightMeters, depthMeters, mountingMode, wallId, wallModelRevisionId };
+        widthMeters, heightMeters, depthMeters, mountingMode, wallId, wallModelRevisionId, roomId, zoneId };
 }
 
 export const BmsApi = {

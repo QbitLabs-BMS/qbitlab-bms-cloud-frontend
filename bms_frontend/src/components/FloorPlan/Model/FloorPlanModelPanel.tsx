@@ -52,6 +52,8 @@ type Props = {
   equipment?: EquipmentLayer;
   equipmentPreview?: EquipmentLayer & { drafts: EquipmentLayer["placements"] };
   equipmentEditing?: EquipmentEditing;
+  geometryOnly?: boolean;
+  onGeometrySaved?: () => void;
 };
 
 const statusLabels = {
@@ -122,9 +124,9 @@ function GeometryDiagnostics({ issues, onLocate, onRepair }: {
   );
 }
 
-function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUrl, children, equipment, equipmentPreview, equipmentEditing }: Props) {
+function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUrl, children, equipment, equipmentPreview, equipmentEditing, geometryOnly = false, onGeometrySaved }: Props) {
   const { working, stage, setAttemptedGeometry, clear } = useDraftCorrections(scope, audience);
-  const [selectedView, setSelectedView] = useState<ModelView | null>(working ? "editor" : null);
+  const [selectedView, setSelectedView] = useState<ModelView | null>(working || geometryOnly ? "editor" : null);
   const [repairTarget, setRepairTarget] = useState<{ issueId?: string; wallId?: string }>();
   const [repairNotice, setRepairNotice] = useState("");
   const [editorCycle, setEditorCycle] = useState(0);
@@ -404,6 +406,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     setConflict(false);
     setLatest(undefined);
     setPublicationConflict(false);
+    onGeometrySaved?.();
     setSaveMessage(`Draft revision ${saved.revisionNo} saved. ${isModelReviewed(saved.geometry)
       ? "Ready to publish." : "Administrator review is still required."}`);
   }
@@ -588,7 +591,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
               <Pencil size={16} aria-hidden /> Edit geometry
             </BmsButton>
           )}
-          {audience === "admin" && (model.status?.state === "NOT_REQUESTED" && model.status.canGenerate ||
+          {!geometryOnly && audience === "admin" && (model.status?.state === "NOT_REQUESTED" && model.status.canGenerate ||
             !reader.regenerate && model.status?.canGenerate) && !currentBase && !manual && (
             <BmsButton type="button" size="sm" disabled={model.busy || saving} onClick={() => {
               setSelectedView(null);
@@ -597,10 +600,10 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
               {model.status.state === "NOT_REQUESTED" ? "Generate 3D Model" : "Retry 3D Generation"}
             </BmsButton>
           )}
-          {canRegenerate && (
+          {!geometryOnly && canRegenerate && (
             <BmsButton type="button" size="sm" onClick={() => void regenerate()}>Regenerate 3D Model</BmsButton>
           )}
-          {canStartManual && registered && !showManual && (
+          {!geometryOnly && canStartManual && registered && !showManual && (
             <BmsButton type="button" size="sm" onClick={() => {
               setVerifiedSource(undefined);
               if (!manual || manual.conflict || manualSourceKey !== registeredKey) {
@@ -613,7 +616,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           {(model.canCheckAgain || registration === "unavailable") && (
             <BmsButton type="button" size="sm" variant="secondary" disabled={saving} onClick={() => model.checkAgain()}>Check again</BmsButton>
           )}
-          {audience === "admin" && reader.publishDraft && model.draft && (
+          {!geometryOnly && audience === "admin" && reader.publishDraft && model.draft && (
             <BmsButton type="button" size="sm" disabled={saving || !canPublish} onClick={() => void publish()}>
               Publish model
             </BmsButton>
