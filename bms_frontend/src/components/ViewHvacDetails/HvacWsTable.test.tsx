@@ -105,6 +105,85 @@ it('does not restore old rows under a new site while its request is pending', as
 
 const pointFrame = { tenantId: "t", siteId: "s", hvacId: "h", externalDeviceId: "hvac-1", configVersion: 2, source: "EDGE:one", timestamp: new Date().toISOString(), readings: [{ pointId: "p", pointKey: "temperature", valueType: "float32", numericValue: 24.4, engineeringUnit: "°C" }] };
 const cachedEvents = () => vi.mocked(siteAverageTemperature).mock.calls.at(-1)?.[1] ?? {};
+
+const simulatorInventory = { hvacId: "h", tenantId: "t", siteId: "s", hvacName: "Simulator", protocol: "SIMULATOR", status: "ACTIVE" };
+// The mapped details response has a site ID but omits lifecycle and can omit tenant ID.
+const simulatorDetails = { hvacId: "h", siteId: "s", hvacName: "Simulator", unitName: "Simulator",
+  protocol: "SIMULATOR", mapped: true, online: true, externalDeviceId: "hvac-1" };
+
+function simulatorResponses(inventory: object[], details: object[]) {
+  mocks.api.mockImplementation(async (path: string) => {
+    if (path === "/api/hvacs/query/t/sites/s/hvacs") return inventory;
+    if (path === "/api/tenants/t/sites/s/hvacs/details") return details;
+    throw new Error(`Unexpected API path ${path}`);
+  });
+}
+
+async function openSimulatorTelemetry() {
+  render(<HvacWsTable tenantId="t" siteId="s" />);
+  const telemetry = renderHook(() => useSiteHvacTelemetry("t", "s"));
+  await screen.findByText("Simulator");
+  const client = mocks.clients[0];
+  await connect(client);
+  const frame = {
+    tenantId: "t", siteId: "s", deviceId: "hvac-1", source: "EDGE:bms-dev-shared-edge-001",
+    telemetryTime: new Date().toISOString(), temperature: 22.11, setpoint: 22, onState: true,
+    fanSpeed: 20, flowRate: 100, fault: false,
+  };
+  const send = (patch: Record<string, unknown> = {}) => act(() => client.callbacks["/topic/tenants/t/sites/s/hvac"](
+    { body: JSON.stringify({ ...frame, ...patch }) },
+  ));
+  return { telemetry, send, client };
+}
+
+it("simulator inventory contract restores scoped EDGE telemetry through both subscriptions", async () => {
+  simulatorResponses([simulatorInventory], [simulatorDetails]);
+  const { telemetry, send, client } = await openSimulatorTelemetry();
+  expect(telemetry.result.current.inventory[0].lifecycleStatus).toBe("ACTIVE");
+  expect(telemetry.result.current.mappedIds.has("h")).toBe(true);
+  for (const mismatched of [
+    { source: "PRODUCTION:one" }, { source: "EDGE:" }, { tenantId: "another" }, { siteId: "another" },
+    { tenantId: undefined }, { siteId: undefined }, { deviceId: "hvac-2" },
+    { telemetryTime: new Date(Date.now() - 120_000).toISOString() },
+  ]) send(mismatched);
+  expect(telemetry.result.current.legacyEvents.has("h")).toBe(false);
+
+  send();
+  expect(screen.getByText("22.11")).toBeInTheDocument();
+  expect(telemetry.result.current.legacyEvents.get("h")).toMatchObject({ onState: true, fault: false });
+  act(() => client.callbacks["/topic/tenants/t/sites/s/hvac-points"]({
+    body: JSON.stringify({ ...pointFrame, timestamp: new Date().toISOString() }),
+  }));
+  expect(telemetry.result.current.pointEvents.h?.readings[0].numericValue).toBe(24.4);
+});
+
+it.each([
+  ["missing lifecycle", { status: undefined }, {}, false],
+  ["unknown lifecycle", { status: "ONLINE" }, {}, false],
+  ["contradictory inventory lifecycle", { status: "INACTIVE", lifecycleStatus: "ACTIVE" }, {}, false],
+  ["inactive lifecycle", { status: "INACTIVE" }, {}, false],
+  ["inactive details", {}, { lifecycleStatus: "INACTIVE" }, false],
+  ["contradictory protocol", {}, { protocol: "MODBUS_RTU" }, false],
+  ["missing details protocol", {}, { protocol: undefined }, true],
+  ["missing inventory scope", { tenantId: undefined }, {}, true],
+  ["missing mapping confirmation", {}, { mapped: false }, true],
+  ["contradictory device identity", { externalDeviceId: "other" }, {}, false],
+  ["ambiguous mapping", {}, {}, false],
+] as const)("simulator inventory contract rejects EDGE telemetry with %s", async (reason, inventoryPatch, detailPatch, active) => {
+  const inventory = [{ ...simulatorInventory, ...inventoryPatch }];
+  const details = [{ ...simulatorDetails, ...detailPatch }];
+  if (reason === "ambiguous mapping") {
+    inventory.push({ ...simulatorInventory, hvacId: "other", hvacName: "Duplicate" });
+    details.push({ ...simulatorDetails, hvacId: "other", hvacName: "Duplicate", unitName: "Duplicate" });
+  }
+  simulatorResponses(inventory, details);
+  const { telemetry, send } = await openSimulatorTelemetry();
+  expect(telemetry.result.current.mappedIds.has("h")).toBe(active);
+  send();
+  expect(telemetry.result.current.legacyEvents.has("h")).toBe(false);
+  expect(screen.queryByText("22.11")).toBeNull();
+});
+
 it("retains standard columns and removes redundant point presentation", async () => {
  render(<HvacWsTable tenantId="t" siteId="s" />); await screen.findByText("Simulator");
  expect(screen.getAllByRole("columnheader").map(cell => cell.textContent)).toEqual(["Unit", "Temperature", "Setpoint", "On/Off", "Fan", "Flow", "Fault", "Last Update"]);

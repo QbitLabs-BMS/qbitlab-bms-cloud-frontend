@@ -49,11 +49,14 @@ function liveFields(event: HvacCurrentState) {
   };
 }
 
-function sourceMatches(protocol?: string | null, source?: string) {
-  const mode = source?.split(":")[0].trim().toUpperCase();
+function sourceMatches(protocol?: string | null, source?: unknown, verifiedSimulatorMapping = false) {
+  const [prefix, edgeKey] = typeof source === "string" ? source.split(":") : [];
+  const mode = prefix?.trim().toUpperCase();
   const canonical = canonicalProtocol(protocol);
   if (mode === "SIMULATOR" || mode === "DEMO") return canonical === "SIMULATOR";
-  if (mode === "EDGE" || mode === "PRODUCTION") return canonical !== "SIMULATOR";
+  // EDGE identifies the authenticated transport in both DEMO and PRODUCTION.
+  if (mode === "EDGE") return canonical !== "SIMULATOR" || (verifiedSimulatorMapping && !!edgeKey?.trim());
+  if (mode === "PRODUCTION") return canonical !== "SIMULATOR";
   return true;
 }
 
@@ -76,6 +79,8 @@ function createSiteTelemetry(tenantId: string, siteId: string) {
   const active = () => !disposed && !snapshot.blocked && Boolean(keycloak.authenticated);
   const inScope = (record: { tenantId?: string | null; siteId?: string | null }) =>
     (!record.tenantId || record.tenantId === tenantId) && (!record.siteId || record.siteId === siteId);
+  const exactlyScoped = (record: { tenantId?: string | null; siteId?: string | null }) =>
+    record.tenantId === tenantId && record.siteId === siteId;
 
   function publish(update: Partial<Snapshot>) {
     snapshot = { ...snapshot, ...update, now: Date.now() };
@@ -124,7 +129,9 @@ function createSiteTelemetry(tenantId: string, siteId: string) {
       const previous = new Map(mappedRows.map(row => [row.hvacId, row]));
       mappedRows = details.filter(row => inScope(row) && byId.has(row.hvacId) && row.lifecycleStatus !== "DECOMMISSIONED").map(row => {
         const asset = byId.get(row.hvacId)!;
-        const lifecycleStatus = row.lifecycleStatus === "INACTIVE" ? "INACTIVE" : asset.lifecycleStatus;
+        const lifecycleStatus: HvacSiteDetailsDto["lifecycleStatus"] =
+          row.lifecycleStatus === "INACTIVE" || asset.lifecycleStatus === "INACTIVE" ? "INACTIVE" :
+          row.lifecycleStatus == null || row.lifecycleStatus === asset.lifecycleStatus ? asset.lifecycleStatus : undefined;
         const current = { ...row, protocol: asset.protocol ?? row.protocol, lifecycleStatus };
         const prior = previous.get(row.hvacId);
         if (prior && (prior.lifecycleStatus !== "ACTIVE" || prior.externalDeviceId !== row.externalDeviceId ||
@@ -148,17 +155,26 @@ function createSiteTelemetry(tenantId: string, siteId: string) {
           (!installedDevice || installedDevice === deviceKey(row.externalDeviceId)) &&
           (!detailProtocol || !asset?.protocol || detailProtocol === canonicalProtocol(asset.protocol));
       }).map(row => [row.hvacId, row]));
+      const simulatorMappings = new Set([...activeRows.values()].filter(row => {
+        const asset = byId.get(row.hvacId);
+        const detail = detailsById.get(row.hvacId);
+        return asset && exactlyScoped(asset) && detail?.siteId === siteId && detail.mapped === true &&
+          canonicalProtocol(asset.protocol) === "SIMULATOR" && canonicalProtocol(detail.protocol) === "SIMULATOR";
+      }).map(row => row.hvacId));
 
       // Both streams use the same authorized, unambiguous device mapping.
       mappedRows = mappedRows.map(row => activeRows.has(row.hvacId) ? row : withoutLiveReadings(row));
       const pointEvents = Object.fromEntries(Object.entries(snapshot.pointEvents).filter(([id, event]) =>
         activeRows.get(id)?.externalDeviceId === event.externalDeviceId &&
-        previous.get(id)?.protocol === activeRows.get(id)?.protocol));
+        previous.get(id)?.protocol === activeRows.get(id)?.protocol &&
+        sourceMatches(activeRows.get(id)?.protocol, event.source, simulatorMappings.has(id) && exactlyScoped(event))));
       const legacyEvents = new Map([...snapshot.legacyEvents].filter(([id, event]) => {
         const row = activeRows.get(id);
-        return !!row && deviceKey(row.externalDeviceId) === deviceKey(event.deviceId) && previous.get(id)?.protocol === row.protocol;
+        return !!row && deviceKey(row.externalDeviceId) === deviceKey(event.deviceId) && previous.get(id)?.protocol === row.protocol &&
+          sourceMatches(row.protocol, event.source, simulatorMappings.has(id) && exactlyScoped(event));
       }));
       mappings = activeRows;
+      verifiedSimulatorMappings = simulatorMappings;
       const reportedOffline = new Set([...activeRows.keys()].filter(id => detailsById.get(id)?.online === false));
       publish({ inventory, mappedIds: new Set(activeRows.keys()), reportedOffline, pointEvents, legacyEvents,
         rows: rowsWithEvents(legacyEvents), loading: false, error: undefined });
@@ -171,13 +187,15 @@ function createSiteTelemetry(tenantId: string, siteId: string) {
   }
 
   let mappings = new Map<string, HvacSiteDetailsDto>();
+  let verifiedSimulatorMappings = new Set<string>();
   function receivePoints({ body }: IMessage) {
     const event: HvacPointTelemetry = JSON.parse(body);
     const row = mappings.get(event.hvacId);
     const time = Date.parse(event.timestamp);
     if (!row || row.externalDeviceId !== event.externalDeviceId ||
         event.tenantId !== tenantId || event.siteId !== siteId ||
-        typeof event.source !== "string" || !sourceMatches(row.protocol, event.source) ||
+        typeof event.source !== "string" || !sourceMatches(row.protocol, event.source,
+          verifiedSimulatorMappings.has(event.hvacId)) ||
         !Number.isSafeInteger(event.configVersion) || event.configVersion < 1 ||
         !Number.isFinite(time) || time > Date.now() + POINT_STALE_MS || time < (liveAfter.get(event.hvacId) ?? 0) ||
         !Array.isArray(event.readings) || event.readings.some(reading => !reading ||
@@ -200,7 +218,8 @@ function createSiteTelemetry(tenantId: string, siteId: string) {
     for (const event of Array.isArray(data) ? data : [data]) {
       if (!event || !inScope(event) || typeof event.deviceId !== "string") continue;
       const row = byDevice.get(deviceKey(event.deviceId));
-      if (!row || !sourceMatches(row.protocol, typeof event.source === "string" ? event.source : undefined)) continue;
+      if (!row || !sourceMatches(row.protocol, event.source, verifiedSimulatorMappings.has(row.hvacId) &&
+          exactlyScoped(event) && isFreshHvacReading(event.telemetryTime, Date.now()))) continue;
       const time = Date.parse(event.telemetryTime);
       const previousTime = Date.parse(events.get(row.hvacId)?.telemetryTime ?? "");
       const minimum = Math.max(liveAfter.get(row.hvacId) ?? 0, Number.isFinite(previousTime) ? previousTime : 0);
@@ -264,7 +283,7 @@ function createSiteTelemetry(tenantId: string, siteId: string) {
     lastChange = change;
     const ids = new Set(change.hvacIds);
     const now = Date.now();
-    ids.forEach(id => { liveAfter.set(id, now); mappings.delete(id); });
+    ids.forEach(id => { liveAfter.set(id, now); mappings.delete(id); verifiedSimulatorMappings.delete(id); });
     mappedRows = mappedRows.filter(row => !ids.has(row.hvacId));
     const legacyEvents = new Map([...snapshot.legacyEvents].filter(([id]) => !ids.has(id)));
     const pointEvents = Object.fromEntries(Object.entries(snapshot.pointEvents).filter(([id]) => !ids.has(id)));

@@ -1189,8 +1189,16 @@ export const BmsApi = {
                 }
         ),
 
-    getHvacsByTenantSite: async (tenantId: string, siteId: string, includeDecommissioned = false, handle403Redirect = true) =>
-        await api<HvacDto[]>(`/api/hvacs/query/${tenantId}/sites/${siteId}/hvacs${includeDecommissioned ? "?includeDecommissioned=true" : ""}`, { handle403Redirect }),
+    getHvacsByTenantSite: async (tenantId: string, siteId: string, includeDecommissioned = false, handle403Redirect = true) => {
+        const rows = await api<HvacDto[]>(`/api/hvacs/query/${tenantId}/sites/${siteId}/hvacs${includeDecommissioned ? "?includeDecommissioned=true" : ""}`, { handle403Redirect });
+        return rows.map((row): HvacDto => {
+            // The inventory card contract exposes the persisted lifecycle as "status".
+            const state = row.status ?? row.lifecycleStatus;
+            const recognized = state === "ACTIVE" || state === "INACTIVE" || state === "DECOMMISSIONED";
+            const agrees = row.lifecycleStatus == null || row.lifecycleStatus === state;
+            return { ...row, lifecycleStatus: recognized && agrees ? state : undefined };
+        });
+    },
 
     getHvacLifecycle: async (tenantId: string, siteId: string, hvacId: string) =>
         await api<HvacLifecycleResponse>(`/api/admin/tenants/${tenantId}/sites/${siteId}/hvacs/${hvacId}/lifecycle`, { handle403Redirect: false }),
