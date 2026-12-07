@@ -1,12 +1,12 @@
 import { isAlignedPlacement, isStaleWall, type EquipmentLayer } from "@/components/Equipment/equipmentPlacement";
 import { Box, Map as MapIcon, Pencil } from "lucide-react";
-import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { floorPlanModelApi, isSameDraftRevision, matchesSavedDraft,
   type FloorPlanModelScope, type RegisteredFloorPlanSource } from "@/api/floorPlanModel";
 import { BmsButton, BmsCard } from "@/components/UI";
 import { onSessionLoss } from "@/keycloak";
-import FloorPlanGeometryEditor from "./FloorPlanGeometryEditor";
+import FloorPlanGeometryEditor, { geometryIssueGuidance } from "./FloorPlanGeometryEditor";
 import { buildGeometryScene, changedWallIds, emptyManualGeometry, isModelReviewed, manualGeometryIssue, PROVISIONAL_OPENING_HEIGHTS,
   type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
 import { diagnoseGeometry, geometryIssueLabels, type RepairIssue } from "./geometryRepair";
@@ -54,6 +54,8 @@ type Props = {
   equipmentEditing?: EquipmentEditing;
   geometryOnly?: boolean;
   onGeometrySaved?: () => void;
+  onPendingRepairs?: (pending: boolean) => void;
+  onWorkingChange?: () => void;
 };
 
 const statusLabels = {
@@ -109,11 +111,11 @@ function GeometryDiagnostics({ issues, onLocate, onRepair }: {
               <summary className="cursor-pointer">{geometryIssueLabels[type]} ({matches.filter((issue) => issue.type === type).length})</summary>
               <ul className="mt-1 space-y-1">
                 {matches.filter((issue) => issue.type === type).map((issue) => <li key={issue.id} className="flex flex-wrap items-center gap-x-2">
-                  <span>{issue.message}</span>
+                  <span>{issue.message} {geometryIssueGuidance(issue)}</span>
                   {onLocate && (issue.opening || issue.type === "boundary") && <BmsButton type="button" size="sm"
-                    variant="secondary" onClick={() => onLocate(issue)}>Locate and Repair {issue.opening?.id ?? "building boundary"}</BmsButton>}
+                    variant="secondary" onClick={() => onLocate(issue)}>Show on drawing</BmsButton>}
                   {onLocate && !issue.opening && issue.type !== "boundary" && issue.wallIds.map((id) => <BmsButton key={id} type="button" size="sm" variant="secondary"
-                    aria-label={`Locate and Repair ${id}`} onClick={() => onLocate(issue, id)}>Locate and Repair {id}</BmsButton>)}
+                    aria-label={`Show wall ${id} on drawing`} onClick={() => onLocate(issue, id)}>Show wall {id}</BmsButton>)}
                 </li>)}
               </ul>
             </details>)}
@@ -124,14 +126,21 @@ function GeometryDiagnostics({ issues, onLocate, onRepair }: {
   );
 }
 
-function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUrl, children, equipment, equipmentPreview, equipmentEditing, geometryOnly = false, onGeometrySaved }: Props) {
+function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUrl, children, equipment, equipmentPreview, equipmentEditing, geometryOnly = false, onGeometrySaved, onPendingRepairs, onWorkingChange }: Props) {
   const { working, stage, setAttemptedGeometry, clear } = useDraftCorrections(scope, audience);
+  const hasWorking = !!working;
+  useEffect(() => { onWorkingChange?.(); }, [hasWorking, onWorkingChange]);
   const [selectedView, setSelectedView] = useState<ModelView | null>(working || geometryOnly ? "editor" : null);
   const [repairTarget, setRepairTarget] = useState<{ issueId?: string; wallId?: string }>();
   const [repairNotice, setRepairNotice] = useState("");
   const [editorCycle, setEditorCycle] = useState(0);
   const [verifiedSource, setVerifiedSource] = useState<string>();
   const [saving, setSaving] = useState(false);
+  const [pendingRepairs, setPendingRepairs] = useState(false);
+  const reportPendingRepairs = useCallback((pending: boolean) => {
+    setPendingRepairs(pending);
+    onPendingRepairs?.(pending);
+  }, [onPendingRepairs]);
   const [saveMessage, setSaveMessage] = useState("");
   const [conflict, setConflict] = useState(false);
   const [publicationConflict, setPublicationConflict] = useState(false);
@@ -284,13 +293,25 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const saveUnconfirmed = !!working?.attemptedGeometry;
   const canRepair = canEdit && !saving && !saveUnconfirmed && !hasConflict && !model.busy && !model.problem && !model.draftProblem;
   const workingValid = !!workingScene && !workingScene.invalidElementIds?.length;
-  const canSave = !!working && canEdit && !saveUnconfirmed && workingValid && verified && !model.busy &&
-    !model.problem && !model.draftProblem && !hasConflict;
+  const saveBlockers = [
+    saving && "A save is in progress.",
+    !saving && saveUnconfirmed && "Check the outcome of the previous save before trying again.",
+    pendingRepairs && "Review and apply the staged repairs, or discard them.",
+    !working && !pendingRepairs && "Make a correction before saving.",
+    !verified && "The source drawing must pass verification before saving.",
+    model.busy && "Wait for the current model check to finish.",
+    model.problem && `Could not check the model. ${model.problem}`,
+    model.draftProblem && `Could not load the current draft. ${model.draftProblem}`,
+    hasConflict && "The source or draft revision changed. Inspect the latest draft first.",
+    !!working && !workingValid && (workingScene ? "Fix the geometry errors below before saving."
+      : "The floor model could not be built from these corrections. Use Undo or inspect the geometry in repair mode."),
+  ].filter((message): message is string => typeof message === "string");
+  const canSave = canEdit && !saveBlockers.length;
   const publicationBlockers = model.draft ? [
     model.draft.geometryReadOnly && "The draft geometry is read-only.",
     !!model.draft.scene.invalidElementIds?.length && "Invalid geometry must be corrected before publication.",
     !isModelReviewed(model.draft.geometry) && "Complete the required administrator review and save the draft.",
-    !!working && "Save the current geometry corrections before publishing.",
+    (!!working || pendingRepairs) && "Save the current geometry corrections before publishing.",
     publicationConflict && "Reload source and model revisions to confirm publication state.",
   ].filter(Boolean) : [];
   const canPublish = !!model.draft && !publicationBlockers.length && !model.busy && !model.problem;
@@ -407,8 +428,9 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     setLatest(undefined);
     setPublicationConflict(false);
     onGeometrySaved?.();
-    setSaveMessage(`Draft revision ${saved.revisionNo} saved. ${isModelReviewed(saved.geometry)
-      ? "Ready to publish." : "Administrator review is still required."}`);
+    const review = geometryOnly ? "Start a fresh building review to use this revision."
+      : isModelReviewed(saved.geometry) ? "Ready to publish." : "Finish the floor model review before publication.";
+    setSaveMessage(`Draft revision ${saved.revisionNo} saved. ${review}`);
   }
 
   async function readLatest(controller: AbortController) {
@@ -561,13 +583,14 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             size="sm"
             variant={view === "plan" ? "primary" : "secondary"}
             aria-pressed={view === "plan"}
+            disabled={pendingRepairs}
             onClick={() => setSelectedView("plan")}
           >
             <MapIcon size={16} aria-hidden /> 2D Plan
           </BmsButton>
           {model.published && (
             <BmsButton type="button" size="sm" variant={view === "published" ? "primary" : "secondary"}
-              aria-pressed={view === "published"} onClick={() => setSelectedView("published")}>
+              aria-pressed={view === "published"} disabled={pendingRepairs} onClick={() => setSelectedView("published")}>
               Published 3D model
             </BmsButton>
           )}
@@ -576,7 +599,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             size="sm"
             variant={view === "model" ? "primary" : "secondary"}
             aria-pressed={view === "model"}
-            disabled={!previewAvailable}
+            disabled={!previewAvailable || pendingRepairs}
             onClick={() => setSelectedView("model")}
           >
             <Box size={16} aria-hidden /> {audience === "admin" ? (previewOnPublishedGeometry ? "3D Equipment Preview" : "3D Draft") : "3D Model"}
@@ -593,7 +616,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           )}
           {!geometryOnly && audience === "admin" && (model.status?.state === "NOT_REQUESTED" && model.status.canGenerate ||
             !reader.regenerate && model.status?.canGenerate) && !currentBase && !manual && (
-            <BmsButton type="button" size="sm" disabled={model.busy || saving} onClick={() => {
+            <BmsButton type="button" size="sm" disabled={model.busy || saving || pendingRepairs} onClick={() => {
               setSelectedView(null);
               model.generate();
             }}>
@@ -601,10 +624,10 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             </BmsButton>
           )}
           {!geometryOnly && canRegenerate && (
-            <BmsButton type="button" size="sm" onClick={() => void regenerate()}>Regenerate 3D Model</BmsButton>
+            <BmsButton type="button" size="sm" disabled={pendingRepairs} onClick={() => void regenerate()}>Regenerate 3D Model</BmsButton>
           )}
           {!geometryOnly && canStartManual && registered && !showManual && (
-            <BmsButton type="button" size="sm" onClick={() => {
+            <BmsButton type="button" size="sm" disabled={pendingRepairs} onClick={() => {
               setVerifiedSource(undefined);
               if (!manual || manual.conflict || manualSourceKey !== registeredKey) {
                 setManual({ source: registered, geometry: emptyManualGeometry(registered.geometrySource) });
@@ -614,7 +637,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             }}>{manual && !manual.conflict && manualSourceKey === registeredKey ? "Resume Manual Model" : "Create Manual Model"}</BmsButton>
           )}
           {(model.canCheckAgain || registration === "unavailable") && (
-            <BmsButton type="button" size="sm" variant="secondary" disabled={saving} onClick={() => model.checkAgain()}>Check again</BmsButton>
+            <BmsButton type="button" size="sm" variant="secondary" disabled={saving || pendingRepairs} onClick={() => model.checkAgain()}>Check again</BmsButton>
           )}
           {!geometryOnly && audience === "admin" && reader.publishDraft && model.draft && (
             <BmsButton type="button" size="sm" disabled={saving || !canPublish} onClick={() => void publish()}>
@@ -622,7 +645,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             </BmsButton>
           )}
           {publicationConflict && (
-            <BmsButton type="button" size="sm" variant="secondary" disabled={saving || model.busy} onClick={() => {
+            <BmsButton type="button" size="sm" variant="secondary" disabled={saving || model.busy || pendingRepairs} onClick={() => {
               setPublicationConflict(false);
               setSaveMessage("");
               model.checkAgain();
@@ -698,6 +721,8 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           repairDisabled={!canRepair}
           repairIssues={editorIssues}
           repairTarget={repairTarget}
+          buildingReview={geometryOnly}
+          onPendingRepairs={reportPendingRepairs}
           repairBaseline={editorScene}
           mountedWallIds={mountedWallIds}
           onChange={recordGeometry}
@@ -715,34 +740,36 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             {saveUnconfirmed && !saving && !saveMessage && (
               <p className="text-sm text-slate-300">Editing is paused while the previous save outcome is unresolved.</p>
             )}
-            {working && !workingValid && (
-              <p role="alert" className="text-sm text-amber-200">
-                Correct invalid geometry before saving. {workingScene?.invalidElementIds?.join(", ")}
-              </p>
+            {!!saveBlockers.length && (
+              <ul aria-label="Save corrections availability" className="list-inside list-disc text-sm text-slate-300">
+                {saveBlockers.map((message) => <li key={message}>{message}</li>)}
+              </ul>
             )}
+            {working && !workingValid && <GeometryDiagnostics issues={editorIssues.filter(({ severity }) => severity === "error")}
+              onLocate={canRepair && !pendingRepairs ? openRepairs : undefined} />}
             {hasConflict && !saveUnconfirmed && checkedLatest && !newestBase && (
               <p className="text-sm text-slate-300">You can keep editing this local copy or discard it and reload the current model.</p>
             )}
           </>}
           actions={<>
-            <BmsButton type="button" size="sm" variant="secondary" disabled={!previewAvailable && !model.published}
+            <BmsButton type="button" size="sm" variant="secondary" disabled={pendingRepairs || !previewAvailable && (!!working || !model.published)}
               onClick={() => setSelectedView(previewAvailable ? "model" : "published")}>Preview in 3D</BmsButton>
-            <BmsButton type="button" size="sm" disabled={!canSave || saving}
-              onClick={() => void save()}>{saving ? "Working…" : working && isModelReviewed(working.geometry) ? "Save reviewed draft" : "Save corrected draft"}</BmsButton>
+            <BmsButton type="button" size="sm" disabled={!canSave}
+              onClick={() => void save()}>{saving ? "Saving…" : "Save corrections"}</BmsButton>
             {saveUnconfirmed && (
               <BmsButton type="button" size="sm" variant="secondary" disabled={saving || model.busy}
                 onClick={() => void reviewLatest()}>Check save outcome</BmsButton>
             )}
             {hasConflict && (!saveUnconfirmed || conflict) && (
-              <BmsButton type="button" size="sm" variant="secondary" disabled={saving || model.busy}
+              <BmsButton type="button" size="sm" variant="secondary" disabled={saving || model.busy || pendingRepairs}
                 onClick={() => {
                   if (newestBase) setSelectedView("latest");
                   else void reviewLatest();
                 }}>Inspect latest draft</BmsButton>
             )}
             {working && (
-              <BmsButton type="button" size="sm" variant="secondary" disabled={saving || saveUnconfirmed} onClick={discard}>
-                {newestBase ? "Discard edits and use latest draft" : "Discard corrections"}
+              <BmsButton type="button" size="sm" variant="secondary" disabled={saving || saveUnconfirmed || pendingRepairs} onClick={discard}>
+                {newestBase ? "Cancel corrections and use latest draft" : "Cancel corrections"}
               </BmsButton>
             )}
           </>} />

@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState, type FormEvent } from "react";
 import { buildingError, buildingsApi, levelTypes, type Building, type BuildingModel, type BuildingScope,
   type Level, type LevelRequest, type BuildingGeneration, type DraftPlacement, type PublishedSnapshot } from "@/api/buildings";
 import type { HvacDto } from "@/api/bms";
+import { isAlignedPlacement } from "@/components/Equipment/equipmentPlacement";
 import { actionClass, fieldClass } from "./FloorPlanUploadValidation";
 import BuildingAssembly, { snapshotFloors, type LoadedFloor } from "./Model/BuildingAssembly";
 import { decodeFloorPlanDraft } from "./Model/geometry";
@@ -9,8 +10,21 @@ import BuildingSetup, { pendingReplacements } from "./BuildingSetup";
 import BuildingGenerationReview, { type DraftRead } from "./BuildingGenerationReview";
 import BuildingEquipmentConfiguration from "./BuildingEquipmentConfiguration";
 import FloorPlanModelPanel from "./Model/FloorPlanModelPanel";
+import { hasDraftCorrections } from "./Model/useFloorPlanModel";
 
 const statusLabels = { MISSING: "Missing floor plan", UNPUBLISHED: "Unpublished", STALE: "Stale", PUBLISHED: "Published" };
+type SavedPlacement = Pick<DraftPlacement["placement"], "itemId" | "itemType" | "itemName">;
+type CorrectionReview = { previousOperationId: string; placements: SavedPlacement[] };
+
+function readCorrectionReview(key: string): CorrectionReview | undefined {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) ?? "null") as CorrectionReview | null;
+    if (typeof value?.previousOperationId === "string" && Array.isArray(value.placements)) return value;
+  } catch {
+    return undefined;
+  }
+}
+
 const levelLabels = { GROUND: "Ground", UPPER: "Upper", BASEMENT: "Basement", ROOF: "Roof", TERRACE: "Terrace" };
 
 type Section = "setup" | "equipment" | "live" | "advanced";
@@ -35,6 +49,7 @@ export default function BuildingWorkspace({ scope, administrator, selectedPlanId
   const [buildingForm, setBuildingForm] = useState<"rename">();
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
+  const [pendingRepairs, setPendingRepairs] = useState(false);
   const generation = useRef(0);
   const selected = buildings?.find(building => building.buildingId === buildingId);
 
@@ -73,7 +88,7 @@ export default function BuildingWorkspace({ scope, administrator, selectedPlanId
     <section className="space-y-4 rounded-2xl border border-white/15 bg-slate-900 p-4 text-slate-100" aria-label="Buildings and floors">
       <div className="flex flex-wrap items-end gap-2">
         <label className="grid gap-1">Building
-          <select aria-label="Building" className={fieldClass} value={registering ? "" : buildingId} disabled={!buildings?.length} onChange={event => {
+          <select aria-label="Building" className={fieldClass} value={registering ? "" : buildingId} disabled={pendingRepairs || !buildings?.length} onChange={event => {
             setRegistering(false);
             setBuildingId(event.target.value);
             setBuildingForm(undefined);
@@ -82,16 +97,16 @@ export default function BuildingWorkspace({ scope, administrator, selectedPlanId
             {buildings?.map(item => <option key={item.buildingId} value={item.buildingId}>{item.name}{item.virtual ? " · Legacy floor plan" : ""}</option>)}
           </select>
         </label>
-        {administrator && <button type="button" className={actionClass} onClick={() => {
+        {administrator && <button type="button" className={actionClass} disabled={pendingRepairs} onClick={() => {
           setRegistering(true); setBuildingForm(undefined); setSection("setup");
         }}>Register building with drawings</button>}
-        <button type="button" className={actionClass} onClick={() => setReload(value => value + 1)}>Refresh buildings</button>
+        <button type="button" className={actionClass} disabled={pendingRepairs} onClick={() => setReload(value => value + 1)}>Refresh buildings</button>
       </div>
       {!buildings && !error && <p role="status">Loading buildings…</p>}
       {error && <p role="alert">{error}</p>}
       <nav aria-label="Building workspace" className="flex flex-wrap gap-2">
         {sections.filter(item => administrator || item.key === "live").map(item => <button type="button"
-          key={item.key} className={actionClass} aria-pressed={section === item.key}
+          key={item.key} className={actionClass} aria-pressed={section === item.key} disabled={pendingRepairs && section !== item.key}
           onClick={() => { setSection(item.key); if (item.key !== "setup") setRegistering(false); }}>{item.label}</button>)}
       </nav>
       {administrator && section === "setup" && (registering || !selected && !!buildings) &&
@@ -99,6 +114,7 @@ export default function BuildingWorkspace({ scope, administrator, selectedPlanId
       {!administrator && buildings?.length === 0 && <p>No buildings or floor plans are available for this site.</p>}
       {selected && !registering && <WorkspaceBuilding key={selected.buildingId} building={selected} scope={scope}
         administrator={administrator} section={section} onSection={setSection} hvacs={hvacs} onOpenFloor={onOpenFloor}
+        pendingRepairs={pendingRepairs} onPendingRepairs={setPendingRepairs}
         reload={reload} onRefresh={() => setReload(value => value + 1)} onBuilding={updateBuilding}
         advanced={section === "advanced" && administrator ? <>
           {!selected.virtual && <button type="button" className={actionClass}
@@ -117,10 +133,11 @@ export default function BuildingWorkspace({ scope, administrator, selectedPlanId
   );
 }
 
-function WorkspaceBuilding({ building, scope, administrator, section, onSection, hvacs, onOpenFloor, reload, onRefresh, onBuilding, advanced }: {
+function WorkspaceBuilding({ building, scope, administrator, section, onSection, hvacs, onOpenFloor, reload, onRefresh, onBuilding, advanced, pendingRepairs, onPendingRepairs }: {
   building: Building; scope: BuildingScope; administrator: boolean; section: Section; onSection: (section: Section) => void;
   hvacs: readonly HvacDto[]; onOpenFloor: (id: string) => void; reload: number; onRefresh: () => void;
   onBuilding: (building: Building) => void; advanced?: React.ReactNode;
+  pendingRepairs: boolean; onPendingRepairs: (pending: boolean) => void;
 }) {
   const { tenantId, siteId } = scope;
   const id = building.buildingId;
@@ -135,11 +152,26 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
   const [show2D, setShow2D] = useState(false);
   const [published, setPublished] = useState(false);
   const [geometryFloor, setGeometryFloor] = useState("");
-  const [corrected, setCorrected] = useState(false);
+  const [correctedOperations, setCorrectedOperations] = useState<ReadonlySet<string>>(() => new Set());
+  const [correctionReviews, setCorrectionReviews] = useState<Record<string, CorrectionReview>>({});
+  const correctionKey = `building-correction-review:${tenantId}/${siteId}/${id}/`;
+  const correctionReview = useMemo(() => operation
+    ? correctionReviews[operation] ?? readCorrectionReview(correctionKey + operation) : undefined,
+  [correctionKey, correctionReviews, operation]);
   const [rebasing, setRebasing] = useState(false);
   const [rebaseError, setRebaseError] = useState("");
   const current = read?.draft.generation.operationId === operation ? read : undefined;
+  const [, refreshGeometryStatus] = useReducer((version: number) => version + 1, 0);
+  const unsavedFloors = current?.draft.generation.floors.filter(({ floorPlanId }) =>
+    hasDraftCorrections({ ...scope, floorPlanId })) ?? [];
   const pending = current?.revision !== revision || !!draftError;
+  const corrected = correctedOperations.has(operation);
+  const missingPlacements = correctionReview?.placements.filter(({ itemId, itemType }) =>
+    !current?.staged.some(({ placement, levelId, floorPlanId }) => {
+      const floor = current.draft.generation.floors.find((item) => item.levelId === levelId && item.floorPlanId === floorPlanId);
+      return placement.itemId === itemId && placement.itemType === itemType && !!floor &&
+        isAlignedPlacement(placement, floor.sourceRevision);
+    })) ?? [];
   const liveFloors = useMemo(() => snapshot && snapshotFloors(snapshot), [snapshot]);
 
   useEffect(() => {
@@ -238,7 +270,6 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
     setOperations(items => [next, ...(items ?? []).filter(item => item.operationId !== next.operationId)]);
     setOperation(next.operationId);
     setGeometryFloor("");
-    setCorrected(false);
     setDraftError("");
     refreshDraft();
     onSection("setup");
@@ -246,12 +277,26 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
   }
 
   async function reviewCorrectedGeometry() {
-    if (!current || rebasing) return;
+    if (!current || pending || rebasing || pendingRepairs || current.draft.generation.floors.some(({ floorPlanId }) =>
+      hasDraftCorrections({ ...scope, floorPlanId }))) return;
     setRebasing(true);
     setRebaseError("");
     try {
       const generation = await buildingsApi.generate(scope, id, crypto.randomUUID(), current.draft.generation.floors
         .map(({ levelId, floorPlanId, sourceRevision, sourceSha256 }) => ({ levelId, floorPlanId, sourceRevision, sourceSha256 })));
+      const placements = new Map(correctionReview?.placements.map((item) => [item.itemId, item]));
+      for (const { placement: { itemId, itemType, itemName } } of current.staged) {
+        placements.set(itemId, { itemId, itemType, itemName });
+      }
+      const review: CorrectionReview = {
+        previousOperationId: operation, placements: [...placements.values()],
+      };
+      setCorrectionReviews(items => ({ ...items, [generation.operationId]: review }));
+      try {
+        localStorage.setItem(correctionKey + generation.operationId, JSON.stringify(review));
+      } catch {
+        // The current workspace still tracks placements when browser storage is unavailable.
+      }
       openGeneration(generation);
     } catch (failure) {
       setRebaseError(buildingError(failure, "Could not start a new review with these floor sources."));
@@ -264,7 +309,7 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
   const canRestartReview = !!current && current.draft.generation.baseActivationVersion !== current.draft.generation.activationVersion;
   const draftSelector = operations?.filter(item => item.state !== "PUBLISHED" && (!published || item.operationId !== operation)) ?? [];
   const hasPendingReplacements = !!operation && pendingReplacements(scope, operation).length > 0;
-  const editorFloor = current?.floors.find(item => item.entry.level.levelId === geometryFloor);
+  const editorFloor = assembled?.floors.find(item => item.entry.level.levelId === geometryFloor);
 
   return <div className="space-y-4">
     {section === "live" && <>
@@ -286,30 +331,50 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
     {section !== "live" && manage && <>
       <div className="flex flex-wrap items-end gap-2">
         <label className="grid gap-1">Building draft
-          <select className={fieldClass} value={operation} onChange={event => {
-            setOperation(event.target.value); setDraftError(""); setGeometryFloor(""); setCorrected(false);
+          <select className={fieldClass} value={operation} disabled={rebasing || pendingRepairs} onChange={event => {
+            setOperation(event.target.value); setDraftError(""); setGeometryFloor("");
           }}>
             <option value="">Start a new draft</option>
             {draftSelector.map((item, index) => <option key={item.operationId} value={item.operationId}>
-              {index === 0 ? "Latest draft" : `Draft ${index + 1}`} · {item.operationId.slice(0, 8)}
+              {item.operationId === correctionReview?.previousOperationId ? "Previous draft" :
+                index === 0 ? "Latest draft" : `Draft ${index + 1}`} · {item.operationId.slice(0, 8)}
             </option>)}
           </select>
         </label>
-        {operation && <button type="button" className={actionClass} onClick={refreshDraft}>Refresh draft</button>}
+        {operation && <button type="button" className={actionClass} disabled={pendingRepairs || rebasing}
+          onClick={refreshDraft}>Refresh draft</button>}
       </div>
       {draftError && <p role="alert">{draftError}</p>}
       {operation && !current && !draftError && <p role="status">Loading building draft…</p>}
       {section === "setup" && canRestartReview && <>
-        <button type="button" className={actionClass} disabled={pending || rebasing}
+        <button type="button" className={actionClass} disabled={pending || rebasing || unsavedFloors.length > 0}
           onClick={() => void reviewCorrectedGeometry()}>Start review against the current publication</button>
         {rebaseError && <p role="alert">{rebaseError}</p>}
       </>}
     </>}
+    {section === "setup" && manage && unsavedFloors.length > 0 && (
+      <p role="status">Return to Advanced Settings to save or cancel unsaved floor corrections before publishing.</p>
+    )}
+    {(section === "setup" || section === "equipment") && manage && corrected && (
+      <p role="status">This review uses an earlier floor revision. Open Advanced Settings and select Review corrected building draft to review your saved changes.</p>
+    )}
+    {(section === "setup" || section === "equipment") && manage && correctionReview && (
+      <div className="space-y-2 rounded-lg border border-white/15 p-3">
+        <p>Recheck the corrected floors, scale, height, alignment and equipment. Confirm any placement decisions during building review.</p>
+        {missingPlacements.length > 0 && !pending && <>
+          <p>Before publishing, place and save {missingPlacements.map(({ itemName }) => itemName).join(", ")} in this draft.
+            Use the earlier drafts as a reference for their saved positions.</p>
+          {section === "setup" && <button type="button" className={actionClass}
+            onClick={() => onSection("equipment")}>Open equipment configuration</button>}
+        </>}
+      </div>
+    )}
     {section === "setup" && manage && assembled && hasPendingReplacements && <BuildingSetup
       key={`replacement/${operation}`} scope={scope} building={building} resumeGeneration={assembled.draft.generation}
       onBuilding={async () => building} onGenerated={openGeneration} />}
     {section === "setup" && (manage ? operation ? assembled && <BuildingGenerationReview key={operation} scope={scope}
-      result={assembled} hvacs={hvacs} published={snapshot} busy={pending || hasPendingReplacements} onChange={refreshDraft}
+      result={assembled} hvacs={hvacs} published={snapshot}
+      busy={pending || hasPendingReplacements || corrected || missingPlacements.length > 0 || unsavedFloors.length > 0} onChange={refreshDraft}
       onEquipment={() => onSection("equipment")} onPublished={() => {
         setOperations(items => items?.filter(item => item.operationId !== operation));
         setOperation("");
@@ -326,17 +391,25 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
       <p>Generate a building draft to configure equipment.</p>)}
     {section === "advanced" && administrator && <>
       {current && current.floors.length > 0 && <div className="space-y-2">
-        <label className="grid w-fit gap-1">Optional geometry editing
-          <select className={fieldClass} value={geometryFloor} onChange={event => setGeometryFloor(event.target.value)}>
+        <label className="grid w-fit gap-1">Floor to correct
+          <select className={fieldClass} value={geometryFloor} disabled={pendingRepairs || rebasing}
+            onChange={event => setGeometryFloor(event.target.value)}>
             <option value="">Select a draft floor</option>
             {current.floors.map(item => <option key={item.entry.level.levelId} value={item.entry.level.levelId}>{item.entry.level.name}</option>)}
           </select>
         </label>
         {editorFloor?.entry.level.floorPlanId && <FloorPlanModelPanel scope={{ ...scope, floorPlanId: editorFloor.entry.level.floorPlanId }}
-          audience="admin" geometryOnly onGeometrySaved={() => setCorrected(true)}>{null}</FloorPlanModelPanel>}
+          audience="admin" geometryOnly equipment={{ hvacs, placements: editorFloor.placements }}
+          onPendingRepairs={onPendingRepairs} onWorkingChange={refreshGeometryStatus}
+          onGeometrySaved={() => setCorrectedOperations(items => new Set([...items, operation]))}>{null}</FloorPlanModelPanel>}
         {corrected && <>
-          <p>Start a new review to load the saved geometry. Recheck draft alignment and equipment in the new review.</p>
-          <button type="button" className={actionClass} disabled={rebasing}
+          <p>Saving corrections creates a floor revision. Start a fresh building review to include it, then confirm floor scale,
+            height, alignment and equipment positions before publishing.</p>
+          <p>Saved equipment placements stay with the previous draft. Select it from Building draft to check their positions,
+            then place and save those items in the corrected draft.</p>
+          {unsavedFloors.length > 0 && <p>Save or cancel the remaining floor corrections before starting a fresh review.</p>}
+          <button type="button" className={actionClass}
+            disabled={pending || rebasing || pendingRepairs || unsavedFloors.length > 0}
             onClick={() => void reviewCorrectedGeometry()}>Review corrected building draft</button>
         </>}
         {rebaseError && <p role="alert">{rebaseError}</p>}

@@ -1,8 +1,8 @@
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode } from "react";
+import { useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 
 import { BmsButton } from "@/components/UI";
 import {
-  alignedOpeningOptions, calibrateScale, disconnectedWallEndpoints, elementNeedsReview, geometryEditIssue, isSimpleSourcePolygon,
+  alignedOpeningOptions, calibrateScale, elementNeedsReview, geometryEditIssue, isSimpleSourcePolygon,
   joinGeometryWalls, moveGeometryWall, openingAnchors, openingPlacementModes, proposeGeometryOpening,
   reopenGeometryReview, snapWallPoint, sourceDistance,
   type BuildingScene, type GeometryDocument, type OpeningLayer, type OpeningPlacementMode, type SnapGuide, type SourcePoint,
@@ -37,12 +37,12 @@ type OpeningPick = {
   proposal?: OpeningProposal;
 };
 const placementLabels: Record<OpeningPlacementMode, string> = {
-  ALIGNED_GAP: "Aligned gap",
-  CORNER_GAP: "Corner gap",
-  WALL_CUT: "Wall cut",
+  ALIGNED_GAP: "Fill an existing opening",
+  CORNER_GAP: "Opening near a corner",
+  WALL_CUT: "Insert into an existing wall",
 };
 type Pick =
-  | { kind: "wall"; start?: SourcePoint; thicknessPx?: number }
+  | { kind: "wall"; start?: SourcePoint; thicknessPx?: number; proposal?: { base: GeometryDocument; wall: Wall } }
   | OpeningPick
   | { kind: "join"; wallId: string }
   | { kind: "outline"; layer: "buildingBoundary" | "rooms"; points: SourcePoint[] }
@@ -53,6 +53,7 @@ type Wall = GeometryDocument["walls"][number];
 type Room = GeometryDocument["rooms"][number];
 type WallDrag = {
   pointer: number;
+  overlay: SVGSVGElement;
   origin: SourcePoint;
   original: Wall;
   part: "wall" | "start" | "end";
@@ -87,6 +88,14 @@ function wallView(wall: Wall, source: GeometryDocument["source"], zoom: number):
     zoom: Math.max(1, Math.min(MAX_PLAN_ZOOM, Math.max(2, zoom), 0.8 / span)),
     center: [(a[0] + b[0]) / (2 * source.width), (a[1] + b[1]) / (2 * source.height)],
   };
+}
+
+export function geometryIssueGuidance(issue: RepairIssue) {
+  if (issue.type === "missing") return "Check the source drawing here. Use Add wall if a wall is drawn, or Add door or Add window if the gap is an opening.";
+  if (issue.type === "opening") return "Select the door or window and use Reassign opening to choose its position and supporting walls.";
+  if (issue.type === "boundary" && issue.severity === "error") return "Trace the outside of the building on the drawing. Keep the outline inside the image and avoid crossing lines.";
+  if (issue.repair) return "Compare the proposed change with the source drawing before applying it.";
+  if (issue.severity === "error") return "Check this part of the drawing, or undo the change that caused the error.";
 }
 
 function EndpointRepairFields({ wall, walls, initialEdge, source, onStage }: {
@@ -143,7 +152,7 @@ const noMountedWalls: readonly string[] = [];
 export default function FloorPlanGeometryEditor({
   imageUrl, geometry, busy, manual = false, originalImage = manual,
   onChange, onVerification, undo, redo, repairIssues, repairTarget, repairDisabled, repairBaseline,
-  mountedWallIds = noMountedWalls, actions, feedback,
+  mountedWallIds = noMountedWalls, actions, feedback, onPendingRepairs, buildingReview = false,
 }: {
   imageUrl: string;
   geometry: GeometryDocument;
@@ -161,6 +170,8 @@ export default function FloorPlanGeometryEditor({
   mountedWallIds?: readonly string[];
   actions?: ReactNode;
   feedback?: ReactNode;
+  onPendingRepairs?: (pending: boolean) => void;
+  buildingReview?: boolean;
 }) {
   const { resolvedImageUrl, imageLoadError, verifiedRaster, verificationError } =
     useFloorPlanImage(imageUrl, originalImage ? geometry.source.sha256 : undefined);
@@ -170,6 +181,7 @@ export default function FloorPlanGeometryEditor({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [propertiesWidth, setPropertiesWidth] = useState(22);
   const workspace = useRef<HTMLDialogElement>(null);
+  const repairPanel = useRef<HTMLElement>(null);
 
   useLayoutEffect(() => {
     const dialog = workspace.current;
@@ -258,7 +270,6 @@ export default function FloorPlanGeometryEditor({
   const selectedWall = selection.layer === "walls" ? walls[targetIndex] : undefined;
   const wallProposal = pick?.kind === "move" && pick.proposal?.base === geometry ? pick.proposal : undefined;
   const visualWall = dragPreview?.wall ?? wallProposal?.wall ?? selectedWall;
-  const disconnected = useMemo(() => disconnectedWallEndpoints(geometry), [geometry]);
   const openingLayer = selection.layer === "doors" || selection.layer === "windows" ? selection.layer : undefined;
   const selectedOpening = openingLayer ? geometry[openingLayer][targetIndex] : undefined;
   const surface = selection.layer === "buildingBoundary" ? buildingBoundary :
@@ -281,6 +292,11 @@ export default function FloorPlanGeometryEditor({
   const selectedRepairs = useMemo(() => issues.filter(({ id, repair }) => repair && selectedIds?.has(id)), [issues, selectedIds]);
   const previewIssues = confirmation?.issues ?? selectedRepairs;
   const hasBatch = !!(previewIssues.length || stagedRepairs.length);
+  const pendingRepairs = hasBatch || stagedIsStale;
+  useLayoutEffect(() => {
+    onPendingRepairs?.(pendingRepairs);
+    return () => onPendingRepairs?.(false);
+  }, [onPendingRepairs, pendingRepairs]);
   const batchPreview = useMemo(() => hasBatch
     ? previewGeometryRepairs(geometry, previewIssues, repairBaseline, { staged: stagedRepairs, mountedWallIds })
     : undefined, [geometry, hasBatch, previewIssues, repairBaseline, stagedRepairs, mountedWallIds]);
@@ -304,14 +320,26 @@ export default function FloorPlanGeometryEditor({
       pick.reassign, pick.removeWallId, staging && pick.reassign);
   }, [openingGeometry, pick, staging]);
 
-  function focusIssue(issue?: RepairIssue) {
+  function focusIssue(issue?: RepairIssue, wallId?: string) {
     setFocusedIssue(issue?.id);
-    const wall = selectedWall && issue?.wallIds.includes(selectedWall.id) ? selectedWall :
-      walls.find(({ id }) => issue?.wallIds.includes(id));
+    const preferred = walls.find(({ id }) => id === wallId);
+    const wall = preferred ?? (selectedWall && issue?.wallIds.includes(selectedWall.id) ? selectedWall :
+      walls.find(({ id }) => issue?.wallIds.includes(id)));
     const opening = issue?.opening;
     setSelection(opening ?? (wall && issue?.type !== "boundary" ? { layer: "walls", id: wall.id } : boundarySelection));
     if (wall) setPlanView((view) => wallView(wall, source, view.zoom));
   }
+
+  const locateRepairTarget = useEffectEvent((target: NonNullable<typeof repairTarget>) => {
+    if (pendingRepairs) return;
+    cancelGesture();
+    setShowRepairs(true);
+    focusIssue(issues.find(({ id }) => id === target.issueId), target.wallId);
+  });
+
+  useLayoutEffect(() => {
+    if (repairTarget) locateRepairTarget(repairTarget);
+  }, [repairTarget]);
 
   function toggleRepair(id: string, checked: boolean) {
     setConfirmation(undefined);
@@ -420,7 +448,7 @@ export default function FloorPlanGeometryEditor({
       setProblem(`Wall ${original.id} supports an equipment placement.`);
       return;
     }
-    drag.current = { pointer: event.pointerId, original, origin, part };
+    drag.current = { pointer: event.pointerId, overlay, original, origin, part };
     overlay.setPointerCapture(event.pointerId);
   }
 
@@ -430,10 +458,10 @@ export default function FloorPlanGeometryEditor({
     const tolerance = snapTolerance(event.currentTarget);
     const gesture = drag.current;
     if (!gesture) {
-      if (pick?.kind === "wall") setDrawingPoint(point);
+      if (pick?.kind === "wall" && !pick.proposal) setDrawingPoint(point);
       if (pick?.kind === "opening" && !alignedChoices) setDrawingPoint(point
         ? openingCandidates(pick, point, tolerance)[0]?.point ?? null : null);
-      setDrawingGuide(point && pick?.kind === "wall" && snapping
+      setDrawingGuide(point && pick?.kind === "wall" && !pick.proposal && snapping
         ? snapWallPoint(walls, point, tolerance, pick.start) : undefined);
       return;
     }
@@ -472,7 +500,7 @@ export default function FloorPlanGeometryEditor({
     if (commit) trackPointer(event);
     drag.current = null;
     setDragPreview(undefined);
-    if (!commit || disabled || !gesture.preview || !sourcePoint(event)) return;
+    if (!commit || disabled || panning || !gesture.preview || !sourcePoint(event)) return;
     const { wall, edit } = gesture.preview;
     if (sourceDistance(wall.start, gesture.original.start) < 0.001 &&
         sourceDistance(wall.end, gesture.original.end) < 0.001) return;
@@ -480,6 +508,15 @@ export default function FloorPlanGeometryEditor({
       walls: [{ before: gesture.original, after: wall }] });
     else if (edit.next) change(edit.next);
     else setProblem(edit.issue ?? "The wall cannot move with its attached openings.");
+  }
+
+  function cancelGesture() {
+    const gesture = drag.current;
+    drag.current = null;
+    setDragPreview(undefined);
+    if (gesture?.overlay.hasPointerCapture(gesture.pointer)) gesture.overlay.releasePointerCapture(gesture.pointer);
+    cancelPick();
+    setPanning(false);
   }
 
   function confirmElements(keys: ReadonlySet<string>) {
@@ -558,36 +595,39 @@ export default function FloorPlanGeometryEditor({
       return;
     }
     if (pick.kind === "wall") {
-      const snapped = (snapping && snapWallPoint(walls, point, snapTolerance(event.currentTarget), pick.start)) || undefined;
+      if (pick.proposal) return;
+      const snapped = snapping ? snapWallPoint(walls, point, snapTolerance(event.currentTarget), pick.start) : undefined;
       const endpoint = snapped?.point ?? point;
       if (!pick.start) {
-        setPick({ kind: "wall", start: endpoint });
+        setPick({ ...pick, start: endpoint });
+        setProblem("");
         return;
       }
-      const start = pick.start;
-      const id = crypto.randomUUID();
+      if (sourceDistance(pick.start, endpoint) < 1) {
+        setProblem("Choose a different point for the end of the wall.");
+        return;
+      }
       if (pick.thicknessPx !== undefined && !(pick.thicknessPx >= 1 && pick.thicknessPx <= 200)) {
-        setProblem("Wall thickness must be between 1 and 200 source pixels.");
+        setProblem("Wall thickness must be between 1 and 200 pixels.");
         return;
       }
-      const wall = { id, start, end: endpoint, thicknessPx: pick.thicknessPx ?? 4, uncertain: true, manualReview: true };
-      const accepted = staging
-        ? stageRepair({ base: geometry, description: `Add wall (${describePoint(start)}) → (${describePoint(endpoint)})`,
-          addedWalls: [wall] })
-        : change({ ...geometry, walls: [...walls, wall] });
-      if (accepted) {
-        if (!staging) setSelection({ layer: "walls", id });
-        cancelPick();
-      }
+      const wall = {
+        id: crypto.randomUUID(), start: pick.start, end: endpoint, thicknessPx: pick.thicknessPx ?? 4,
+        uncertain: true, manualReview: true,
+      };
+      setPick({ ...pick, proposal: { base: geometry, wall } });
+      setDrawingGuide(undefined);
+      setDrawingPoint(null);
+      setProblem("");
       return;
     }
     if (pick.kind === "opening") {
       if (alignedChoices) return;
       const candidates = openingCandidates(pick, point, snapTolerance(event.currentTarget));
       if (!candidates.length) {
-        setProblem(pick.mode === "WALL_CUT" ? "Select a point on the carrier wall."
-          : pick.mode === "CORNER_GAP" && !pick.start ? "Select an attachment point on the perpendicular support."
-            : "Select a wall endpoint beside the gap.");
+        setProblem(pick.mode === "WALL_CUT" ? "Click on the wall where this edge of the opening should go."
+          : pick.mode === "CORNER_GAP" && !pick.start ? "Click the wall that turns the corner."
+            : "Click near the end of a wall beside the gap.");
         return;
       }
       if (!pick.start) {
@@ -669,12 +709,30 @@ export default function FloorPlanGeometryEditor({
     setProblem("");
   }
 
+  function addOpening(layer: OpeningLayer) {
+    if (pendingRepairs) return;
+    setShowRepairs(false);
+    begin({ kind: "opening", layer, mode: "ALIGNED_GAP", id: crypto.randomUUID() });
+  }
+
+  function confirmNewWall() {
+    if (pick?.kind !== "wall" || !pick.proposal || pick.proposal.base !== geometry) return;
+    const { wall } = pick.proposal;
+    const accepted = staging
+      ? stageRepair({ base: geometry, description: `Add wall from ${describePoint(wall.start)} to ${describePoint(wall.end)}`, addedWalls: [wall] })
+      : change({ ...geometry, walls: [...walls, wall] });
+    if (!accepted) return;
+    if (!staging) setSelection({ layer: "walls", id: wall.id });
+    cancelPick();
+  }
+
   function cancelPick() {
     resetNavigation.current?.();
     setPick(undefined);
     setJoin(undefined);
     setDrawingGuide(undefined);
     setDrawingPoint(null);
+    setProblem("");
   }
 
   function selectWall(event: MouseEvent<SVGElement>, wall: Wall) {
@@ -714,7 +772,7 @@ export default function FloorPlanGeometryEditor({
   }
 
   function restoreHistory(action?: () => void) {
-    if (!action) return;
+    if (!action || pendingRepairs) return;
     cancelPick();
     setReviewSelection(new Set());
     clearRepairs();
@@ -753,12 +811,15 @@ export default function FloorPlanGeometryEditor({
   }
 
   const reviewGroups = [
-    { label: "boundary", elements: [{ key: elementKey("buildingBoundary"), label: layerNames.buildingBoundary }] },
+    { label: "boundary", elements: [{
+      key: elementKey("buildingBoundary"), label: layerNames.buildingBoundary, pending: elementNeedsReview(buildingBoundary),
+    }] },
     ...layers.map((layer) => ({
       label: layer,
       elements: geometry[layer].map((item, index) => ({
         key: layer === "rooms" ? roomKeys.get(rooms[index])! : elementKey(layer, item.id),
         label: elementName(layer, index, item.id),
+        pending: elementNeedsReview(item),
       })),
     })),
   ];
@@ -769,15 +830,21 @@ export default function FloorPlanGeometryEditor({
     pick?.kind === "opening" ? options?.find(({ opening }) => endpointPairKey(opening) === pick.endpointPair) : undefined;
   const proposal = alignedChoices ? chosen && { ...chosen, base: geometry } :
     pick?.kind === "opening" && pick.proposal?.base === geometry ? pick.proposal : undefined;
-  const issue = dragPreview?.edit.issue ?? alignedChoices?.issue ?? problem;
-  const instruction = pick?.kind === "wall" ? `Select the wall's ${pick.start ? "end" : "start"} point.` :
+  const newWall = pick?.kind === "wall" && pick.proposal?.base === geometry ? pick.proposal.wall : undefined;
+  const staleWallProposal = pick?.kind === "wall" && !!pick.proposal && !newWall;
+  const issue = staleWallProposal ? "The draft changed. Cancel and choose the wall ends again."
+    : dragPreview?.edit.issue ?? alignedChoices?.issue ?? problem;
+  const instruction = pick?.kind === "wall" ? newWall
+    ? "The dashed green line shows the new wall. Check it against the drawing, then confirm."
+    : `Click where the wall should ${pick.start ? "end" : "start"}.` :
     pick?.kind === "opening" ? proposal
-      ? "Check the snapped edges and supporting walls, then confirm."
-      : alignedChoices ? options ? "Choose a valid endpoint pair to preview." : ""
-      : pick.mode === "WALL_CUT" ? pick.start ? "Choose the second edge on the same carrier wall."
-        : "Choose the first edge on the carrier wall."
-        : pick.mode === "CORNER_GAP" && !pick.start ? "Choose an attachment point on the perpendicular wall."
-          : `Choose the ${pick.start ? "facing" : "first"} aligned wall endpoint beside the gap.` :
+      ? "The dashed green line shows the opening. Check both ends, then confirm."
+      : alignedChoices ? options ? "Choose a pair of ends in Placement details to preview the opening." : ""
+      : pick.mode === "WALL_CUT" ? pick.start ? "Click the other edge of the opening on the same wall."
+        : "Click the first edge of the opening on the wall."
+        : pick.mode === "CORNER_GAP" ? pick.start
+          ? "Click the nearby wall end across the opening." : "Click the wall that turns the corner, where the opening should start."
+          : pick.start ? "Click near the wall end across the gap." : "Click near the wall end on one side of the gap." :
     pick?.kind === "join" ? join ? "Dashed green shows the joined wall. Confirm to apply." : "Click a compatible wall fragment to preview the join." :
     pick?.kind === "scale" ? `Select the ${pick.first ? "second" : "first"} calibration point.` :
     pick?.kind === "outline" ? "Click each vertex in order, then select Finish outline." :
@@ -786,6 +853,20 @@ export default function FloorPlanGeometryEditor({
   const coordinateLabel = (index: number) => surface ? `Vertex ${index + 1}` : index === 0 ? "Start" : "End";
   const radius = Math.max(source.width, source.height) / (175 * zoom);
   const guide = dragPreview?.guide ?? drawingGuide;
+  const pointHandles = points.map(([x, y], index) => (
+      <g key={index} pointerEvents={pick || panning ? "none" : undefined}>
+        <circle cx={x} cy={y} r={radius} fill="#083344" stroke="#67e8f9" strokeWidth="2"
+          vectorEffect="non-scaling-stroke" pointerEvents="none" />
+        <circle aria-label={selectedWall ? `Drag ${coordinateLabel(index).toLowerCase()} endpoint` : undefined}
+          cx={x} cy={y} r={radius} fill="transparent" stroke="transparent" strokeWidth="8"
+          vectorEffect="non-scaling-stroke" className={selectedWall ? "cursor-grab active:cursor-grabbing" : "cursor-crosshair"}
+          onPointerDown={selectedWall ? (event) => startWallDrag(event, selectedWall,
+            index === 0 ? "start" : "end") : undefined}
+          onClick={() => {
+            if (!selectedWall && !disabled && !pick && (!staging || selection.layer !== "rooms")) begin({ kind: "move", index });
+          }} />
+      </g>
+    ));
   const tools = expanded
     ? "flex min-w-0 max-w-full flex-nowrap items-center gap-2 overflow-x-auto overscroll-x-contain whitespace-nowrap [&>*]:shrink-0 lg:flex-wrap lg:overflow-visible"
     : "flex min-w-0 flex-wrap items-center gap-2";
@@ -793,6 +874,12 @@ export default function FloorPlanGeometryEditor({
   return (
     <dialog ref={workspace} open aria-label={expanded ? "Expanded geometry workspace" : undefined}
       onCancel={(event) => { event.preventDefault(); setExpanded(false); }}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !(pick || panning || drag.current)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        cancelGesture();
+      }}
       className={expanded ? "fixed inset-0 z-[100] m-0 h-dvh max-h-none w-full max-w-none overflow-hidden bg-slate-900 text-slate-100"
         : "static m-0 w-full max-w-none bg-transparent text-inherit"}>
     <section aria-label="Geometry editor" className={expanded
@@ -820,17 +907,20 @@ export default function FloorPlanGeometryEditor({
       </div>
       <div className={tools} aria-label="Plan tools">
         <BmsButton type="button" size="sm" variant="secondary" aria-pressed={!panning && !pick}
-          disabled={disabled} onClick={() => { setPanning(false); cancelPick(); setProblem(""); }}>Select / drag</BmsButton>
+          disabled={disabled} onClick={cancelGesture}>Select / drag</BmsButton>
         <BmsButton type="button" size="sm" variant="secondary" aria-pressed={panning}
           disabled={!verified} onClick={() => {
+            if (drag.current) return;
             resetNavigation.current?.();
+            setDrawingPoint(null);
+            setDrawingGuide(undefined);
             setPanning((value) => !value);
           }}>Pan</BmsButton>
-        <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || zoom <= 1}
+        <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || !!dragPreview || zoom <= 1}
           onClick={() => setPlanView((view) => ({ ...view, zoom: Math.max(1, view.zoom / 1.5) }))}>Zoom out</BmsButton>
-        <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || zoom >= MAX_PLAN_ZOOM}
+        <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || !!dragPreview || zoom >= MAX_PLAN_ZOOM}
           onClick={() => setPlanView((view) => ({ ...view, zoom: Math.min(MAX_PLAN_ZOOM, view.zoom * 1.5) }))}>Zoom in</BmsButton>
-        <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || fitted}
+        <BmsButton type="button" size="sm" variant="secondary" disabled={!verified || !!dragPreview || fitted}
           onClick={() => setPlanView(FITTED_PLAN_VIEW)}>Fit to screen</BmsButton>
         <label className="flex items-center gap-2 text-xs text-slate-200">
           Image opacity
@@ -841,9 +931,9 @@ export default function FloorPlanGeometryEditor({
           <input type="checkbox" checked={snapping} disabled={disabled}
             onChange={(event) => { setSnapping(event.target.checked); setDrawingGuide(undefined); }} /> Snapping
         </label>
-        <BmsButton type="button" size="sm" variant="secondary" disabled={disabled || !!dragPreview || !undo}
+        <BmsButton type="button" size="sm" variant="secondary" disabled={disabled || !!dragPreview || pendingRepairs || !undo}
           onClick={() => restoreHistory(undo)}>Undo</BmsButton>
-        <BmsButton type="button" size="sm" variant="secondary" disabled={disabled || !!dragPreview || !redo}
+        <BmsButton type="button" size="sm" variant="secondary" disabled={disabled || !!dragPreview || pendingRepairs || !redo}
           onClick={() => restoreHistory(redo)}>Redo</BmsButton>
       </div>
       <div className={expanded ? "max-h-[32dvh] space-y-2 overflow-y-auto overscroll-contain" : "space-y-2"}>
@@ -857,24 +947,28 @@ export default function FloorPlanGeometryEditor({
             </BmsButton>
             <BmsButton type="button" size="sm" variant="secondary" disabled={staging || !!pick || rooms.length >= 500}
               onClick={() => begin({ kind: "outline", layer: "rooms", points: [] })}>Add room</BmsButton>
-            <BmsButton type="button" size="sm" variant="secondary" disabled={staging || !walls.length || doors.length >= 1000 || !!pick}
-              onClick={() => begin({ kind: "opening", layer: "doors", mode: "ALIGNED_GAP", id: crypto.randomUUID() })}>Add door</BmsButton>
-            <BmsButton type="button" size="sm" variant="secondary" disabled={staging || !walls.length || windows.length >= 1000 || !!pick}
-              onClick={() => begin({ kind: "opening", layer: "windows", mode: "ALIGNED_GAP", id: crypto.randomUUID() })}>Add window</BmsButton>
+            <BmsButton type="button" size="sm" variant="secondary" disabled={pendingRepairs || !walls.length || doors.length >= 1000 || !!pick}
+              onClick={() => addOpening("doors")}>Add door</BmsButton>
+            <BmsButton type="button" size="sm" variant="secondary" disabled={pendingRepairs || !walls.length || windows.length >= 1000 || !!pick}
+              onClick={() => addOpening("windows")}>Add window</BmsButton>
             <BmsButton type="button" size="sm" variant="secondary" disabled={staging || !!pick}
               onClick={() => { setCalibration(undefined); begin({ kind: "scale" }); }}>Pick calibration points</BmsButton>
             </div>
-            {staging && pick?.kind === "wall" && <label className={labelClass}>New wall thickness (px)
-              <input className={fieldClass} type="number" min={1} max={200} step="any"
-                value={pick.thicknessPx === undefined ? 4 : Number.isFinite(pick.thicknessPx) ? pick.thicknessPx : ""}
-                onChange={(event) => setPick({ ...pick, thicknessPx: event.target.valueAsNumber })} />
-            </label>}
+            {staging && pick?.kind === "wall" && <details className="text-sm text-slate-200">
+              <summary className="cursor-pointer">Wall details</summary>
+              <label className={labelClass}>New wall thickness (px)
+                <input className={fieldClass} type="number" min={1} max={200} step="any"
+                  disabled={!!pick.proposal}
+                  value={pick.thicknessPx === undefined ? 4 : Number.isFinite(pick.thicknessPx) ? pick.thicknessPx : ""}
+                  onChange={(event) => setPick({ ...pick, thicknessPx: event.target.valueAsNumber })} />
+              </label>
+            </details>}
+            {newWall && <BmsButton type="button" size="sm" disabled={panning} onClick={confirmNewWall}>
+              {staging ? "Confirm and stage wall" : "Confirm wall"}
+            </BmsButton>}
             {pick?.kind === "outline" && <BmsButton type="button" size="sm" disabled={pick.points.length < 3}
               onClick={() => finishOutline(pick)}>Finish outline</BmsButton>}
-            {pick && <BmsButton type="button" size="sm" variant="secondary" onClick={() => {
-              cancelPick();
-              setProblem("");
-            }}>Cancel point selection</BmsButton>}
+            {pick && <BmsButton type="button" size="sm" variant="secondary" onClick={cancelGesture}>Cancel tool</BmsButton>}
             {join && <BmsButton type="button" size="sm" disabled={panning} onClick={applyJoin}>Confirm join</BmsButton>}
             {wallProposal && <BmsButton type="button" size="sm" disabled={panning}
               onClick={() => { if (change(wallProposal.next)) cancelPick(); }}>Confirm wall move</BmsButton>}
@@ -892,17 +986,21 @@ export default function FloorPlanGeometryEditor({
                   cancelPick();
                 }
               }}>{pick.removeWallId ? "Confirm reassignment and wall removal" :
-                pick.reassign ? "Confirm opening reassignment" : "Confirm opening placement"}</BmsButton>}
+                pick.reassign ? "Confirm opening reassignment" : pick.layer === "doors" ? "Confirm door" : "Confirm window"}</BmsButton>}
           </fieldset>
           {(panning || instruction || guide) && <p role="status" className="text-cyan-200">
             {panning ? "Drag the plan to pan. Select Pan again to resume editing." :
               guide ? `${guide.label} snap${instruction ? ` · ${instruction}` : ""}` : instruction}
           </p>}
-        {proposal && <p className="break-words text-sm text-emerald-200">
-          {placementLabels[proposal.opening.placementMode!]} · {proposal.opening.wallRefs.join(" + ")}
-          {pick?.kind === "opening" && pick.removeWallId && ` · Remove ${pick.removeWallId}`}
-        </p>}
-        {pick?.kind === "opening" && <fieldset disabled={disabled} className="grid min-w-0 grid-cols-2 gap-2 lg:grid-cols-4">
+        {pendingRepairs && <div className="flex flex-wrap items-center gap-2 text-sm text-amber-200">
+          <p>Apply or discard the staged repairs before adding an opening, using Undo, or leaving the editor.</p>
+          <BmsButton type="button" size="sm" variant="secondary" onClick={() => {
+            setDrawerOpen(true);
+            setPropertiesCollapsed(false);
+            repairPanel.current?.scrollIntoView({ block: "nearest" });
+          }}>Show staged repairs</BmsButton>
+        </div>}
+        {pick?.kind === "opening" && <fieldset disabled={disabled} className="min-w-0 space-y-2">
           <label className={labelClass}>Placement mode
             <select className={fieldClass} value={pick.mode} onChange={(event) => {
               setDrawingPoint(null);
@@ -913,48 +1011,57 @@ export default function FloorPlanGeometryEditor({
               {openingPlacementModes.map((mode) => <option key={mode} value={mode}>{placementLabels[mode]}</option>)}
             </select>
           </label>
-          {[pick.mode === "WALL_CUT" ? "Carrier wall" : pick.mode === "CORNER_GAP" ? "Perpendicular wall" : "First wall",
-            ...(pick.mode === "WALL_CUT" ? [] : [pick.mode === "CORNER_GAP" ? "Aligned wall" : "Second wall"])].map((label, index) =>
-            <label key={label} className={labelClass}>{label}
-              <select className={fieldClass} value={(index === 0 ? pick.startWall : pick.endWall) ?? ""}
-                onChange={(event) => {
-                  const id = event.target.value || undefined;
+          <details className="text-sm text-slate-200">
+            <summary className="cursor-pointer">Placement details</summary>
+            <div className="mt-2 grid min-w-0 gap-2 sm:grid-cols-2">
+              {proposal && <p className="break-words">
+                Supporting walls {proposal.opening.wallRefs.join(" + ")}
+                {pick.removeWallId && ` · Remove ${pick.removeWallId}`}
+              </p>}
+              {[pick.mode === "WALL_CUT" ? "Carrier wall" : pick.mode === "CORNER_GAP" ? "Perpendicular wall" : "First wall",
+                ...(pick.mode === "WALL_CUT" ? [] : [pick.mode === "CORNER_GAP" ? "Aligned wall" : "Second wall"])].map((label, index) =>
+                <label key={label} className={labelClass}>{label}
+                  <select className={fieldClass} value={(index === 0 ? pick.startWall : pick.endWall) ?? ""}
+                    onChange={(event) => {
+                      const id = event.target.value || undefined;
+                      setProblem("");
+                      setDrawingPoint(null);
+                      setPick({ ...pick, proposal: undefined, endpointPair: undefined,
+                        ...(index === 0 ? { startWall: id, start: undefined } : { endWall: id }) });
+                    }}>
+                    <option value="">Pick on plan</option>
+                    {openingGeometry.walls.map((wall, wallIndex) => wall.id !== pick.removeWallId &&
+                      <option key={wall.id} value={wall.id}>{elementName("walls", wallIndex, wall.id)}</option>)}
+                  </select>
+                </label>)}
+              {options && options.length > 1 && <label className={labelClass}>Endpoint pair
+                <select className={fieldClass} value={pick.endpointPair ?? ""} onChange={(event) =>
+                  setPick({ ...pick, endpointPair: event.target.value || undefined })}>
+                  <option value="">Choose endpoints</option>
+                  {options.map(({ opening }) => {
+                    const key = endpointPairKey(opening);
+                    return <option key={key} value={key}>({opening.start.join(", ")}) → ({opening.end.join(", ")})</option>;
+                  })}
+                </select>
+              </label>}
+              {pick.mode === "ALIGNED_GAP" && pick.startWall && pick.endWall && <BmsButton type="button" size="sm" variant="secondary"
+                onClick={() => begin({ ...pick, manualEndpoints: !pick.manualEndpoints, start: undefined, proposal: undefined, endpointPair: undefined })}>
+                {pick.manualEndpoints ? "Use selected wall endpoints" : "Pick endpoints on plan"}
+              </BmsButton>}
+              {pick.reassign && selectedOpening && <label className={labelClass}>Remove old supporting wall
+                <select className={fieldClass} value={pick.removeWallId ?? ""} onChange={(event) => {
                   setProblem("");
                   setDrawingPoint(null);
-                  setPick({ ...pick, proposal: undefined, endpointPair: undefined,
-                    ...(index === 0 ? { startWall: id, start: undefined } : { endWall: id }) });
+                  setPick({ ...pick, removeWallId: event.target.value || undefined, start: undefined,
+                    startWall: undefined, endWall: undefined, proposal: undefined, endpointPair: undefined });
                 }}>
-                <option value="">Pick on plan</option>
-                {openingGeometry.walls.map((wall, wallIndex) => wall.id !== pick.removeWallId &&
-                  <option key={wall.id} value={wall.id}>{elementName("walls", wallIndex, wall.id)}</option>)}
-              </select>
-            </label>)}
-          {options && options.length > 1 && <label className={labelClass}>Endpoint pair
-            <select className={fieldClass} value={pick.endpointPair ?? ""} onChange={(event) =>
-              setPick({ ...pick, endpointPair: event.target.value || undefined })}>
-              <option value="">Choose endpoints</option>
-              {options.map(({ opening }) => {
-                const key = endpointPairKey(opening);
-                return <option key={key} value={key}>({opening.start.join(", ")}) → ({opening.end.join(", ")})</option>;
-              })}
-            </select>
-          </label>}
-          {pick.mode === "ALIGNED_GAP" && pick.startWall && pick.endWall && <BmsButton type="button" size="sm" variant="secondary"
-            onClick={() => begin({ ...pick, manualEndpoints: !pick.manualEndpoints, start: undefined, proposal: undefined, endpointPair: undefined })}>
-            {pick.manualEndpoints ? "Use selected wall endpoints" : "Pick endpoints on plan"}
-          </BmsButton>}
-          {pick.reassign && selectedOpening && <label className={labelClass}>Remove old supporting wall
-            <select className={fieldClass} value={pick.removeWallId ?? ""} onChange={(event) => {
-              setProblem("");
-              setDrawingPoint(null);
-              setPick({ ...pick, removeWallId: event.target.value || undefined, start: undefined,
-                startWall: undefined, endWall: undefined, proposal: undefined, endpointPair: undefined });
-            }}>
-              <option value="">Keep existing walls</option>
-              {selectedOpening.wallRefs.filter((id) => walls.some((wall) => wall.id === id) && !mountedWallIds.includes(id)).map((id) =>
-                <option key={id} value={id}>{elementName("walls", walls.findIndex((wall) => wall.id === id), id)}</option>)}
-            </select>
-          </label>}
+                  <option value="">Keep existing walls</option>
+                  {selectedOpening.wallRefs.filter((id) => walls.some((wall) => wall.id === id) && !mountedWallIds.includes(id)).map((id) =>
+                    <option key={id} value={id}>{elementName("walls", walls.findIndex((wall) => wall.id === id), id)}</option>)}
+                </select>
+              </label>}
+            </div>
+          </details>
         </fieldset>}
         {issue && <p role="alert" className="break-words text-sm text-amber-200">{issue}</p>}
         {feedback}
@@ -983,7 +1090,11 @@ export default function FloorPlanGeometryEditor({
               onClick={place}
               onPointerMove={trackPointer}
               onPointerUp={(event) => endWallDrag(event, true)}
-              onPointerCancel={(event) => endWallDrag(event, false)}
+              onPointerCancel={(event) => {
+                endWallDrag(event, false);
+                setDrawingGuide(undefined);
+                setDrawingPoint(null);
+              }}
               onLostPointerCapture={(event) => endWallDrag(event, false)}
               onPointerLeave={() => { setDrawingGuide(undefined); setDrawingPoint(null); }}
             >
@@ -1000,21 +1111,23 @@ export default function FloorPlanGeometryEditor({
                 <polygon key={roomKeys.get(room)} points={pointList(room.polygon)} fill="#38bdf819"
                   {...shapeProps("rooms", room, roomKeys.get(room))} />
               ))}
+              {!selectedWall && pointHandles}
               {walls.map((wall, index) => {
                 const preview = dragPreview?.wall ?? wallProposal?.wall;
                 const rendered = preview?.id === wall.id ? preview : wall;
                 const line = pointList([rendered.start, rendered.end]);
                 const pendingRemoval = proposal && pick?.kind === "opening" && pick.removeWallId === wall.id;
                 const interactive = !panning && (!pick || pick.kind === "join");
-                return <g key={wall.id}>
-                  <polyline points={line} fill="none" stroke="#1e40af55" strokeWidth={wall.thicknessPx} pointerEvents="none" />
+                return <g key={wall.id}
+                  onClick={interactive ? (event) => selectWall(event, wall) : undefined}
+                  onPointerDown={interactive ? (event) => startWallDrag(event, wall, "wall") : undefined}>
+                  <polyline points={line} fill="none" stroke="#1e40af55" strokeWidth={wall.thicknessPx}
+                    pointerEvents={interactive ? "stroke" : "none"} />
                   <polyline points={line} fill="none" {...shapeProps("walls", wall)} pointerEvents="none"
                     {...(pendingRemoval && { "aria-label": `Wall to remove: ${wall.id}`, stroke: "#fb7185", strokeDasharray: "4 3" })} />
                   {interactive && <polyline aria-label={elementName("walls", index, wall.id)}
-                    points={line} fill="none" stroke="transparent" strokeWidth={16} vectorEffect="non-scaling-stroke"
-                    className={pick?.kind === "join" ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing"}
-                    onClick={(event) => selectWall(event, wall)}
-                    onPointerDown={(event) => startWallDrag(event, wall, "wall")} />}
+                    points={line} fill="none" stroke="transparent" strokeWidth={16} vectorEffect="non-scaling-stroke" pointerEvents="stroke"
+                    className={pick?.kind === "join" ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing"} />}
                 </g>;
               })}
               {(["doors", "windows"] as const).map((layer) => geometry[layer].map((opening, index) => {
@@ -1023,7 +1136,7 @@ export default function FloorPlanGeometryEditor({
                 return <g key={opening.id}>
                   <polyline points={line} fill="none" {...shapeProps(layer, opening)} pointerEvents="none" />
                   {!pick && !panning && <polyline points={line} fill="none" stroke="transparent"
-                    aria-label={elementName(layer, index, opening.id)} strokeWidth={14} vectorEffect="non-scaling-stroke"
+                    aria-label={elementName(layer, index, opening.id)} strokeWidth={14} vectorEffect="non-scaling-stroke" pointerEvents="stroke"
                     className="cursor-pointer" onClick={() => select({ layer, id: opening.id })} />}
                 </g>;
               }))}
@@ -1056,31 +1169,25 @@ export default function FloorPlanGeometryEditor({
                       fill="none" stroke="#4ade80" strokeWidth={5} strokeDasharray="5 3" vectorEffect="non-scaling-stroke" />
                   </g>))}
               </g>
-              {!dragPreview && disconnected.map(([x, y], index) => (
-                <circle key={index} cx={x} cy={y} r={radius * 0.7} fill="#fb923c" pointerEvents="none">
-                  <title>Disconnected wall endpoint</title>
-                </circle>
-              ))}
+              {!pick && !dragPreview && issues.filter(({ type }) => type === "missing").map(({ id, endpoints }) => {
+                const ends = endpoints?.flatMap(({ wallId, edge }) => {
+                  const wall = walls.find((item) => item.id === wallId);
+                  return wall ? [wall[edge]] : [];
+                });
+                return ends?.length === 2 && <polyline key={id} aria-label="Possible missing wall section" points={pointList(ends)}
+                  fill="none" stroke="#fb923c" strokeWidth="4" strokeDasharray="5 4"
+                  vectorEffect="non-scaling-stroke" pointerEvents="none" />;
+              })}
               {reviewSelection.has(activeKey) && points.length > 1 && (
                 <polyline aria-label="Editing target outline" points={pointList(surface ? [...points, points[0]] : points)}
                   fill="none" stroke="#22d3ee" strokeWidth="3" vectorEffect="non-scaling-stroke" pointerEvents="none" />
               )}
-              {points.map(([x, y], index) => (
-                <g key={index} className={pick || panning ? "pointer-events-none" : undefined}>
-                  <circle cx={x} cy={y} r={radius} fill="#083344" stroke="#67e8f9" strokeWidth="2"
-                    vectorEffect="non-scaling-stroke" pointerEvents="none" />
-                  <circle aria-label={selectedWall ? `Drag ${coordinateLabel(index).toLowerCase()} endpoint` : undefined}
-                    cx={x} cy={y} r={radius} fill="transparent" stroke="transparent" strokeWidth="14"
-                    vectorEffect="non-scaling-stroke" className={selectedWall ? "cursor-grab active:cursor-grabbing" : "cursor-crosshair"}
-                    onPointerDown={selectedWall ? (event) => startWallDrag(event, selectedWall,
-                      index === 0 ? "start" : "end") : undefined}
-                    onClick={() => {
-                      if (!selectedWall && !disabled && !pick && (!staging || selection.layer !== "rooms")) begin({ kind: "move", index });
-                    }} />
-                </g>
-              ))}
+              {selectedWall && pointHandles}
               {join && <polyline aria-label="Joined wall preview" points={pointList([join.merged.start, join.merged.end])}
                 fill="none" stroke="#4ade80" strokeWidth={6} strokeDasharray="8 4" vectorEffect="non-scaling-stroke" pointerEvents="none" />}
+              {newWall && <polyline aria-label="Proposed wall" points={pointList([newWall.start, newWall.end])}
+                fill="none" stroke="#4ade80" strokeWidth="5" strokeDasharray="6 4"
+                vectorEffect="non-scaling-stroke" pointerEvents="none" />}
               {pendingPoint && drawingPoint && !proposal && (pick?.kind === "wall" || pick?.kind === "opening") &&
                 <polyline points={pointList([pendingPoint, guide?.point ?? drawingPoint])} fill="none" stroke="#f472b6"
                   strokeWidth={3} strokeDasharray="5 3" vectorEffect="non-scaling-stroke" pointerEvents="none" />}
@@ -1116,12 +1223,12 @@ export default function FloorPlanGeometryEditor({
               onChange={(event) => setPropertiesWidth(event.target.valueAsNumber)} />
           </label>}
       {!manual && <BmsButton type="button" size="sm" variant="secondary" aria-expanded={showRepairs}
-        disabled={!verified || !!pick || !!dragPreview} onClick={() => {
+        disabled={!verified || !!pick || !!dragPreview || showRepairs && pendingRepairs} onClick={() => {
           if (!showRepairs && !selectedWall && !selectedOpening) focusIssue(activeIssue);
           setConfirmation(undefined);
           setShowRepairs((value) => !value);
-        }}>Repair Geometry</BmsButton>}
-      {showRepairs && verified && <section aria-label="Geometry repairs"
+        }}>{showRepairs ? "Leave repair mode" : "Repair geometry"}</BmsButton>}
+      {showRepairs && (verified || pendingRepairs) && <section ref={repairPanel} aria-label="Geometry repairs"
         className="space-y-2 rounded-lg border border-white/15 bg-slate-950 p-3 text-sm text-slate-200">
         <p role="status">{issues.length} unresolved {issues.length === 1 ? "issue" : "issues"} · {safeIssues.length} safe {safeIssues.length === 1 ? "repair" : "repairs"}</p>
         {activeIssue && <div className="flex flex-wrap items-center gap-2">
@@ -1131,15 +1238,19 @@ export default function FloorPlanGeometryEditor({
             onClick={() => focusIssue(issues[issueIndex + 1])}>Next issue</BmsButton>
         </div>}
         {!!issues.length && <ul aria-label="Detected geometry issues" className="max-h-36 space-y-1 overflow-auto">
-          {issues.map((issue) => <li key={issue.id} className="flex flex-wrap items-center gap-2">
-            <button type="button" disabled={!!pick || !!dragPreview} aria-current={activeIssue?.id === issue.id ? "true" : undefined}
-              className="text-left text-cyan-200 underline" onClick={() => focusIssue(issue)}>{issue.message}</button>
-            {issue.repair ? <label className="inline-flex items-center gap-1">
-              <input type="checkbox" aria-label={`Select repair: ${issue.message}`}
-                checked={selectedIds?.has(issue.id) ?? false} disabled={!canApplyRepair || stagedIsStale}
-                onChange={(event) => toggleRepair(issue.id, event.target.checked)} /> Select repair
-            </label> : <span>Manual review required.</span>}
-          </li>)}
+          {issues.map((issue) => {
+            const guidance = geometryIssueGuidance(issue);
+            return <li key={issue.id} className="flex flex-wrap items-center gap-2">
+              <button type="button" disabled={!!pick || !!dragPreview} aria-current={activeIssue?.id === issue.id ? "true" : undefined}
+                className="text-left text-cyan-200 underline" onClick={() => focusIssue(issue)}>{issue.message}</button>
+              {issue.repair ? <label className="inline-flex items-center gap-1">
+                <input type="checkbox" aria-label={`Select repair: ${issue.message}`}
+                  checked={selectedIds?.has(issue.id) ?? false} disabled={!canApplyRepair || stagedIsStale}
+                  onChange={(event) => toggleRepair(issue.id, event.target.checked)} /> Select repair
+              </label> : <span>Check against the drawing.</span>}
+              {activeIssue?.id === issue.id && guidance && <p className="w-full text-slate-300">{guidance}</p>}
+            </li>;
+          })}
         </ul>}
         {selectedWall && staging && (!mountedWallIds.includes(selectedWall.id) ?
           <fieldset disabled={!canApplyRepair || stagedIsStale}>
@@ -1155,7 +1266,7 @@ export default function FloorPlanGeometryEditor({
         {!!stagedRepairs.length && <ul aria-label="Staged corrections" className="max-h-36 space-y-1 overflow-auto">
           {stagedRepairs.map((repair, index) => <li key={index} className="flex flex-wrap items-center gap-2">
             {repair.description}
-            <button type="button" disabled={!canApplyRepair} className="text-rose-200 underline"
+            <button type="button" disabled={!!pick || !!dragPreview} className="text-rose-200 underline"
               aria-label={`Unstage ${repair.description}`} onClick={() => {
                 setConfirmation(undefined);
                 setStagedRepairs((current) => current.filter((_, position) => index !== position));
@@ -1168,22 +1279,19 @@ export default function FloorPlanGeometryEditor({
         {confirmation ? <div role="group" aria-label="Confirm repair batch" className="flex flex-wrap items-center gap-2">
           <span>Apply {confirmation.issues.length + confirmation.staged.length} selected corrections in one undo step?</span>
           <BmsButton type="button" size="sm" disabled={!canApplyRepair || stagedIsStale || !!batchPreview?.error}
-            onClick={applyRepairs}>Confirm batch</BmsButton>
+            onClick={applyRepairs}>Apply reviewed repairs</BmsButton>
           <BmsButton type="button" size="sm" variant="secondary" onClick={() => setConfirmation(undefined)}>Cancel confirmation</BmsButton>
         </div> : <div className="flex flex-wrap gap-2">
           <BmsButton type="button" size="sm" variant="secondary"
             disabled={!canApplyRepair || stagedIsStale || !hasBatch || !!batchPreview?.error}
-            onClick={() => reviewRepairs(selectedRepairs)}>Apply Selected Repairs</BmsButton>
+            onClick={() => reviewRepairs(selectedRepairs)}>Review staged repairs</BmsButton>
           {!!safeIssues.length && <BmsButton type="button" size="sm" disabled={!canApplyRepair || stagedIsStale}
-            onClick={() => reviewRepairs(safeIssues)}>Apply All Safe Repairs</BmsButton>}
+            onClick={() => reviewRepairs(safeIssues)}>Review all safe repairs</BmsButton>}
           {(stagedIsStale || hasBatch) && <BmsButton type="button" size="sm" variant="secondary"
-            disabled={!canApplyRepair} onClick={clearRepairs}>Discard staged selection</BmsButton>}
+            disabled={!!pick || !!dragPreview} onClick={clearRepairs}>Discard staged repairs</BmsButton>}
         </div>}
       </section>}
         <fieldset disabled={disabled} className="min-w-0 space-y-3 text-sm disabled:opacity-60">
-          {disconnected.length > 0 && <p className="text-xs text-orange-200">
-            {disconnected.length} disconnected wall {disconnected.length === 1 ? "endpoint" : "endpoints"} shown in orange.
-          </p>}
           <label className={labelClass}>
             Editing target
             <select className={fieldClass} value={activeKey} disabled={!!pick}
@@ -1256,32 +1364,36 @@ export default function FloorPlanGeometryEditor({
             </div>
           )}
           <p className="text-slate-300">{scale.calibrated ? `Scale ${scale.metersPerPixel?.toPrecision(6)} m/px` : "Scale uncalibrated."}</p>
-          <div className="max-h-44 space-y-1 overflow-y-auto" aria-label="Element points">
-            {points.map(([x, y], index) => (
-              <div key={index} className="flex flex-wrap items-center gap-1.5">
-                <span className="min-w-24 text-slate-300">{coordinateLabel(index)} ({x.toFixed(1)}, {y.toFixed(1)})</span>
-                <button type="button" disabled={!!pick || staging && selection.layer === "rooms"}
-                  className="text-cyan-200 underline disabled:opacity-50"
-                  aria-label={`Move ${coordinateLabel(index)}`} onClick={() => begin({ kind: "move", index })}>Move</button>
-                {surface && (
-                  <>
-                    <button type="button" disabled={!!pick || points.length >= 1000 || staging && selection.layer === "rooms"}
-                      className="text-cyan-200 underline disabled:opacity-50"
-                      aria-label={`Insert after ${coordinateLabel(index)}`} onClick={() => begin({ kind: "insert", index })}>Insert after</button>
-                    <button type="button" disabled={!!pick || points.length <= 3 || staging && selection.layer === "rooms"}
-                      className="text-rose-200 underline disabled:opacity-50"
-                      aria-label={`Remove ${coordinateLabel(index)}`}
-                      onClick={() => editPolygon(points.filter((_, position) => position !== index))}>Remove</button>
-                  </>
-                )}
-              </div>
-            ))}
-          </div>
-          {!manual && !staging && <FloorPlanModelReviewPanel geometry={geometry} selected={selected} activeName={activeName}
+          <details className="space-y-2">
+            <summary className="cursor-pointer text-slate-200">Point coordinates</summary>
+            <div className="max-h-44 space-y-1 overflow-y-auto" aria-label="Element points">
+              {points.map(([x, y], index) => (
+                <div key={index} className="flex flex-wrap items-center gap-1.5">
+                  <span className="min-w-24 text-slate-300">{coordinateLabel(index)} ({x.toFixed(1)}, {y.toFixed(1)})</span>
+                  <button type="button" disabled={!!pick || staging && selection.layer === "rooms"}
+                    className="text-cyan-200 underline disabled:opacity-50"
+                    aria-label={`Move ${coordinateLabel(index)}`} onClick={() => begin({ kind: "move", index })}>Move</button>
+                  {surface && (
+                    <>
+                      <button type="button" disabled={!!pick || points.length >= 1000 || staging && selection.layer === "rooms"}
+                        className="text-cyan-200 underline disabled:opacity-50"
+                        aria-label={`Insert after ${coordinateLabel(index)}`} onClick={() => begin({ kind: "insert", index })}>Insert after</button>
+                      <button type="button" disabled={!!pick || points.length <= 3 || staging && selection.layer === "rooms"}
+                        className="text-rose-200 underline disabled:opacity-50"
+                        aria-label={`Remove ${coordinateLabel(index)}`}
+                        onClick={() => editPolygon(points.filter((_, position) => position !== index))}>Remove</button>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+          </details>
+          {!manual && !pendingRepairs && <FloorPlanModelReviewPanel geometry={geometry} selected={selected} activeName={activeName}
             onConfirmElement={() => confirmElements(new Set([activeKey]))}
-            onChange={onChange} picking={!!pick} groups={reviewGroups} selection={reviewSelection}
-            onSelect={setReviewSelection} onConfirmSelection={() => {
-              confirmElements(reviewSelection);
+            buildingReview={buildingReview} onChange={onChange} picking={!!pick}
+            groups={reviewGroups} selection={reviewSelection}
+            onSelect={setReviewSelection} onConfirmSelection={(keys) => {
+              confirmElements(keys);
               setReviewSelection(new Set());
             }} />}
         </fieldset>
