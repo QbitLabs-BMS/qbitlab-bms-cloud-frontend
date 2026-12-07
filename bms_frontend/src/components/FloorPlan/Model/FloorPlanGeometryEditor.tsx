@@ -2,10 +2,11 @@ import { useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSPro
 
 import { BmsButton } from "@/components/UI";
 import {
-  alignedOpeningOptions, calibrateScale, elementNeedsReview, geometryEditIssue, isSimpleSourcePolygon,
-  joinGeometryWalls, moveGeometryWall, openingAnchors, openingPlacementModes, proposeGeometryOpening,
-  reopenGeometryReview, snapWallPoint, sourceDistance,
-  type BuildingScene, type GeometryDocument, type OpeningLayer, type OpeningPlacementMode, type SnapGuide, type SourcePoint,
+  alignedOpeningOptions, automaticOpeningOptions, calibrateScale, elementNeedsReview, geometryEditIssue,
+  hasOpeningClickSupport, isSimpleSourcePolygon, joinGeometryWalls, moveGeometryWall, openingAnchors,
+  openingPlacementModes, proposeGeometryOpening, reopenGeometryReview, snapWallPoint, sourceDistance,
+  type BuildingScene, type GeometryDocument, type OpeningClick, type OpeningLayer, type OpeningPlacementMode,
+  type SnapGuide, type SourcePoint,
 } from "./geometry";
 import {
   applyGeometryRepairs, diagnoseGeometry, mountedWallEditIssue, previewGeometryRepairs, stageEndpoint, wallEdges,
@@ -25,7 +26,9 @@ type OpeningProposal = { base: GeometryDocument; next: GeometryDocument; opening
 type OpeningPick = {
   kind: "opening";
   layer: OpeningLayer;
-  mode: OpeningPlacementMode;
+  mode: OpeningPlacementMode | "automatic";
+  firstClick?: OpeningClick & { base: GeometryDocument };
+  automaticOptions?: { base: GeometryDocument; proposals: Omit<OpeningProposal, "base">[]; selected: number };
   start?: ReturnType<typeof openingAnchors>;
   id: string;
   reassign?: boolean;
@@ -96,6 +99,16 @@ export function geometryIssueGuidance(issue: RepairIssue) {
   if (issue.type === "boundary" && issue.severity === "error") return "Trace the outside of the building on the drawing. Keep the outline inside the image and avoid crossing lines.";
   if (issue.repair) return "Compare the proposed change with the source drawing before applying it.";
   if (issue.severity === "error") return "Check this part of the drawing, or undo the change that caused the error.";
+}
+
+function openingRejection(issue: string, openingId: string) {
+  const detail = issue.replace(`${openingId}: `, "").replace(`Opening ${openingId}`, "This opening");
+  if (/obstructed|would block/i.test(issue)) return `${detail} Check the blocking wall against the drawing and correct it if needed.`;
+  if (/overlaps/i.test(issue)) return `${detail} Reassign the existing opening or choose a clear span.`;
+  if (/corner gap requires/i.test(issue)) return `${detail} Choose the end of the wall that continues the gap and the point directly across on the wall that turns the corner.`;
+  if (/aligned gap requires/i.test(issue)) return `${detail} Choose facing wall ends that run in the same direction.`;
+  if (/span of at least/i.test(issue)) return `${detail} Click farther apart.`;
+  return detail;
 }
 
 function EndpointRepairFields({ wall, walls, initialEdge, source, onStage }: {
@@ -459,8 +472,9 @@ export default function FloorPlanGeometryEditor({
     const gesture = drag.current;
     if (!gesture) {
       if (pick?.kind === "wall" && !pick.proposal) setDrawingPoint(point);
-      if (pick?.kind === "opening" && !alignedChoices) setDrawingPoint(point
-        ? openingCandidates(pick, point, tolerance)[0]?.point ?? null : null);
+      if (pick?.kind === "opening" && pick.mode !== "automatic" && !alignedChoices) {
+        setDrawingPoint(point ? openingCandidates(pick, point, tolerance)[0]?.point ?? null : null);
+      }
       setDrawingGuide(point && pick?.kind === "wall" && !pick.proposal && snapping
         ? snapWallPoint(walls, point, tolerance, pick.start) : undefined);
       return;
@@ -574,8 +588,37 @@ export default function FloorPlanGeometryEditor({
     }
   }
 
+  function placeAutomaticOpening(operation: OpeningPick, event: MouseEvent<SVGSVGElement>) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    // Match the overlay's viewBox, including its independent horizontal and vertical scales.
+    const scale = [rect.width / source.width, rect.height / source.height] as const;
+    const x = (event.clientX - rect.left) / scale[0];
+    const y = (event.clientY - rect.top) / scale[1];
+    if (x < 0 || x > source.width || y < 0 || y > source.height) return;
+    const click: OpeningClick = { point: [x, y], scale };
+    if (operation.firstClick?.base !== geometry) {
+      if (!hasOpeningClickSupport(walls, click)) {
+        setProblem("There is no modeled wall at the first edge. Click the wall or its end where the opening should attach. If the wall is missing, add it first.");
+        return;
+      }
+      setPick({ ...operation, firstClick: { ...click, base: geometry }, automaticOptions: undefined });
+      setProblem("");
+      return;
+    }
+    const placed = automaticOpeningOptions(geometry, operation.layer, operation.firstClick, click, operation.id);
+    setProblem(placed.issue ? openingRejection(placed.issue, operation.id) : "");
+    setPick({
+      ...operation, automaticOptions: placed.options && { base: geometry, selected: 0, proposals: placed.options },
+    });
+  }
+
   function place(event: MouseEvent<SVGSVGElement>) {
     if (!pick || disabled || panning || pick.kind === "join") return;
+    if (pick.kind === "opening" && pick.mode === "automatic") {
+      placeAutomaticOpening(pick, event);
+      return;
+    }
     const point = sourcePoint(event);
     if (!point) return;
     if (pick.kind === "outline") {
@@ -622,7 +665,7 @@ export default function FloorPlanGeometryEditor({
       return;
     }
     if (pick.kind === "opening") {
-      if (alignedChoices) return;
+      if (pick.mode === "automatic" || alignedChoices) return;
       const candidates = openingCandidates(pick, point, snapTolerance(event.currentTarget));
       if (!candidates.length) {
         setProblem(pick.mode === "WALL_CUT" ? "Click on the wall where this edge of the opening should go."
@@ -638,7 +681,7 @@ export default function FloorPlanGeometryEditor({
       }
       const result = proposeGeometryOpening(openingGeometry, pick.layer, pick.mode, pick.start, candidates,
         pick.id, pick.reassign, pick.removeWallId, staging && pick.reassign);
-      setProblem(result.issue ?? "");
+      setProblem(result.issue ? openingRejection(result.issue, pick.id) : "");
       setPick({ ...pick, proposal: result.next
         ? { base: geometry, next: result.next, opening: result.opening } : undefined });
       return;
@@ -712,7 +755,7 @@ export default function FloorPlanGeometryEditor({
   function addOpening(layer: OpeningLayer) {
     if (pendingRepairs) return;
     setShowRepairs(false);
-    begin({ kind: "opening", layer, mode: "ALIGNED_GAP", id: crypto.randomUUID() });
+    begin({ kind: "opening", layer, mode: "automatic", id: crypto.randomUUID() });
   }
 
   function confirmNewWall() {
@@ -823,22 +866,31 @@ export default function FloorPlanGeometryEditor({
       })),
     })),
   ];
-  const pendingPoint = pick?.kind === "wall" ? pick.start : pick?.kind === "opening" ? pick.start?.[0]?.point :
-    pick?.kind === "scale" ? pick.first : undefined;
+  const automatic = pick?.kind === "opening" && pick.mode === "automatic" ? pick : undefined;
+  const firstClick = automatic?.firstClick?.base === geometry ? automatic.firstClick : undefined;
+  const automaticChoices = automatic?.automaticOptions?.base === geometry ? automatic.automaticOptions : undefined;
+  const pendingPoint = pick?.kind === "wall" ? pick.start
+    : pick?.kind === "opening" ? firstClick?.point ?? pick.start?.[0]?.point
+    : pick?.kind === "scale" ? pick.first : undefined;
   const options = alignedChoices?.options;
   const chosen = options?.length === 1 ? options[0] :
     pick?.kind === "opening" ? options?.find(({ opening }) => endpointPairKey(opening) === pick.endpointPair) : undefined;
-  const proposal = alignedChoices ? chosen && { ...chosen, base: geometry } :
+  const proposal = automaticChoices ? { ...automaticChoices.proposals[automaticChoices.selected], base: geometry }
+    : alignedChoices ? chosen && { ...chosen, base: geometry } :
     pick?.kind === "opening" && pick.proposal?.base === geometry ? pick.proposal : undefined;
   const newWall = pick?.kind === "wall" && pick.proposal?.base === geometry ? pick.proposal.wall : undefined;
   const staleWallProposal = pick?.kind === "wall" && !!pick.proposal && !newWall;
   const issue = staleWallProposal ? "The draft changed. Cancel and choose the wall ends again."
-    : dragPreview?.edit.issue ?? alignedChoices?.issue ?? problem;
+    : pick?.kind === "opening" && alignedChoices?.issue ? openingRejection(alignedChoices.issue, pick.id)
+    : dragPreview?.edit.issue ?? problem;
   const instruction = pick?.kind === "wall" ? newWall
     ? "The dashed green line shows the new wall. Check it against the drawing, then confirm."
     : `Click where the wall should ${pick.start ? "end" : "start"}.` :
-    pick?.kind === "opening" ? proposal
-      ? "The dashed green line shows the opening. Check both ends, then confirm."
+    pick?.kind === "opening" ? issue ? "" : proposal
+      ? automaticChoices && automaticChoices.proposals.length > 1
+        ? "Choose a placement to highlight it on the drawing, then confirm."
+        : "The dashed green line shows the opening. Check both edges, then confirm."
+      : automatic ? firstClick ? "Click the other edge of the opening." : "Click either edge of the opening."
       : alignedChoices ? options ? "Choose a pair of ends in Placement details to preview the opening." : ""
       : pick.mode === "WALL_CUT" ? pick.start ? "Click the other edge of the opening on the same wall."
         : "Click the first edge of the opening on the wall."
@@ -968,6 +1020,8 @@ export default function FloorPlanGeometryEditor({
             </BmsButton>}
             {pick?.kind === "outline" && <BmsButton type="button" size="sm" disabled={pick.points.length < 3}
               onClick={() => finishOutline(pick)}>Finish outline</BmsButton>}
+            {automatic && firstClick && <BmsButton type="button" size="sm" variant="secondary"
+              onClick={() => begin({ ...automatic, firstClick: undefined, automaticOptions: undefined })}>Choose both edges again</BmsButton>}
             {pick && <BmsButton type="button" size="sm" variant="secondary" onClick={cancelGesture}>Cancel tool</BmsButton>}
             {join && <BmsButton type="button" size="sm" disabled={panning} onClick={applyJoin}>Confirm join</BmsButton>}
             {wallProposal && <BmsButton type="button" size="sm" disabled={panning}
@@ -1000,25 +1054,43 @@ export default function FloorPlanGeometryEditor({
             repairPanel.current?.scrollIntoView({ block: "nearest" });
           }}>Show staged repairs</BmsButton>
         </div>}
-        {pick?.kind === "opening" && <fieldset disabled={disabled} className="min-w-0 space-y-2">
-          <label className={labelClass}>Placement mode
-            <select className={fieldClass} value={pick.mode} onChange={(event) => {
-              setDrawingPoint(null);
-              setProblem("");
-              setPick({ ...pick, mode: event.target.value as OpeningPlacementMode, start: undefined,
-                startWall: undefined, endWall: undefined, proposal: undefined, manualEndpoints: undefined, endpointPair: undefined });
-            }}>
-              {openingPlacementModes.map((mode) => <option key={mode} value={mode}>{placementLabels[mode]}</option>)}
-            </select>
-          </label>
-          <details className="text-sm text-slate-200">
+        {automatic && automaticChoices && automaticChoices.proposals.length > 1 && (
+          <fieldset disabled={disabled || panning} className="flex flex-wrap gap-2" aria-label="Choose opening placement">
+            {automaticChoices.proposals.map(({ opening }, index) => (
+              <BmsButton key={index} type="button" size="sm"
+                variant={index === automaticChoices.selected ? "primary" : "secondary"}
+                aria-pressed={index === automaticChoices.selected}
+                onClick={() => {
+                  setProblem("");
+                  setPick({ ...automatic, automaticOptions: { ...automaticChoices, selected: index } });
+                }}>
+                {index + 1}. {placementLabels[opening.placementMode!]} · {opening.wallRefs.map((id) =>
+                  `Wall ${walls.findIndex((wall) => wall.id === id) + 1}`).join(" and ")}
+              </BmsButton>
+            ))}
+          </fieldset>
+        )}
+        {pick?.kind === "opening" && <fieldset disabled={disabled} className="min-w-0">
+          <details className="space-y-2 text-sm text-slate-200">
             <summary className="cursor-pointer">Placement details</summary>
+            <label className={labelClass}>Placement mode
+              <select className={fieldClass} value={pick.mode} onChange={(event) => {
+                setDrawingPoint(null);
+                setProblem("");
+                setPick({ ...pick, mode: event.target.value as OpeningPick["mode"], start: undefined,
+                  startWall: undefined, endWall: undefined, proposal: undefined, manualEndpoints: undefined,
+                  endpointPair: undefined, firstClick: undefined, automaticOptions: undefined });
+              }}>
+                {!pick.reassign && <option value="automatic">Automatic placement</option>}
+                {openingPlacementModes.map((mode) => <option key={mode} value={mode}>{placementLabels[mode]}</option>)}
+              </select>
+            </label>
             <div className="mt-2 grid min-w-0 gap-2 sm:grid-cols-2">
               {proposal && <p className="break-words">
                 Supporting walls {proposal.opening.wallRefs.join(" + ")}
                 {pick.removeWallId && ` · Remove ${pick.removeWallId}`}
               </p>}
-              {[pick.mode === "WALL_CUT" ? "Carrier wall" : pick.mode === "CORNER_GAP" ? "Perpendicular wall" : "First wall",
+              {!automatic && [pick.mode === "WALL_CUT" ? "Carrier wall" : pick.mode === "CORNER_GAP" ? "Perpendicular wall" : "First wall",
                 ...(pick.mode === "WALL_CUT" ? [] : [pick.mode === "CORNER_GAP" ? "Aligned wall" : "Second wall"])].map((label, index) =>
                 <label key={label} className={labelClass}>{label}
                   <select className={fieldClass} value={(index === 0 ? pick.startWall : pick.endWall) ?? ""}
@@ -1134,7 +1206,8 @@ export default function FloorPlanGeometryEditor({
                 const preview = (dragPreview?.edit.next ?? wallProposal?.next)?.[layer][index];
                 const line = pointList(preview ? [preview.start, preview.end] : [opening.start, opening.end]);
                 return <g key={opening.id}>
-                  <polyline points={line} fill="none" {...shapeProps(layer, opening)} pointerEvents="none" />
+                  <polyline points={line} fill="none" {...shapeProps(layer, opening)} pointerEvents="none"
+                    {...(selectedOpening === opening && { strokeWidth: 6, strokeDasharray: undefined })} />
                   {!pick && !panning && <polyline points={line} fill="none" stroke="transparent"
                     aria-label={elementName(layer, index, opening.id)} strokeWidth={14} vectorEffect="non-scaling-stroke" pointerEvents="stroke"
                     className="cursor-pointer" onClick={() => select({ layer, id: opening.id })} />}
@@ -1188,7 +1261,7 @@ export default function FloorPlanGeometryEditor({
               {newWall && <polyline aria-label="Proposed wall" points={pointList([newWall.start, newWall.end])}
                 fill="none" stroke="#4ade80" strokeWidth="5" strokeDasharray="6 4"
                 vectorEffect="non-scaling-stroke" pointerEvents="none" />}
-              {pendingPoint && drawingPoint && !proposal && (pick?.kind === "wall" || pick?.kind === "opening") &&
+              {pendingPoint && drawingPoint && !proposal && !automatic && (pick?.kind === "wall" || pick?.kind === "opening") &&
                 <polyline points={pointList([pendingPoint, guide?.point ?? drawingPoint])} fill="none" stroke="#f472b6"
                   strokeWidth={3} strokeDasharray="5 3" vectorEffect="non-scaling-stroke" pointerEvents="none" />}
               {guide && <circle aria-label={`${guide.label} snap`} cx={guide.point[0]} cy={guide.point[1]} r={radius * 1.8}
@@ -1199,6 +1272,10 @@ export default function FloorPlanGeometryEditor({
               )}
               {proposal && (
                 <g aria-label="Snapped opening preview" pointerEvents="none">
+                  {automatic && walls.filter(({ id }) => proposal.opening.wallRefs.includes(id)).map((wall) => (
+                    <polyline key={wall.id} points={pointList([wall.start, wall.end])} fill="none"
+                      stroke="#22d3ee" strokeWidth="3" vectorEffect="non-scaling-stroke" />
+                  ))}
                   <polyline points={pointList([proposal.opening.start, proposal.opening.end])} fill="none" stroke="#4ade80"
                     strokeWidth="4" strokeDasharray="5 3" vectorEffect="non-scaling-stroke" />
                   {[proposal.opening.start, proposal.opening.end].map(([x, y], index) => (
@@ -1208,7 +1285,8 @@ export default function FloorPlanGeometryEditor({
                 </g>
               )}
               {(!proposal && pendingPoint ? [pendingPoint] : calibration ?? []).map(([x, y], index) => (
-                <circle key={index} cx={x} cy={y} r={radius} fill="#f472b6" pointerEvents="none" />
+                <circle key={index} cx={x} cy={y} r={radius} fill="#f472b6" pointerEvents="none"
+                  aria-label={firstClick ? "First opening edge" : undefined} />
               ))}
             </svg>
           )}

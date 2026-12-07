@@ -802,6 +802,120 @@ export function proposeGeometryOpening(geometry: GeometryDocument, layer: Openin
   return best.result;
 }
 
+export type OpeningClick = { point: SourcePoint; scale: readonly [number, number] };
+type OpeningHit = OpeningAnchor & { wall: GeometryWall; distance: number };
+const openingHitRadius = 10;
+
+function openingClickDistance(click: OpeningClick, point: PlanPoint) {
+  return Math.hypot((point[0] - click.point[0]) * click.scale[0], (point[1] - click.point[1]) * click.scale[1]);
+}
+
+function openingClickHits(walls: readonly GeometryWall[], click: OpeningClick) {
+  const ends: OpeningHit[] = [];
+  const faces: OpeningHit[] = [];
+  for (const wall of walls) {
+    if (lengthOf(wall) < 1) continue;
+    const addHit = (hits: OpeningHit[], point: SourcePoint) => {
+      const distance = openingClickDistance(click, point);
+      if (distance <= openingHitRadius || sourceDistance(click.point, point) <= wall.thicknessPx / 2) {
+        hits.push({ point, wallId: wall.id, wall, distance });
+      }
+    };
+    addHit(ends, wall.start);
+    addHit(ends, wall.end);
+    const position = projection(click.point, wall);
+    addHit(faces, position <= 0 ? wall.start : position >= 1 ? wall.end : interpolateOn(wall, position));
+  }
+  return { ends, faces };
+}
+
+export function hasOpeningClickSupport(walls: readonly GeometryWall[], click: OpeningClick) {
+  const { ends, faces } = openingClickHits(walls, click);
+  return !!(ends.length || faces.length);
+}
+
+export function automaticOpeningOptions(geometry: GeometryDocument, layer: OpeningLayer,
+  firstClick: OpeningClick, secondClick: OpeningClick, openingId: string,
+): { options: PlacedOpening[]; issue?: never } | { issue: string; options?: never } {
+  const first = openingClickHits(geometry.walls, firstClick);
+  const second = openingClickHits(geometry.walls, secondClick);
+  const firstCount = first.ends.length + first.faces.length;
+  const secondCount = second.ends.length + second.faces.length;
+  if (!firstCount || !secondCount) {
+    const edge = !firstCount ? "first" : "second";
+    return { issue: `The ${edge} click is away from the modeled walls. Click the wall or its end where that edge should attach. If the wall is missing, add it first.` };
+  }
+  if (firstCount * secondCount > 256) {
+    return { issue: "Several walls are close to these points. Zoom in or choose the supporting walls in Placement details." };
+  }
+
+  const candidates: {
+    mode: OpeningPlacementMode;
+    start: OpeningHit;
+    end: OpeningHit;
+    spanFits: boolean;
+    fallback?: { start: OpeningHit; end: OpeningHit };
+  }[] = [];
+  for (const start of first.ends) for (const end of second.ends) {
+    if (start.wallId !== end.wallId) {
+      const span = { start: start.point, end: end.point };
+      const spanFits = directionMeasure(span, start.wall) <= OPENING_ANGLE_TOLERANCE &&
+        directionMeasure(span, end.wall) <= OPENING_ANGLE_TOLERANCE;
+      candidates.push({ mode: "ALIGNED_GAP", start, end, spanFits });
+    }
+  }
+  for (const start of first.faces) for (const end of second.faces) {
+    if (start.wallId === end.wallId) candidates.push({ mode: "WALL_CUT", start, end, spanFits: true });
+  }
+
+  function addCorners(faces: OpeningHit[], ends: OpeningHit[], click: OpeningClick, faceFirst: boolean) {
+    for (const face of faces) for (const end of ends) {
+      if (face.wallId === end.wallId) continue;
+      const far = end.point === end.wall.start ? end.wall.end : end.wall.start;
+      const hit = segmentIntersection({ start: end.point, end: far }, face.wall);
+      const intersection = hit && hit.a < 0 && hit.b >= 0 && hit.b <= 1
+        ? interpolateOn(face.wall, hit.b) : undefined;
+      const snapped = intersection && (openingClickDistance(click, intersection) <= openingHitRadius ||
+        sourceDistance(face.point, intersection) <= ATTACHMENT_TOLERANCE_PX)
+        ? { ...face, point: intersection, distance: openingClickDistance(click, intersection) } : undefined;
+      const support = snapped && cornerSupports({ start: snapped.point, end: end.point }, face.wall, end.wall)
+        ? snapped : face;
+      candidates.push({
+        mode: "CORNER_GAP", start: faceFirst ? support : end, end: faceFirst ? end : support,
+        spanFits: cornerSupports({ start: support.point, end: end.point }, face.wall, end.wall),
+        fallback: support !== face && cornerSupports({ start: face.point, end: end.point }, face.wall, end.wall)
+          ? { start: faceFirst ? face : end, end: faceFirst ? end : face } : undefined,
+      });
+    }
+  }
+
+  addCorners(first.faces, second.ends, firstClick, true);
+  addCorners(second.faces, first.ends, secondClick, false);
+
+  candidates.sort((a, b) => Number(b.spanFits) - Number(a.spanFits) ||
+    a.start.distance + a.end.distance - b.start.distance - b.end.distance);
+  const valid: PlacedOpening[] = [];
+  const keys = new Set<string>();
+  let issue: string | undefined;
+  for (const { mode, start, end, fallback } of candidates) {
+    let result = placeGeometryOpening(geometry, layer, mode, start, end, openingId);
+    if (!result.next && fallback) {
+      const alternative = placeGeometryOpening(geometry, layer, mode, fallback.start, fallback.end, openingId);
+      if (alternative.next) result = alternative;
+    }
+    if (!result.next) {
+      issue ??= result.issue;
+      continue;
+    }
+    const key = JSON.stringify([mode, result.opening.wallRefs, result.opening.start, result.opening.end]);
+    if (keys.has(key)) continue;
+    keys.add(key);
+    valid.push(result);
+  }
+  if (valid.length) return { options: valid };
+  return { issue: issue ?? "These points have no compatible wall supports. Choose both ends of a gap, or choose both edges on the same wall." };
+}
+
 export function calibrateScale(start: PlanPoint, end: PlanPoint, metres: number): number | null {
   const pixels = sourceDistance(start, end);
   const scale = metres / pixels;
