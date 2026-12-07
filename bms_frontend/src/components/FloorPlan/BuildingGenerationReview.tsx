@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import {
-  buildingError, buildingsApi, type BuildingDraft, type BuildingGeneration, type BuildingScope,
+  buildingError, buildingsApi, hasNewerModelRevision, type BuildingDraft, type BuildingGeneration, type BuildingScope,
   type Drawing, type DrawingImport, type GenerationFloor, type Level, type PixelRectangle, type PlacementDecision, type PublishedSnapshot,
 } from "@/api/buildings";
 import type { HvacDto } from "@/api/bms";
@@ -19,12 +19,15 @@ export type DraftRead = {
   failures: string[];
 };
 
-export default function BuildingGenerationReview({ scope, result, hvacs, published, busy, onChange, onPublished, onEquipment }: {
+export default function BuildingGenerationReview({ scope, result, hvacs, published, busy, unsavedCorrections,
+  pendingReplacements, onChange, onPublished, onEquipment }: {
   scope: BuildingScope;
   result: DraftRead;
   hvacs: readonly HvacDto[];
   published?: PublishedSnapshot;
   busy: boolean;
+  unsavedCorrections: boolean;
+  pendingReplacements: boolean;
   onChange: (generation: BuildingGeneration) => void;
   onPublished: () => void;
   onEquipment: () => void;
@@ -36,16 +39,48 @@ export default function BuildingGenerationReview({ scope, result, hvacs, publish
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const [decisionRead, setDecisionRead] = useState<{ version: number; items: PlacementDecision[] }>();
-  const [confirmedVersion, setConfirmedVersion] = useState<number>();
+  const [confirmedReview, setConfirmedReview] = useState<string>();
   const disabled = busy || working;
   const decisions = decisionRead?.version === generation.draftVersion ? decisionRead.items : [];
-  const required = draft.placements.filter(item => item.decisionRequired);
-  const calibrated = floors.length === generation.total && floors.every(floor => floor.draft.geometry.scale.calibrated);
-  const hasModelFindings = generation.floors.some(floor => floor.diagnostics.some(item =>
-    item.severity === "ACTION_REQUIRED" && item.code !== "MISSING_SCALE"));
+  const stagedReview = draft.placements.filter(item => item.status === "STAGED_REVIEW_REQUIRED");
+  const required = draft.placements.filter(item => item.decisionRequired && item.status !== "STAGED_REVIEW_REQUIRED");
   const activeBaseline = generation.activationVersion === generation.baseActivationVersion;
-  const canPublish = generation.complete && calibrated && activeBaseline &&
-    required.every(item => decisions.some(decision => decision.itemId === item.itemId && decision.itemType === item.itemType));
+  const publicationBlockers = [
+    !generation.complete && "Every intended floor needs a ready model.",
+    draft.model.levels.length !== generation.total && "This review must cover every registered level.",
+    !activeBaseline && "The active publication changed. Restart building review before publishing.",
+    pendingReplacements && "Finish staging the floor drawing replacements.",
+    unsavedCorrections && "Save or cancel unsaved floor corrections in Advanced Settings.",
+    stagedReview.length > 0 && "Resolve staged placements in Equipment Configuration.",
+    required.some(item => !decisions.some(decision => decision.itemId === item.itemId && decision.itemType === item.itemType)) &&
+      "Confirm the affected operational equipment placements.",
+    ...generation.floors.flatMap(floor => {
+      const entry = draft.model.levels.find(item => item.level.levelId === floor.levelId)?.level;
+      const name = entry?.name ?? "Floor";
+      const model = floors.find(item => item.entry.level.levelId === floor.levelId)?.draft;
+      const geometry = model?.geometry;
+      const knownPublished = published?.floors.some(item => item.levelId === floor.levelId && item.modelRevisionId === model?.revisionId);
+      const findings = floor.diagnostics.filter(item => item.severity === "ACTION_REQUIRED" &&
+        item.code !== "MISSING_SCALE" && item.code !== "NEWER_MODEL_REVISION");
+      return [
+        hasNewerModelRevision(floor) && `${name} has a newer saved model. Inspect it and restart building review.`,
+        floor.state === "READY" && !model && `${name} could not be loaded for review.`,
+        geometry && !geometry.scale.calibrated && `Measure the scale for ${name}.`,
+        geometry && entry && Math.abs(geometry.wallHeightMeters - entry.defaultWallHeightMeters) > 0.000001 &&
+          `${name} model wall height must match its level.`,
+        entry && Math.abs(entry.levelNumber) > 10_000 && `${name} level number exceeds the publication range.`,
+        model && !knownPublished && (model.geometryReadOnly || !!model.scene.invalidElementIds?.length) &&
+          `Correct invalid geometry for ${name}.`,
+        geometry && !knownPublished && (geometry.suitability?.classification !== "architectural_candidate" ||
+          !["supported", "reviewable_partial"].includes(String(geometry.suitability.evidenceLevel))) &&
+          `Resolve architectural suitability and evidence for ${name}.`,
+        ...(!knownPublished ? findings.map(item => `${name} · ${item.evidence || item.explanation} ${item.action}`.trim()) : []),
+      ];
+    }),
+  ].filter((item): item is string => typeof item === "string");
+  const reviewKey = JSON.stringify([generation.draftVersion, generation.activationVersion,
+    generation.floors.map(({ modelRevisionId, latestModelRevisionId }) => [modelRevisionId, latestModelRevisionId]), publicationBlockers]);
+  const canPublish = publicationBlockers.length === 0;
 
   async function run(action: () => Promise<BuildingGeneration | void>) {
     if (disabled) return;
@@ -56,6 +91,10 @@ export default function BuildingGenerationReview({ scope, result, hvacs, publish
       if (next) onChange(next);
     } catch (failure) {
       setError(buildingError(failure, "The draft could not be updated. Refresh it before retrying."));
+      if (typeof failure === "object" && failure && "status" in failure && failure.status === 409) {
+        setConfirmedReview(undefined);
+        onChange(generation);
+      }
     } finally { setWorking(false); }
   }
 
@@ -63,7 +102,7 @@ export default function BuildingGenerationReview({ scope, result, hvacs, publish
     <h3 className="text-lg font-semibold">Building draft and review</h3>
     <p role="status">{generation.completed} of {generation.total} floors ready · {generation.state.toLowerCase()}</p>
     <progress aria-label="Ready floors" value={generation.completed} max={Math.max(1, generation.total)} />
-    {!activeBaseline && <p role="alert">The operational building changed after this draft was started. Start a new draft before publishing.</p>}
+    <p>Saved building draft {generation.draftVersion} · Active publication {generation.activationVersion || "—"}</p>
     {!!floors.length && <BuildingAssembly scope={scope} levels={draft.model.levels} hvacs={hvacs} supplied={result} draftPreview />}
     <div className="space-y-2">
       {generation.floors.map(floor => {
@@ -71,7 +110,7 @@ export default function BuildingGenerationReview({ scope, result, hvacs, publish
         const model = floors.find(entry => entry.entry.level.levelId === floor.levelId)?.draft;
         return <details className="rounded-lg border border-white/15 p-3" key={floor.levelId}>
           <summary className="cursor-pointer font-semibold">
-            {level?.name ?? "Floor"} · {floor.state.toLowerCase()}{model && !model.geometry.scale.calibrated ? " · Measure scale" : ""}
+            {level?.name ?? "Floor"} · {floor.state.toLowerCase()}{model ? ` · Selected revision ${model.revisionNo}` : ""}
           </summary>
           <div className="mt-3 space-y-3">
             <DrawingDiagnostics items={floor.diagnostics.filter(item =>
@@ -94,9 +133,18 @@ export default function BuildingGenerationReview({ scope, result, hvacs, publish
       })}
     </div>
     {generation.state !== "PUBLISHED" && <>
-      {!!floors.length && <button className={actionClass} type="button" onClick={onEquipment}>Configure draft equipment</button>}
+      {!!floors.length && <button className={actionClass} type="button" disabled={disabled} onClick={onEquipment}>Configure draft equipment</button>}
+      {stagedReview.length > 0 && <section className="space-y-2" aria-label="Staged equipment requiring review">
+        <h4 className="font-semibold">Staged equipment requiring review</h4>
+        <ul className="list-inside list-disc">{stagedReview.map(item => {
+          const placement = floors.find(floor => floor.entry.level.levelId === item.levelId)?.placements
+            .find(placement => placement.itemId === item.itemId && placement.itemType === item.itemType);
+          return <li key={`${item.itemType}/${item.itemId}`}>{placement?.itemName ?? item.itemId} · {item.reason}</li>;
+        })}</ul>
+        <p>Update and save each placement, or discard it in Equipment Configuration.</p>
+      </section>}
       {required.length > 0 && <section className="space-y-2" aria-label="Existing equipment review">
-        <h4 className="font-semibold">Verify equipment on replacement floors</h4>
+        <h4 className="font-semibold">Verify affected operational equipment</h4>
         {required.map(item => {
           const model = floors.find(entry => entry.entry.level.levelId === item.levelId);
           const existing = published?.floors.find(entry => entry.levelId === item.levelId)?.placements
@@ -107,7 +155,7 @@ export default function BuildingGenerationReview({ scope, result, hvacs, publish
             <p>{existing?.itemName ?? staged?.itemName ?? item.itemId} · {item.reason}</p>
             {model && existing ? <ContinuityForm existing={existing} staged={staged} model={model.draft} decision={decision}
               disabled={disabled} onDecision={value => {
-                setConfirmedVersion(undefined);
+                setConfirmedReview(undefined);
                 setDecisionRead({ version: generation.draftVersion, items: [
                   ...decisions.filter(prior => prior.itemId !== value.itemId || prior.itemType !== value.itemType), value,
                 ] });
@@ -116,13 +164,14 @@ export default function BuildingGenerationReview({ scope, result, hvacs, publish
         })}
       </section>}
       <div className="space-y-2 rounded-lg border border-white/15 p-3">
-        {!calibrated && <p>Measure the scale on each floor before publication.</p>}
-        {hasModelFindings && <p>Review the findings marked Action required. The server checks whether they prevent publication.</p>}
-        <label className="flex items-start gap-2"><input type="checkbox" checked={confirmedVersion === generation.draftVersion}
-          disabled={!canPublish || disabled} onChange={event => setConfirmedVersion(event.target.checked ? generation.draftVersion : undefined)} />
+        {!canPublish && <ul className="list-inside list-disc" aria-label="Publication blockers">
+          {[...new Set(publicationBlockers)].map(message => <li key={message}>{message}</li>)}
+        </ul>}
+        <label className="flex items-start gap-2"><input type="checkbox" checked={canPublish && confirmedReview === reviewKey}
+          disabled={!canPublish || disabled} onChange={event => setConfirmedReview(event.target.checked ? reviewKey : undefined)} />
           I reviewed the full building draft, floor alignment and equipment placements.
         </label>
-        <button type="button" className={actionClass} disabled={disabled || !canPublish || confirmedVersion !== generation.draftVersion}
+        <button type="button" className={actionClass} disabled={disabled || !canPublish || confirmedReview !== reviewKey}
           onClick={() => void run(async () => {
             try {
               await buildingsApi.publish(scope, id, generation, decisions);
@@ -145,11 +194,13 @@ function DraftAlignment({ level, generation, calibrated, disabled, onSave }: {
   const [value, setValue] = useState(level);
   const [confirmed, setConfirmed] = useState(level.alignmentStatus === "CALIBRATED");
   const suggestion = generation.alignmentSuggestions.find(item => item.levelId === level.levelId);
+  const verifiedAlignment = confirmed && calibrated;
   return <form className="space-y-2" onSubmit={event => {
     event.preventDefault();
+    if (disabled) return;
     const { levelId: _levelId, floorPlanId: _floorPlanId, ...request } = value;
-    onSave({ ...request, alignmentStatus: confirmed ? "CALIBRATED" : "ESTIMATED",
-      expectedDraftVersion: generation.draftVersion, alignmentConfirmed: confirmed });
+    onSave({ ...request, alignmentStatus: verifiedAlignment ? "CALIBRATED" : "ESTIMATED",
+      expectedDraftVersion: generation.draftVersion, alignmentConfirmed: verifiedAlignment });
   }}>
     <fieldset disabled={disabled} className="space-y-2">
       <legend className="font-medium">Floor height and alignment</legend>
@@ -171,7 +222,7 @@ function DraftAlignment({ level, generation, calibrated, disabled, onSave }: {
           orientationDegrees: suggestion.orientationDegrees });
         setConfirmed(false);
       }}>Use suggested alignment · {suggestion.evidence}</button>}
-      <label className="flex items-center gap-2"><input type="checkbox" checked={confirmed && calibrated} disabled={!calibrated}
+      <label className="flex items-center gap-2"><input type="checkbox" checked={verifiedAlignment} disabled={!calibrated}
         onChange={event => setConfirmed(event.target.checked)} /> I checked these offsets and orientation.</label>
       <button className={actionClass}>Save draft alignment</button>
     </fieldset>
@@ -183,6 +234,9 @@ function DraftMeasurement({ scope, floor, model, disabled, onSave }: {
   onSave: (request: Parameters<typeof buildingsApi.calibrate>[4]) => void;
 }) {
   const [opened, setOpened] = useState(false);
+  const superseded = !!floor.latestModelRevisionId && floor.latestModelRevisionId !== floor.modelRevisionId;
+  if (superseded) return <p>Scale can be changed on the latest saved model. Inspect the newer model in Building Setup.</p>;
+  if (floor.state !== "READY" || model.geometryReadOnly) return null;
   return <div className="space-y-2">
     <button type="button" className={actionClass} onClick={() => setOpened(value => !value)}>
       {opened ? "Close measurement" : model.geometry.scale.calibrated ? "Change verified scale" : "Measure scale on drawing"}
@@ -196,16 +250,22 @@ function MeasurementForm({ scope, floor, model, disabled, onSave }: Parameters<t
   const original = useOriginalRaster(scope, floor.floorPlanId, source.sha256);
   const [points, setPoints] = useState<SourcePoint[]>([]);
   const [view, setView] = useState(FITTED_PLAN_VIEW);
+  const [ready, setReady] = useState(false);
+  const [distance, setDistance] = useState("");
+  const pixels = points.length === 2 ? Math.hypot(points[1][0] - points[0][0], points[1][1] - points[0][1]) : 0;
+  const knownDistanceMeters = Number(distance);
+  const valid = ready && !!original?.raster && pixels >= 1 && Number.isFinite(knownDistanceMeters) &&
+    knownDistanceMeters > 0 && knownDistanceMeters / pixels <= 10;
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (points.length !== 2) return;
+    if (disabled || !valid) return;
     onSave({ expectedRevisionNo: model.revisionNo, x1: points[0][0], y1: points[0][1], x2: points[1][0], y2: points[1][1],
-      knownDistanceMeters: Number(new FormData(event.currentTarget).get("distance")) });
+      knownDistanceMeters });
   }
   return <form className="space-y-2" onSubmit={submit}>
     <p>Select the two ends of a distance you know, such as a dimension marked on the drawing.</p>
     <RegisteredPlan resolvedImageUrl={null} imageLoadError={original?.error ?? null} source={source} verifiedRaster={original?.raster}
-      fallback={<p role="status">Loading drawing for measurement…</p>}
+      viewportLabel="Scale measurement drawing" onReady={setReady}
       viewport={{ view, opacity: 1, panning: false, canNavigate: () => !disabled, onViewChange: setView }}
       onPick={event => {
         if (disabled) return;
@@ -219,10 +279,16 @@ function MeasurementForm({ scope, floor, model, disabled, onSave }: Parameters<t
         {points.map(([x, y], index) => <circle key={index} cx={x} cy={y} r={Math.max(source.width, source.height) / 150} fill="#22d3ee" />)}
       </svg>}
     </RegisteredPlan>
+    <p aria-live="polite">{points.length === 2 ? pixels >= 1 ? "Two measurement points selected." : "Choose points at least one source pixel apart."
+      : `Select the ${points.length ? "second" : "first"} measurement point.`}</p>
+    {points.length > 0 && <button type="button" className={actionClass} disabled={disabled}
+      onClick={() => setPoints([])}>Clear measurement points</button>}
     <label className="grid w-fit gap-1">Known distance (m)
-      <input name="distance" type="number" min={0.001} step="any" className={fieldClass} required disabled={disabled} />
+      <input name="distance" type="number" min={0} step="any" className={fieldClass} required disabled={disabled}
+        value={distance} onChange={event => setDistance(event.target.value)} />
     </label>
-    <button className={actionClass} disabled={disabled || points.length !== 2}>Save scale</button>
+    {pixels >= 1 && knownDistanceMeters / pixels > 10 && <p role="alert">The scale must be at most 10 m per source pixel.</p>}
+    <button className={actionClass} disabled={disabled || !valid}>Save scale</button>
   </form>;
 }
 
@@ -238,9 +304,13 @@ function FloorReplacement({ scope, buildingId, disabled, onReplace }: {
   const [error, setError] = useState("");
   const candidate = preview?.batch.candidates[pick];
   const drawing = preview?.drawings.find(item => item.drawingId === candidate?.drawingId);
-  const valid = !!region && !!candidate && region.width > 0 && region.height > 0 && region.x >= 0 && region.y >= 0 &&
+  const valid = !!region && !!candidate && [region.x, region.y, region.width, region.height].every(Number.isSafeInteger) &&
+    region.width > 0 && region.height > 0 && region.x >= 0 && region.y >= 0 &&
     region.x + region.width <= candidate.width && region.y + region.height <= candidate.height &&
     Math.max(region.width, region.height) <= recognitionLimits.side && region.width * region.height <= recognitionLimits.pixels;
+  const pdf = !!file && /\.pdf$/i.test(file.name);
+  const pdfPageSelected = !!candidate && Number.isInteger(candidate.pageNumber) && candidate.pageNumber >= 1;
+  const canStage = !!file && (preview ? valid && (!pdf || pdfPageSelected) : !pdf);
 
   async function inspect() {
     if (!file || working) return;
@@ -266,7 +336,10 @@ function FloorReplacement({ scope, buildingId, disabled, onReplace }: {
       if (!file || disabled || working) return;
       const issue = drawingFilesIssue([file]);
       if (issue) { setError(issue); return; }
-      if (preview && !valid) return;
+      if (!canStage) {
+        setError(pdf ? "Select a PDF page and a valid drawing area before staging." : "Select a valid drawing area before staging.");
+        return;
+      }
       setError("");
       onReplace(file, region, candidate?.pageNumber);
     }}>
@@ -293,7 +366,7 @@ function FloorReplacement({ scope, buildingId, disabled, onReplace }: {
           {drawing && <DrawingRegionPicker key={`${drawing.drawingId}/${pick}`} scope={scope} drawing={drawing}
             region={region} onChange={setRegion} disabled={disabled} />}
         </>}
-        <button className={actionClass} disabled={!file || (preview ? !valid : /\.pdf$/i.test(file.name))}>
+        <button className={actionClass} disabled={!canStage}>
           Stage replacement
         </button>
       </fieldset>

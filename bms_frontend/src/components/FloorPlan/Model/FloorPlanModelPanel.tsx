@@ -4,10 +4,11 @@ import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, use
 
 import { floorPlanModelApi, isSameDraftRevision, matchesSavedDraft,
   type FloorPlanModelScope, type RegisteredFloorPlanSource } from "@/api/floorPlanModel";
+import { buildingError, buildingsApi } from "@/api/buildings";
 import { BmsButton, BmsCard } from "@/components/UI";
 import { onSessionLoss } from "@/keycloak";
 import FloorPlanGeometryEditor, { geometryIssueGuidance } from "./FloorPlanGeometryEditor";
-import { buildGeometryScene, changedWallIds, emptyManualGeometry, isModelReviewed, manualGeometryIssue, PROVISIONAL_OPENING_HEIGHTS,
+import { buildGeometryScene, changedWallIds, decodeFloorPlanDraft, emptyManualGeometry, isModelReviewed, manualGeometryIssue, PROVISIONAL_OPENING_HEIGHTS,
   type BuildingScene, type FloorPlanDraft, type GeometryDocument } from "./geometry";
 import { diagnoseGeometry, geometryIssueLabels, type RepairIssue } from "./geometryRepair";
 import type { EquipmentEditing } from "./EquipmentPlacementEditor";
@@ -53,6 +54,11 @@ type Props = {
   equipmentPreview?: EquipmentLayer & { drafts: EquipmentLayer["placements"] };
   equipmentEditing?: EquipmentEditing;
   geometryOnly?: boolean;
+  buildingDraft?: {
+    buildingId: string; operationId: string; levelId: string; draftVersion: number;
+    model: FloorPlanDraft; published?: FloorPlanDraft; pending: boolean; newerRevision: boolean; wallHeightMeters: number;
+  };
+  onGeometryRefresh?: () => void;
   onGeometrySaved?: () => void;
   onPendingRepairs?: (pending: boolean) => void;
   onWorkingChange?: () => void;
@@ -69,7 +75,12 @@ const statusLabels = {
 
 export default function FloorPlanModelPanel(props: Props) {
   const { tenantId, siteId, floorPlanId } = props.scope;
-  return <ScopedModelPanel key={JSON.stringify([props.audience, tenantId, siteId, floorPlanId])} {...props} />;
+  return <ScopedModelPanel key={JSON.stringify([props.audience, tenantId, siteId, floorPlanId,
+    props.buildingDraft?.operationId, props.buildingDraft?.levelId])} {...props} />;
+}
+
+export function buildingCorrectionScope(scope: FloorPlanModelScope, operationId: string, levelId: string) {
+  return { ...scope, floorPlanId: JSON.stringify([scope.floorPlanId, operationId, levelId]) };
 }
 
 type ModelView = "plan" | "model" | "published" | "editor" | "latest" | "manual";
@@ -126,8 +137,19 @@ function GeometryDiagnostics({ issues, onLocate, onRepair }: {
   );
 }
 
-function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUrl, children, equipment, equipmentPreview, equipmentEditing, geometryOnly = false, onGeometrySaved, onPendingRepairs, onWorkingChange }: Props) {
-  const { working, stage, setAttemptedGeometry, clear } = useDraftCorrections(scope, audience);
+function ScopedModelPanel({ scope, audience, reader: floorReader = floorPlanModelApi, imageUrl, children, equipment,
+  equipmentPreview, equipmentEditing, geometryOnly = false, buildingDraft, onGeometrySaved, onGeometryRefresh,
+  onPendingRepairs, onWorkingChange }: Props) {
+  const selectedDraft = buildingDraft?.model;
+  const reader = useMemo<FloorPlanModelReader>(() => selectedDraft ? {
+    requestGeneration: floorPlanModelApi.requestGeneration,
+    getPublished: floorPlanModelApi.getPublished,
+    getSource: floorPlanModelApi.getSource,
+    getStatus: async () => ({ state: "DRAFT", sourceRevision: selectedDraft.sourceRevision, recognitionEnabled: false, canGenerate: false }),
+    getDraft: async () => selectedDraft,
+  } : floorReader, [floorReader, selectedDraft]);
+  const { working, stage, setAttemptedGeometry, clear } = useDraftCorrections(buildingDraft
+    ? buildingCorrectionScope(scope, buildingDraft.operationId, buildingDraft.levelId) : scope, audience);
   const hasWorking = !!working;
   useEffect(() => { onWorkingChange?.(); }, [hasWorking, onWorkingChange]);
   const [selectedView, setSelectedView] = useState<ModelView | null>(working || geometryOnly ? "editor" : null);
@@ -153,7 +175,8 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     status: Awaited<ReturnType<FloorPlanModelReader["getStatus"]>>;
   }>();
   const pending = useRef<AbortController | null>(null);
-  const model = useFloorPlanModel(scope, audience, reader);
+  const loaded = useFloorPlanModel(scope, audience, reader);
+  const model = buildingDraft ? { ...loaded, published: buildingDraft.published } : loaded;
   const registered = model.sourceChanged ? undefined : model.source;
   const registeredKey = registered && sourceKey(registered);
   const currentRevision = model.draft ?? model.published;
@@ -167,7 +190,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     !isSameDraftRevision(publicationBaseline, currentRevision);
   const originalImageUrl = registered?.originalFileUrl ?? imageUrl;
   const manualSourceKey = manual && sourceKey(manual.source);
-  const currentBase = model.draft ?? model.published;
+  const currentBase = buildingDraft ? selectedDraft : model.draft ?? model.published;
   const base = working?.base ?? currentBase;
   const activeHistory = base && history && isSameDraftRevision(base, history.base) ? history : undefined;
   const differentBase = working && currentBase && !isSameDraftRevision(currentBase, working.base)
@@ -182,7 +205,8 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   const source = base?.geometry.source;
   const editorSourceKey = source ? JSON.stringify([originalImageUrl, source.revision, source.sha256, source.width, source.height, editorCycle]) : undefined;
   const verified = !!editorSourceKey && verifiedSource === editorSourceKey;
-  const canEdit = audience === "admin" && !!base && !base.geometryReadOnly && !!originalImageUrl && !!reader.correctDraft;
+  const canEdit = audience === "admin" && !!base && !base.geometryReadOnly && !!originalImageUrl &&
+    (!!buildingDraft || !!reader.correctDraft);
   const workingScene = useMemo(() => {
     if (!working) return undefined;
     try {
@@ -291,9 +315,14 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
 
   const previewAvailable = !!draftScene;
   const saveUnconfirmed = !!working?.attemptedGeometry;
-  const canRepair = canEdit && !saving && !saveUnconfirmed && !hasConflict && !model.busy && !model.problem && !model.draftProblem;
+  const buildingSaveBlocked = !!(buildingDraft?.pending || buildingDraft?.newerRevision);
+  const canRepair = canEdit && !buildingSaveBlocked && !saving && !saveUnconfirmed && !hasConflict && !model.busy && !model.problem && !model.draftProblem;
   const workingValid = !!workingScene && !workingScene.invalidElementIds?.length;
   const saveBlockers = [
+    buildingDraft?.pending && "Wait for the selected building draft to refresh.",
+    buildingDraft?.newerRevision && "Review the newer floor revision before saving corrections to this floor.",
+    buildingDraft && working && Math.abs(working.geometry.wallHeightMeters - buildingDraft.wallHeightMeters) > 0.000001 &&
+      `Set the wall height to the level’s saved height of ${buildingDraft.wallHeightMeters} m.`,
     saving && "A save is in progress.",
     !saving && saveUnconfirmed && "Check the outcome of the previous save before trying again.",
     pendingRepairs && "Review and apply the staged repairs, or discard them.",
@@ -340,8 +369,14 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   }
 
   function recordGeometry(next: GeometryDocument) {
+    if (buildingDraft && (buildingSaveBlocked || hasConflict)) return;
     if (!base || saving || saveUnconfirmed) return;
     const current = working?.geometry ?? base.geometry;
+    if (buildingDraft && (next.scale.calibrated !== base.geometry.scale.calibrated ||
+        next.scale.metersPerPixel !== base.geometry.scale.metersPerPixel)) {
+      setRepairNotice("Use Measure scale on drawing in Building Setup to save a verified measurement.");
+      return;
+    }
     if (next === current) return;
     setHistory({ base, past: [...(activeHistory?.past ?? []).slice(-49), current], future: [] });
     stage(base, next);
@@ -428,13 +463,20 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     setLatest(undefined);
     setPublicationConflict(false);
     onGeometrySaved?.();
-    const review = geometryOnly ? "Start a fresh building review to use this revision."
+    const review = buildingDraft ? "The selected building draft now uses this revision. The active building still uses its published geometry."
+      : geometryOnly ? "Start a fresh building review to use this revision."
       : isModelReviewed(saved.geometry) ? "Ready to publish." : "Finish the floor model review before publication.";
     setSaveMessage(`Draft revision ${saved.revisionNo} saved. ${review}`);
   }
 
   async function readLatest(controller: AbortController) {
     const status = await reader.getStatus(scope, requestSignal(controller));
+    if (buildingDraft) {
+      const { buildingId, operationId, levelId } = buildingDraft;
+      const draft = decodeFloorPlanDraft(
+        await buildingsApi.draftFloor(scope, buildingId, operationId, levelId, requestSignal(controller)), status.sourceRevision);
+      return { status, revisions: { draft, published: buildingDraft.published } };
+    }
     const revisions = await readModelRevisions(scope, status, reader, requestSignal(controller));
     if (revisions.draftProblem) throw new Error(revisions.draftProblem);
     return { status, revisions };
@@ -467,14 +509,21 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
   }
 
   async function save() {
-    if (!working || !canSave || pending.current || !reader.correctDraft) return;
+    if (!working || !canSave || pending.current) return;
+    const correct = reader.correctDraft;
+    if (!buildingDraft && !correct) return;
     const controller = new AbortController();
     pending.current = controller;
     setSaving(true);
     setSaveMessage("");
     setAttemptedGeometry(working.geometry);
     try {
-      const saved = await reader.correctDraft(scope, requestSignal(controller), working.base, working.geometry);
+      const signal = requestSignal(controller);
+      const saved = buildingDraft ? decodeFloorPlanDraft(await buildingsApi.correctFloor(scope, buildingDraft.buildingId,
+        buildingDraft.operationId, buildingDraft.levelId, {
+          expectedDraftVersion: buildingDraft.draftVersion, expectedModelRevisionId: working.base.revisionId,
+          expectedRevisionNo: working.base.revisionNo, geometry: working.geometry,
+        }, signal), working.base.sourceRevision) : await correct!(scope, signal, working.base, working.geometry);
       if (controller.signal.aborted) return;
       if (matchesSavedDraft(saved, working.base, working.geometry)) confirmSave(saved);
       else await reconcileSave(working.base, working.geometry, controller);
@@ -484,6 +533,10 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
       if (status === 409 || status === 404) {
         setAttemptedGeometry();
         setConflict(true);
+        if (buildingDraft) onGeometryRefresh?.();
+      } else if (status === 400 && buildingDraft) {
+        setAttemptedGeometry();
+        setSaveMessage(buildingError(error, "The server rejected the correction."));
       } else if (status === 422 || status === 401 || status === 403) {
         setAttemptedGeometry();
         setSaveMessage(validationMessage(error) ?? (status === 401
@@ -567,6 +620,11 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
     setCheckedLatest(false);
     setLatest(undefined);
     setSaveMessage("");
+    if (buildingDraft) {
+      setSelectedView("editor");
+      onGeometryRefresh?.();
+      return;
+    }
     if (latest) model.adoptRevisions(latest.revisions, latest.status);
     if (saveUnconfirmed || (hasConflict && !newestBase)) {
       setSelectedView("plan");
@@ -684,8 +742,13 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           {unalignedCount !== undefined && <p>Unaligned equipment: {unalignedCount}</p>}
           {model.problem && <p className="text-amber-200">{model.problem}</p>}
           {model.draftProblem && <p className="text-amber-200">{model.draftProblem}</p>}
-          {audience === "admin" && <p>Published revision {model.published?.revisionNo ?? "—"} · Draft revision {model.draft?.revisionNo ?? "—"}</p>}
+          {audience === "admin" && <p>{buildingDraft ? "Active published" : "Published"} revision {model.published?.revisionNo ?? "—"}
+            {" · "}{buildingDraft ? "Selected building draft" : "Draft"} revision {buildingDraft ? selectedDraft?.revisionNo : model.draft?.revisionNo ?? "—"}</p>}
           {working && <p>Unsaved geometry corrections for model revision {working.base.revisionNo}.</p>}
+          {buildingDraft && !canEdit && working && <BmsButton type="button" size="sm" disabled={saving}
+            onClick={() => saveUnconfirmed ? void reviewLatest() : discard()}>
+            {saveUnconfirmed ? "Check save outcome" : "Cancel corrections"}
+          </BmsButton>}
           {!(canEdit && view === "editor" && originalImageUrl) && equipmentWallWarning}
           {saveMessage && !(canEdit && view === "editor" && originalImageUrl) && <p className="text-amber-200">{saveMessage}</p>}
         </div>
@@ -717,7 +780,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           imageUrl={originalImageUrl}
           originalImage={!!registered}
           geometry={working?.geometry ?? base.geometry}
-          busy={saving || saveUnconfirmed}
+          busy={saving || saveUnconfirmed || buildingSaveBlocked || !!buildingDraft && hasConflict}
           repairDisabled={!canRepair}
           repairIssues={editorIssues}
           repairTarget={repairTarget}
@@ -731,6 +794,8 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
           redo={activeHistory?.future.length ? () => restoreGeometry("redo") : undefined}
           feedback={<>
             {equipmentWallWarning}
+            {buildingDraft && <p>Use Building Setup to measure scale. The saved model must use the level’s wall height of {buildingDraft.wallHeightMeters} m.</p>}
+            {buildingDraft && repairNotice && <p role="status">{repairNotice}</p>}
             {hasConflict && (!saveUnconfirmed || conflict) && (
               <p role="alert" className="text-sm text-amber-200">
                 The draft or source changed on the server. Your unsaved corrections remain on the original draft.
@@ -769,7 +834,7 @@ function ScopedModelPanel({ scope, audience, reader = floorPlanModelApi, imageUr
             )}
             {working && (
               <BmsButton type="button" size="sm" variant="secondary" disabled={saving || saveUnconfirmed || pendingRepairs} onClick={discard}>
-                {newestBase ? "Cancel corrections and use latest draft" : "Cancel corrections"}
+                {newestBase && !buildingDraft ? "Cancel corrections and use latest draft" : "Cancel corrections"}
               </BmsButton>
             )}
           </>} />

@@ -21,6 +21,8 @@ type Props = {
   source?: BuildingScene["source"];
   sourceRegistration?: SourceRegistration;
   canAlign: boolean;
+  canAdjustPlacement?: (placement: FloorPlanPlacement) => boolean;
+  allowSidebarDrop?: boolean;
   onVisualChange: (itemId: string, field: "rotationDegrees" | "mountingElevationMeters", value: number | null) => void;
   onDiscardDraft: (itemId: string) => void;
   hvacs: HvacDto[];
@@ -43,6 +45,7 @@ type DragState = {
 
 export default function FloorPlanCanvas({
   imageUrl, floorPlanId, source, sourceRegistration = "missing", canAlign, onVisualChange, onDiscardDraft,
+  canAdjustPlacement = () => true, allowSidebarDrop = true,
   hvacs,
   placements,
   drafts,
@@ -74,6 +77,7 @@ export default function FloorPlanCanvas({
     hvacs.find((h) => (h.hvacId ?? h.externalDeviceId ?? "") === selectedItemId) ?? null;
 
   const selectedPlacement = placements.find((item) => item.itemId === selectedItemId);
+  const selectedAdjustable = !selectedPlacement || canAdjustPlacement(selectedPlacement);
   const selectedAligned = selectedPlacement && isAlignedPlacement(selectedPlacement, source?.revision) ? selectedPlacement : undefined;
   const sourcePlacements = placements.filter((item) => isAlignedPlacement(item, source?.revision));
   const sourceDrafts = drafts.filter((item) => isAlignedPlacement(item, source?.revision));
@@ -88,7 +92,7 @@ export default function FloorPlanCanvas({
   }, [hvacs]);
 
   function handleDragOver(event: DragEvent<HTMLDivElement>) {
-    if (!canPlace || !event.dataTransfer.types.includes(floorPlanEquipmentDragType)) return;
+    if (!canPlace || !allowSidebarDrop || !event.dataTransfer.types.includes(floorPlanEquipmentDragType)) return;
     const bounds = imageRef.current?.getBoundingClientRect();
     if (!bounds || !pointInSourceImage(event.clientX, event.clientY, bounds, 100, 100)) return;
     event.preventDefault();
@@ -96,7 +100,7 @@ export default function FloorPlanCanvas({
   }
 
   function handleDrop(event: DragEvent<HTMLDivElement>) {
-    if (!canPlace || !source || !event.dataTransfer.types.includes(floorPlanEquipmentDragType)) return;
+    if (!canPlace || !allowSidebarDrop || !source || !event.dataTransfer.types.includes(floorPlanEquipmentDragType)) return;
     event.preventDefault();
     const bounds = imageRef.current?.getBoundingClientRect();
     const point = bounds && pointInSourceImage(event.clientX, event.clientY, bounds, 100, 100);
@@ -108,19 +112,22 @@ export default function FloorPlanCanvas({
       return;
     }
     if (!Array.isArray(payload) || payload[0] !== floorPlanId || typeof payload[1] !== "string") return;
+    const existing = placements.find(item => item.itemId === payload[1]);
+    if (existing && !canAdjustPlacement(existing)) return;
     onPlaceItem(payload[1], ...point, source.revision, true);
   }
 
   function handleKeyboardPlacement(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canPlace || !source || !selectedHvac || selectedPlacement?.locked) return;
+    if (!canPlace || !source || !selectedHvac || selectedPlacement?.locked || !selectedAdjustable) return;
     const values = new FormData(event.currentTarget);
     onPlaceItem(selectedHvac.hvacId, Number(values.get("x")), Number(values.get("y")), source.revision);
   }
 
   function handlePointerDown(event: PointerEvent<HTMLDivElement>, placement: FloorPlanPlacement) {
     const bounds = imageRef.current?.getBoundingClientRect();
-    if (!canPlace || !bounds || event.button !== 0 || markerDrag.current || placement.locked || savingItemId === placement.itemId) return;
+    if (!canPlace || !bounds || event.button !== 0 || markerDrag.current || placement.locked ||
+        !canAdjustPlacement(placement) || savingItemId === placement.itemId) return;
     event.stopPropagation();
     event.currentTarget.setPointerCapture(event.pointerId);
     markerDrag.current = {
@@ -177,11 +184,12 @@ export default function FloorPlanCanvas({
     const isSaving = savingItemId === placement.itemId;
     const isDraft = drafts.some((item) => item.itemId === placement.itemId);
     const disabled = placementControlsDisabled || isSaving;
+    const adjustable = canAdjustPlacement(placement);
 
     return (
       <div
         key={placement.itemId}
-        className={`absolute ${canPlace && !placement.locked ? "cursor-grab active:cursor-grabbing" : ""}`}
+        className={`absolute ${canPlace && adjustable && !placement.locked ? "cursor-grab active:cursor-grabbing" : ""}`}
         style={{
           left: `${placement.x}%`,
           top: `${placement.y}%`,
@@ -244,7 +252,7 @@ export default function FloorPlanCanvas({
               {isDraft && <p className="text-[11px] text-amber-200">Unsaved position</p>}
             </div>
 
-            {canAlign && !placement.locked && (
+            {canAlign && adjustable && !placement.locked && placement.mountingMode !== "WALL" && (
               <button type="button" title="Placement settings" aria-label={`Placement settings for ${hvacName}`}
                 onPointerDown={(event) => event.stopPropagation()}
                 onClick={() => setSettingsItemId((id) => id === placement.itemId ? undefined : placement.itemId)}
@@ -264,7 +272,8 @@ export default function FloorPlanCanvas({
     );
   }
 
-  const settings = sourceReady && sourcePlacements.find((item) => item.itemId === settingsItemId && !item.locked);
+  const settings = sourceReady && sourcePlacements.find((item) => item.itemId === settingsItemId && !item.locked &&
+    item.mountingMode !== "WALL" && canAdjustPlacement(item));
   const settingsDefaults = equipmentDimensions[equipmentSubtype(hvacMap.get(settingsItemId ?? ""))];
 
   const wrapper = (
@@ -296,13 +305,15 @@ export default function FloorPlanCanvas({
               value={settings.rotationDegrees ?? ""}
               onChange={(event) => onVisualChange(settings.itemId, "rotationDegrees", event.target.value === "" ? null : event.target.valueAsNumber)} />
           </label>
-          <label className="grid gap-1">Mounting elevation (m)
+          {!settings.mountingMode && <label className="grid gap-1">Mounting elevation (m)
             <input type="number" min={0} max={100} step="any" placeholder={String(settingsDefaults.elevation)}
               className="w-28 rounded-lg border border-white/20 bg-slate-950 p-2"
               value={settings.mountingElevationMeters ?? ""}
               onChange={(event) => onVisualChange(settings.itemId, "mountingElevationMeters", event.target.value === "" ? null : event.target.valueAsNumber)} />
-          </label>
-          <p className="w-full text-xs text-slate-400">Clear a field to use the model default. Mounting elevation is measured from the floor to the equipment base.</p>
+          </label>}
+          <p className="w-full text-xs text-slate-400">{settings.mountingMode
+            ? "Use 3D to edit the mounting configuration."
+            : "Clear a field to use the model default. Mounting elevation is measured from the floor to the equipment base."}</p>
         </fieldset>
       )}
       {!source && <p className="text-sm text-amber-200">
@@ -314,11 +325,12 @@ export default function FloorPlanCanvas({
       {source && !sourceReady && <p className="text-sm text-amber-200">
         Verified placement requires the original floor plan image to pass verification.
       </p>}
-      {canPlace && <p className="text-sm text-slate-300">Drag equipment from the sidebar onto the plan. Drag an unlocked marker to adjust its position.</p>}
+      {canPlace && <p className="text-sm text-slate-300">{allowSidebarDrop && "Drag equipment from the sidebar onto the plan. "}
+        Drag an unlocked marker to adjust its position.</p>}
       {canAlign && selectedHvac && (
         <div ref={alignmentGuide} tabIndex={-1} className="rounded-xl border border-cyan-400/25 bg-cyan-950/50 p-3 text-sm text-cyan-100">
           <p className="font-semibold">Place {selectedHvac.hvacName ?? selectedHvac.name}</p>
-          {sourceReady && (selectedPlacement?.locked ? (
+          {sourceReady && (!selectedAdjustable ? <p>Use 3D to adjust this wall attachment.</p> : selectedPlacement?.locked ? (
             <>
               <p>Unlock this placement before choosing a position.</p>
               <BmsButton type="button" variant="secondary" size="sm" className="mt-2"
@@ -353,7 +365,7 @@ export default function FloorPlanCanvas({
             verifiedRaster={verifiedRaster} source={source} imageRef={imageRef}
             onReady={(ready) => setVerifiedPlanKey(ready ? sourceKey : undefined)}
             fallback={resolvedImageUrl && wrapper}
-            onPick={canPlace && selectedHvac && !selectedPlacement?.locked ? (event) => {
+            onPick={canPlace && selectedHvac && !selectedPlacement?.locked && selectedAdjustable ? (event) => {
               const point = pointInSourceImage(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect(), 100, 100);
               if (point) onPlaceItem(selectedHvac.hvacId, ...point, source.revision);
             } : undefined}>
@@ -365,7 +377,7 @@ export default function FloorPlanCanvas({
         <div key={draft.itemId} className="rounded-xl border border-cyan-400/25 bg-cyan-950/50 p-3 text-sm text-cyan-100">
           <p className="font-semibold">Review placement for {draft.itemName}</p>
           <div className="mt-2 flex flex-wrap gap-2">
-            {sourceReady && sourceDrafts.includes(draft) && (
+            {sourceReady && sourceDrafts.includes(draft) && canAdjustPlacement(draft) && (
               <>
                 <BmsButton type="button" variant="primary" size="sm"
                   disabled={placementControlsDisabled || savingItemId === draft.itemId}

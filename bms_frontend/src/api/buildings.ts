@@ -2,6 +2,7 @@ import { api } from "./http";
 import { serializeFloorPlanPlacement } from "./bms";
 import type { FloorPlanPlacement, UpsertFloorPlanPlacementRequest } from "@/components/FloorPlan/types/floorplan.types";
 import { hasNavigationRole } from "@/utils/siteNavigation";
+import type { GeometryDocument } from "@/components/FloorPlan/Model/geometry";
 
 export type BuildingScope = { tenantId: string; siteId: string };
 export const levelTypes = ["GROUND", "UPPER", "BASEMENT", "ROOF", "TERRACE"] as const;
@@ -77,10 +78,16 @@ export type GenerationInput = {
   levelId?: string; floorPlanId?: string; sourceRevision: number; sourceSha256: string;
   drawingId?: string; region?: PixelRectangle; newLevel?: LevelRequest;
 };
+type RestartFloor = Pick<GenerationFloor, "levelId" | "floorPlanId" | "sourceRevision" | "sourceSha256"> & {
+  modelRevisionId: string; reviewedHeadRevisionId?: string;
+};
 export type GenerationFloor = {
   levelId: string; floorPlanId: string; sourceRevision: number; sourceSha256: string;
-  state: string; modelRevisionId: string | null; modelUrl: string | null; diagnostics: DrawingDiagnostic[];
+  state: string; modelRevisionId: string | null; latestModelRevisionId: string | null;
+  modelUrl: string | null; diagnostics: DrawingDiagnostic[];
 };
+export const hasNewerModelRevision = (floor: GenerationFloor) =>
+  floor.diagnostics.some(item => item.code === "NEWER_MODEL_REVISION");
 export type AlignmentSuggestion = {
   levelId: string; referenceLevelId: string; offsetXMeters: number; offsetYMeters: number;
   orientationDegrees: number; confidence: string; evidence: string;
@@ -205,12 +212,21 @@ export const buildingsApi = {
     read<BuildingGeneration[]>(operationPath(scope, id), signal),
   generate: (scope: BuildingScope, id: string, idempotencyKey: string, floors: GenerationInput[]) =>
     api<BuildingGeneration>(operationPath(scope, id), json("POST", { idempotencyKey, floors })),
+  restart: (scope: BuildingScope, generation: BuildingGeneration, idempotencyKey: string, floors: RestartFloor[]) =>
+    api<BuildingGeneration>(operationPath(scope, generation.buildingId), json("POST", {
+      idempotencyKey, floors, predecessorOperationId: generation.operationId,
+      expectedPredecessorDraftVersion: generation.draftVersion,
+    })),
   draft: (scope: BuildingScope, id: string, operation: string, signal?: AbortSignal) =>
     read<BuildingDraft>(`${buildingPath(scope, id)}/model?view=draft&operationId=${encodeURIComponent(operation)}`, signal),
   snapshot: (scope: BuildingScope, id: string, signal?: AbortSignal) =>
     read<PublishedSnapshot>(`${buildingPath(scope, id)}/model?includeSnapshot=true`, signal),
   draftFloor: (scope: BuildingScope, id: string, operation: string, level: string, signal?: AbortSignal) =>
     read<unknown>(`${floorPath(scope, id, operation, level)}/model`, signal),
+  correctFloor: (scope: BuildingScope, id: string, operation: string, level: string,
+    request: { expectedDraftVersion: number; expectedModelRevisionId: string; expectedRevisionNo: number; geometry: GeometryDocument },
+    signal: AbortSignal) =>
+    api<unknown>(`${floorPath(scope, id, operation, level)}/corrections`, { ...json("POST", request), signal }),
   align: (scope: BuildingScope, id: string, operation: string, level: string,
     request: Omit<LevelRequest, "floorPlanId"> & { expectedDraftVersion: number }) =>
     api<BuildingGeneration>(`${floorPath(scope, id, operation, level)}/alignment`, json("PATCH", request)),

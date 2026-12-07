@@ -1,30 +1,18 @@
-import { useEffect, useMemo, useReducer, useRef, useState, type FormEvent } from "react";
-import { buildingError, buildingsApi, levelTypes, type Building, type BuildingModel, type BuildingScope,
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type FormEvent } from "react";
+import { buildingError, buildingsApi, hasNewerModelRevision, levelTypes, type Building, type BuildingModel, type BuildingScope,
   type Level, type LevelRequest, type BuildingGeneration, type DraftPlacement, type PublishedSnapshot } from "@/api/buildings";
+import { floorPlanModelApi } from "@/api/floorPlanModel";
 import type { HvacDto } from "@/api/bms";
-import { isAlignedPlacement } from "@/components/Equipment/equipmentPlacement";
 import { actionClass, fieldClass } from "./FloorPlanUploadValidation";
 import BuildingAssembly, { snapshotFloors, type LoadedFloor } from "./Model/BuildingAssembly";
 import { decodeFloorPlanDraft } from "./Model/geometry";
 import BuildingSetup, { pendingReplacements } from "./BuildingSetup";
 import BuildingGenerationReview, { type DraftRead } from "./BuildingGenerationReview";
 import BuildingEquipmentConfiguration from "./BuildingEquipmentConfiguration";
-import FloorPlanModelPanel from "./Model/FloorPlanModelPanel";
+import FloorPlanModelPanel, { buildingCorrectionScope } from "./Model/FloorPlanModelPanel";
 import { hasDraftCorrections } from "./Model/useFloorPlanModel";
 
 const statusLabels = { MISSING: "Missing floor plan", UNPUBLISHED: "Unpublished", STALE: "Stale", PUBLISHED: "Published" };
-type SavedPlacement = Pick<DraftPlacement["placement"], "itemId" | "itemType" | "itemName">;
-type CorrectionReview = { previousOperationId: string; placements: SavedPlacement[] };
-
-function readCorrectionReview(key: string): CorrectionReview | undefined {
-  try {
-    const value = JSON.parse(localStorage.getItem(key) ?? "null") as CorrectionReview | null;
-    if (typeof value?.previousOperationId === "string" && Array.isArray(value.placements)) return value;
-  } catch {
-    return undefined;
-  }
-}
-
 const levelLabels = { GROUND: "Ground", UPPER: "Upper", BASEMENT: "Basement", ROOF: "Roof", TERRACE: "Terrace" };
 
 type Section = "setup" | "equipment" | "live" | "advanced";
@@ -112,7 +100,7 @@ export default function BuildingWorkspace({ scope, administrator, selectedPlanId
       {administrator && section === "setup" && (registering || !selected && !!buildings) &&
         <BuildingSetup key="new-building" scope={scope} onBuilding={selectImported} onGenerated={() => undefined} />}
       {!administrator && buildings?.length === 0 && <p>No buildings or floor plans are available for this site.</p>}
-      {selected && !registering && <WorkspaceBuilding key={selected.buildingId} building={selected} scope={scope}
+      {selected && !registering && <WorkspaceBuilding key={JSON.stringify([tenantId, siteId, selected.buildingId])} building={selected} scope={scope}
         administrator={administrator} section={section} onSection={setSection} hvacs={hvacs} onOpenFloor={onOpenFloor}
         pendingRepairs={pendingRepairs} onPendingRepairs={setPendingRepairs}
         reload={reload} onRefresh={() => setReload(value => value + 1)} onBuilding={updateBuilding}
@@ -152,27 +140,23 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
   const [show2D, setShow2D] = useState(false);
   const [published, setPublished] = useState(false);
   const [geometryFloor, setGeometryFloor] = useState("");
-  const [correctedOperations, setCorrectedOperations] = useState<ReadonlySet<string>>(() => new Set());
-  const [correctionReviews, setCorrectionReviews] = useState<Record<string, CorrectionReview>>({});
-  const correctionKey = `building-correction-review:${tenantId}/${siteId}/${id}/`;
-  const correctionReview = useMemo(() => operation
-    ? correctionReviews[operation] ?? readCorrectionReview(correctionKey + operation) : undefined,
-  [correctionKey, correctionReviews, operation]);
   const [rebasing, setRebasing] = useState(false);
   const [rebaseError, setRebaseError] = useState("");
+  const [restartPreview, setRestartPreview] = useState<{ key: string; floors: LoadedFloor[] }>();
+  const [keepPublished, setKeepPublished] = useState<string[]>([]);
+  const restartAttempt = useRef<{ selection: string; idempotencyKey: string }>(undefined);
   const current = read?.draft.generation.operationId === operation ? read : undefined;
+  const generation = current?.draft.generation;
+  const currentPublication = snapshot?.activationVersion === generation?.activationVersion ? snapshot : undefined;
   const [, refreshGeometryStatus] = useReducer((version: number) => version + 1, 0);
-  const unsavedFloors = current?.draft.generation.floors.filter(({ floorPlanId }) =>
-    hasDraftCorrections({ ...scope, floorPlanId })) ?? [];
+  const unsavedFloors = generation?.floors.filter(({ floorPlanId, levelId }) =>
+    hasDraftCorrections(buildingCorrectionScope({ ...scope, floorPlanId }, operation, levelId))) ?? [];
   const pending = current?.revision !== revision || !!draftError;
-  const corrected = correctedOperations.has(operation);
-  const missingPlacements = correctionReview?.placements.filter(({ itemId, itemType }) =>
-    !current?.staged.some(({ placement, levelId, floorPlanId }) => {
-      const floor = current.draft.generation.floors.find((item) => item.levelId === levelId && item.floorPlanId === floorPlanId);
-      return placement.itemId === itemId && placement.itemType === itemType && !!floor &&
-        isAlignedPlacement(placement, floor.sourceRevision);
-    })) ?? [];
   const liveFloors = useMemo(() => snapshot && snapshotFloors(snapshot), [snapshot]);
+  const newerFloors = generation?.floors.filter(hasNewerModelRevision) ?? [];
+  const restartKey = JSON.stringify([operation, generation?.draftVersion,
+    newerFloors.map(floor => [floor.levelId, floor.latestModelRevisionId])]);
+  const inspectedFloors = restartPreview?.key === restartKey ? restartPreview.floors : undefined;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -182,7 +166,7 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
       if (!controller.signal.aborted) setLiveError(buildingError(failure, "Could not load the published building."));
     });
     return () => controller.abort();
-  }, [id, reload, siteId, tenantId]);
+  }, [generation?.activationVersion, id, reload, siteId, tenantId]);
 
   useEffect(() => {
     if (!manage) return;
@@ -256,15 +240,23 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
       const active = snapshot?.floors.find(item => item.levelId === levelId);
       const activeLevel = snapshot?.model.levels.find(item => item.level.levelId === levelId);
       const staged = current.staged.filter(item => item.levelId === levelId && item.floorPlanId === floor.entry.level.floorPlanId);
-      const retained = (active?.placements ?? []).filter(item =>
-        !current.staged.some(draft => draft.placement.itemId === item.itemId) &&
-        (activeLevel?.level.floorPlanId === floor.entry.level.floorPlanId || current.draft.placements.some(placement =>
-          placement.levelId === levelId && placement.itemId === item.itemId && !placement.decisionRequired)));
+      const retained = (active?.placements ?? []).flatMap(item => {
+        if (current.staged.some(({ placement }) => placement.itemId === item.itemId && placement.itemType === item.itemType)) return [];
+        const compatible = current.draft.generation.activationVersion === snapshot?.activationVersion &&
+          current.draft.placements.some(placement => placement.levelId === levelId && placement.itemId === item.itemId &&
+            placement.itemType === item.itemType && placement.status === "COMPATIBLE" && !placement.decisionRequired);
+        if (compatible) return [{
+          ...item,
+          ...(item.coordinateFrame === "SOURCE_IMAGE_PERCENT_V1" ? { sourceRevision: floor.draft.sourceRevision } : {}),
+          ...(item.wallId ? { wallModelRevisionId: floor.draft.revisionId, wallReferenceStatus: "CURRENT" as const } : {}),
+        }];
+        return activeLevel?.level.floorPlanId === floor.entry.level.floorPlanId ? [item] : [];
+      });
       return { ...floor, placements: [...retained, ...staged.map(item => item.placement)] };
     }) };
   }, [current, snapshot]);
 
-  function refreshDraft() { setRevision(value => value + 1); }
+  const refreshDraft = useCallback(() => setRevision(value => value + 1), []);
 
   function openGeneration(next: BuildingGeneration) {
     setOperations(items => [next, ...(items ?? []).filter(item => item.operationId !== next.operationId)]);
@@ -276,40 +268,68 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
     void buildingsApi.get(scope, id).then(onBuilding).catch(() => onRefresh());
   }
 
-  async function reviewCorrectedGeometry() {
-    if (!current || pending || rebasing || pendingRepairs || current.draft.generation.floors.some(({ floorPlanId }) =>
-      hasDraftCorrections({ ...scope, floorPlanId }))) return;
+  async function inspectNewerFloors() {
+    if (!current || pending || rebasing || !newerFloors.length) return;
     setRebasing(true);
     setRebaseError("");
     try {
-      const generation = await buildingsApi.generate(scope, id, crypto.randomUUID(), current.draft.generation.floors
-        .map(({ levelId, floorPlanId, sourceRevision, sourceSha256 }) => ({ levelId, floorPlanId, sourceRevision, sourceSha256 })));
-      const placements = new Map(correctionReview?.placements.map((item) => [item.itemId, item]));
-      for (const { placement: { itemId, itemType, itemName } } of current.staged) {
-        placements.set(itemId, { itemId, itemType, itemName });
+      const signal = AbortSignal.timeout(12_000);
+      const floors = await Promise.all(newerFloors.map(async floor => {
+        const plan = { ...scope, floorPlanId: floor.floorPlanId };
+        const entry = current.draft.model.levels.find(item => item.level.levelId === floor.levelId);
+        const matchesHead = (model: LoadedFloor["draft"] | undefined) => model &&
+          model.revisionId === floor.latestModelRevisionId && model.sourceSha256.toLowerCase() === floor.sourceSha256.toLowerCase();
+        let draft = await floorPlanModelApi.getDraft(plan, signal, floor.sourceRevision).catch(error => {
+          if (typeof error === "object" && error && "status" in error && error.status === 404) return undefined;
+          throw error;
+        });
+        if (!matchesHead(draft)) draft = await floorPlanModelApi.getPublishedRevision(plan, signal, floor.sourceRevision);
+        if (!entry || !draft || !matchesHead(draft)) throw new Error("The newer floor revision changed. Refresh the building draft.");
+        return { entry, draft, placements: [] };
+      }));
+      setRestartPreview({ key: restartKey, floors });
+      setKeepPublished([]);
+    } catch (failure) {
+      setRebaseError(buildingError(failure, "Could not inspect the newer floor models."));
+    } finally { setRebasing(false); }
+  }
+
+  async function restartReview() {
+    if (!generation?.complete || pending || rebasing || pendingRepairs || unsavedFloors.length ||
+        hasPendingReplacements || (newerFloors.length && !inspectedFloors)) return;
+    setRebasing(true);
+    setRebaseError("");
+    try {
+      const floors = generation.floors.map(({ levelId, floorPlanId, sourceRevision, sourceSha256, modelRevisionId, latestModelRevisionId }) => {
+        const inspected = inspectedFloors?.find(floor => floor.entry.level.levelId === levelId)?.draft;
+        const publishedRevision = currentPublication?.floors.find(floor => floor.levelId === levelId)?.modelRevisionId;
+        const selected = inspected && !(keepPublished.includes(levelId) && publishedRevision === modelRevisionId)
+          ? inspected.revisionId : modelRevisionId;
+        if (!selected) throw new Error("Every floor needs a selected model revision before restarting review.");
+        return { levelId, floorPlanId, sourceRevision, sourceSha256, modelRevisionId: selected,
+          reviewedHeadRevisionId: latestModelRevisionId && latestModelRevisionId !== modelRevisionId ? latestModelRevisionId : undefined };
+      });
+      const selection = JSON.stringify([operation, generation.draftVersion, floors]);
+      if (restartAttempt.current?.selection !== selection) {
+        restartAttempt.current = { selection, idempotencyKey: crypto.randomUUID() };
       }
-      const review: CorrectionReview = {
-        previousOperationId: operation, placements: [...placements.values()],
-      };
-      setCorrectionReviews(items => ({ ...items, [generation.operationId]: review }));
-      try {
-        localStorage.setItem(correctionKey + generation.operationId, JSON.stringify(review));
-      } catch {
-        // The current workspace still tracks placements when browser storage is unavailable.
-      }
-      openGeneration(generation);
+      openGeneration(await buildingsApi.restart(scope, generation, restartAttempt.current.idempotencyKey, floors));
     } catch (failure) {
       setRebaseError(buildingError(failure, "Could not start a new review with these floor sources."));
+      refreshDraft();
     } finally { setRebasing(false); }
   }
 
   const displayLevels = building.virtual ? building.levels.map(level => ({ level })) :
     snapshot?.model.levels.filter(entry => entry.modelStatus === "PUBLISHED") ?? [];
   const canOpen2D = displayLevels.some(({ level }) => !!level.floorPlanId);
-  const canRestartReview = !!current && current.draft.generation.baseActivationVersion !== current.draft.generation.activationVersion;
+  const canRestartReview = generation && (newerFloors.length > 0 || generation.baseActivationVersion !== generation.activationVersion);
   const draftSelector = operations?.filter(item => item.state !== "PUBLISHED" && (!published || item.operationId !== operation)) ?? [];
   const hasPendingReplacements = !!operation && pendingReplacements(scope, operation).length > 0;
   const editorFloor = assembled?.floors.find(item => item.entry.level.levelId === geometryFloor);
+  const editorSelection = generation?.floors.find(floor => floor.levelId === geometryFloor);
+  const restartDisabled = pending || rebasing || pendingRepairs || !generation?.complete ||
+    unsavedFloors.length > 0 || hasPendingReplacements;
 
   return <div className="space-y-4">
     {section === "live" && <>
@@ -336,8 +356,7 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
           }}>
             <option value="">Start a new draft</option>
             {draftSelector.map((item, index) => <option key={item.operationId} value={item.operationId}>
-              {item.operationId === correctionReview?.previousOperationId ? "Previous draft" :
-                index === 0 ? "Latest draft" : `Draft ${index + 1}`} · {item.operationId.slice(0, 8)}
+              {index === 0 ? "Latest draft" : `Draft ${index + 1}`} · {item.operationId.slice(0, 8)}
             </option>)}
           </select>
         </label>
@@ -346,35 +365,38 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
       </div>
       {draftError && <p role="alert">{draftError}</p>}
       {operation && !current && !draftError && <p role="status">Loading building draft…</p>}
-      {section === "setup" && canRestartReview && <>
-        <button type="button" className={actionClass} disabled={pending || rebasing || unsavedFloors.length > 0}
-          onClick={() => void reviewCorrectedGeometry()}>Start review against the current publication</button>
+      {section === "setup" && canRestartReview && <div className="space-y-2">
+        {newerFloors.length > 0 && !inspectedFloors && <button type="button" className={actionClass}
+          disabled={pending || rebasing} onClick={() => void inspectNewerFloors()}>Inspect newer floor models</button>}
+        {inspectedFloors && <section className="space-y-2" aria-label="Newer saved floor models">
+          {inspectedFloors.map(({ entry, draft }) => {
+            const levelId = entry.level.levelId;
+            const selected = newerFloors.find(floor => floor.levelId === levelId)?.modelRevisionId;
+            const canKeep = !!selected && currentPublication?.floors.some(floor => floor.levelId === levelId && floor.modelRevisionId === selected);
+            return <div key={levelId}>
+              <p>{entry.level.name} · Newer saved revision {draft.revisionNo}</p>
+              {canKeep && <label className="flex items-center gap-2">
+                <input type="checkbox" checked={keepPublished.includes(levelId)} disabled={rebasing}
+                  onChange={event => setKeepPublished(items => event.target.checked ? [...items, levelId] : items.filter(item => item !== levelId))} />
+                Keep the selected published revision for this floor
+              </label>}
+            </div>;
+          })}
+          <BuildingAssembly scope={scope} levels={inspectedFloors.map(floor => floor.entry)} hvacs={[]}
+            supplied={{ floors: inspectedFloors, failures: [] }} draftPreview />
+        </section>}
+        <button type="button" className={actionClass} disabled={restartDisabled || (newerFloors.length > 0 && !inspectedFloors)}
+          onClick={() => void restartReview()}>Restart building review</button>
         {rebaseError && <p role="alert">{rebaseError}</p>}
-      </>}
+      </div>}
     </>}
-    {section === "setup" && manage && unsavedFloors.length > 0 && (
-      <p role="status">Return to Advanced Settings to save or cancel unsaved floor corrections before publishing.</p>
-    )}
-    {(section === "setup" || section === "equipment") && manage && corrected && (
-      <p role="status">This review uses an earlier floor revision. Open Advanced Settings and select Review corrected building draft to review your saved changes.</p>
-    )}
-    {(section === "setup" || section === "equipment") && manage && correctionReview && (
-      <div className="space-y-2 rounded-lg border border-white/15 p-3">
-        <p>Recheck the corrected floors, scale, height, alignment and equipment. Confirm any placement decisions during building review.</p>
-        {missingPlacements.length > 0 && !pending && <>
-          <p>Before publishing, place and save {missingPlacements.map(({ itemName }) => itemName).join(", ")} in this draft.
-            Use the earlier drafts as a reference for their saved positions.</p>
-          {section === "setup" && <button type="button" className={actionClass}
-            onClick={() => onSection("equipment")}>Open equipment configuration</button>}
-        </>}
-      </div>
-    )}
     {section === "setup" && manage && assembled && hasPendingReplacements && <BuildingSetup
       key={`replacement/${operation}`} scope={scope} building={building} resumeGeneration={assembled.draft.generation}
       onBuilding={async () => building} onGenerated={openGeneration} />}
     {section === "setup" && (manage ? operation ? assembled && <BuildingGenerationReview key={operation} scope={scope}
-      result={assembled} hvacs={hvacs} published={snapshot}
-      busy={pending || hasPendingReplacements || corrected || missingPlacements.length > 0 || unsavedFloors.length > 0} onChange={refreshDraft}
+      result={assembled} hvacs={hvacs} published={currentPublication}
+      busy={pending || rebasing} unsavedCorrections={unsavedFloors.length > 0} pendingReplacements={hasPendingReplacements}
+      onChange={refreshDraft}
       onEquipment={() => onSection("equipment")} onPublished={() => {
         setOperations(items => items?.filter(item => item.operationId !== operation));
         setOperation("");
@@ -387,7 +409,7 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
         onGenerated={openGeneration} /> : <p>Register a building to configure and publish a coordinated model.</p>)}
     {section === "equipment" && (manage && assembled ? <BuildingEquipmentConfiguration key={operation} scope={scope}
       generation={assembled.draft.generation} floors={assembled.floors} hvacs={hvacs} staged={assembled.staged}
-      pending={pending} onChange={refreshDraft} onReview={() => onSection("setup")} /> : !operation &&
+      placementReview={assembled.draft.placements} pending={pending} onChange={refreshDraft} onReview={() => onSection("setup")} /> : !operation &&
       <p>Generate a building draft to configure equipment.</p>)}
     {section === "advanced" && administrator && <>
       {current && current.floors.length > 0 && <div className="space-y-2">
@@ -398,21 +420,15 @@ function WorkspaceBuilding({ building, scope, administrator, section, onSection,
             {current.floors.map(item => <option key={item.entry.level.levelId} value={item.entry.level.levelId}>{item.entry.level.name}</option>)}
           </select>
         </label>
-        {editorFloor?.entry.level.floorPlanId && <FloorPlanModelPanel scope={{ ...scope, floorPlanId: editorFloor.entry.level.floorPlanId }}
+        {editorFloor && editorSelection && generation && <FloorPlanModelPanel scope={{ ...scope, floorPlanId: editorSelection.floorPlanId }}
           audience="admin" geometryOnly equipment={{ hvacs, placements: editorFloor.placements }}
+          buildingDraft={{ buildingId: id, operationId: operation, levelId: geometryFloor, draftVersion: generation.draftVersion,
+            model: editorFloor.draft, published: liveFloors?.floors.find(floor => floor.entry.level.levelId === geometryFloor)?.draft,
+            pending: pending || generation.state === "PUBLISHED" || editorSelection.state !== "READY",
+            newerRevision: !!editorSelection.latestModelRevisionId && editorSelection.latestModelRevisionId !== editorSelection.modelRevisionId,
+            wallHeightMeters: editorFloor.entry.level.defaultWallHeightMeters }}
           onPendingRepairs={onPendingRepairs} onWorkingChange={refreshGeometryStatus}
-          onGeometrySaved={() => setCorrectedOperations(items => new Set([...items, operation]))}>{null}</FloorPlanModelPanel>}
-        {corrected && <>
-          <p>Saving corrections creates a floor revision. Start a fresh building review to include it, then confirm floor scale,
-            height, alignment and equipment positions before publishing.</p>
-          <p>Saved equipment placements stay with the previous draft. Select it from Building draft to check their positions,
-            then place and save those items in the corrected draft.</p>
-          {unsavedFloors.length > 0 && <p>Save or cancel the remaining floor corrections before starting a fresh review.</p>}
-          <button type="button" className={actionClass}
-            disabled={pending || rebasing || pendingRepairs || unsavedFloors.length > 0}
-            onClick={() => void reviewCorrectedGeometry()}>Review corrected building draft</button>
-        </>}
-        {rebaseError && <p role="alert">{rebaseError}</p>}
+          onGeometrySaved={refreshDraft} onGeometryRefresh={refreshDraft}>{null}</FloorPlanModelPanel>}
       </div>}
       {advanced}
     </>}
