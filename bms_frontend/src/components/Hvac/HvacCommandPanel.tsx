@@ -9,12 +9,13 @@ import {
   type EdgeCommandResponse,
   type HvacCommandType,
   type HvacProtocol,
+  type HvacPointMappingResponse,
   type PhysicalHvacCommandRequest,
 } from "@/api/bms";
 import { BmsButton, BmsCard, BmsInput, BmsSelect } from "@/components/UI";
 
 import { keycloak, onSessionLoss } from "@/keycloak";
-import { createR1DemoCommand, isDemoOpen } from "@/api/r1Demo";
+import { createR1DemoCommand, isDemoOpen, type R1DemoCommand } from "@/api/r1Demo";
 import { preflightPhysicalHvacCommand, type PhysicalPreflightRequest } from "@/api/physicalHvacPreflight";
 import { HvacManufacturerPointsApi } from "@/api/hvacManufacturerPoints";
 import type { HvacLifecycleStatus } from "@/types/hvac";
@@ -177,7 +178,6 @@ export default function HvacCommandPanel({
   }, tenantId, siteId);
   const lifecycleStatus = observedStatus === "INACTIVE" || observedStatus === "DECOMMISSIONED"
     ? observedStatus : lifecycle?.scope === lifecycleScope ? lifecycle.status : undefined;
-  const canSendCommand = hasCommandTarget && !historyOnly && lifecycleStatus === "ACTIVE";
 
   const readLifecycle = useCallback(async () => {
     if (!hvacId || !tenantId || !siteId || historyOnly || !keycloak.authenticated) return;
@@ -198,6 +198,26 @@ export default function HvacCommandPanel({
   const isProduction = import.meta.env.PROD;
   const demo = useR1DemoState(tenantId, siteId, edgeControllerId);
   const demoReady = demo.root && isDemoOpen(demo.state, edgeControllerId);
+  const mappingScope = JSON.stringify([tenantId, siteId, edgeControllerId, hvacId, selectedHvac?.externalDeviceId]);
+  const [mappingSnapshot, setMappingSnapshot] = useState<{ scope: string; value: HvacPointMappingResponse } | null>(null);
+  const [mappingRefresh, setMappingRefresh] = useState(0);
+  useEffect(() => {
+    if (!isSimulator || !demo.root || !hvacId || !tenantId || !siteId) return;
+    let cancelled = false;
+    setMappingSnapshot(null);
+    void BmsApi.getHvacPointMapping(tenantId, siteId, hvacId).then(value => {
+      if (!cancelled && value && value.tenantId === tenantId && value.siteId === siteId &&
+          value.hvacId === hvacId && value.edgeControllerId === edgeControllerId &&
+          value.externalDeviceId === selectedHvac?.externalDeviceId && value.protocol === "SIMULATOR") {
+        setMappingSnapshot({ scope: mappingScope, value });
+      }
+    }).catch(() => { if (!cancelled) setMappingSnapshot(null); });
+    return () => { cancelled = true; };
+  }, [isSimulator, demo.root, tenantId, siteId, hvacId, edgeControllerId, selectedHvac?.externalDeviceId, mappingScope, mappingRefresh]);
+  const mapping = mappingSnapshot?.scope === mappingScope && mappingSnapshot.value.enabled === true
+    ? mappingSnapshot.value : null;
+  const canSendCommand = hasCommandTarget && !historyOnly && lifecycleStatus === "ACTIVE" &&
+    (!isSimulator || mapping !== null);
   const demoMessages = {
     ready: "Last verified DEMO/OPEN. Commands require current verification.",
     pending: "Verification in progress. Commands are disabled.",
@@ -229,8 +249,10 @@ export default function HvacCommandPanel({
   const physicalContext = JSON.stringify([tenantId, siteId, edgeControllerId, selectedHvac?.hvacId, protocol, selectedHvac?.externalDeviceId]);
   const latestPhysical = useRef({ context: physicalContext, authorized: physicalAvailable });
   latestPhysical.current = { context: physicalContext, authorized: physicalAvailable };
-  const canSetSetpoint = isSimulator ? demoReady : physicalAvailable;
-  const canSetOnOff = isSimulator ? demoReady : physicalAvailable;
+  const canSetSetpoint = isSimulator ? demoReady && mapping?.writableSetpoint === true &&
+    mapping.setpointPoint === "simulator.setpoint" : physicalAvailable;
+  const canSetOnOff = isSimulator ? demoReady && mapping?.writableOnoff === true &&
+    mapping.onoffPoint === "simulator.on_state" : physicalAvailable;
   const generation = useRef(0);
   const commandBusy = useRef(false);
   useEffect(() => {
@@ -291,10 +313,11 @@ export default function HvacCommandPanel({
     return false;
   }
 
-  const canRestart = isAdmin || isSiteManager || isTechnician;
+  const canRestart = isSimulator ? demoReady && mapping?.writableRestart === true
+    : isAdmin || isSiteManager || isTechnician;
 
-  const canSimulateFault = isAdmin && isSimulator && !isProduction;
-  const canClearFault = isSimulator && (isAdmin || isSiteManager) && !isProduction;
+  const canSimulateFault = isSimulator && demoReady && !isProduction;
+  const canClearFault = isSimulator && demoReady && !isProduction;
 
   function buildCustomDateTime(
     date: string,
@@ -781,7 +804,7 @@ export default function HvacCommandPanel({
 
     const current = generation.current;
     commandBusy.current = true;
-    const isDemoCommand = isSimulator && (commandType === "SET_ON_OFF" || commandType === "SET_SETPOINT");
+    const isDemoCommand = isSimulator;
     try {
       setLoading(true);
       setStatusMessage(null);
@@ -802,9 +825,14 @@ export default function HvacCommandPanel({
           demo.invalidate();
           throw new Error("R1 DEMO activation changed. Review current state before submitting.");
         }
-        const request = commandType === "SET_ON_OFF"
+        const request: R1DemoCommand | null = commandType === "SET_ON_OFF"
           ? { commandType: "SET_ON_OFF" as const, payload: { value: Boolean(value) } }
-          : { commandType: "SET_SETPOINT" as const, payload: { value: Number(value) } };
+          : commandType === "SET_SETPOINT"
+            ? { commandType: "SET_SETPOINT" as const, payload: { value: Number(value) } }
+            : commandType === "RESTART_HVAC" || commandType === "SIMULATE_FAULT" || commandType === "CLEAR_FAULT"
+              ? { commandType, payload: {} }
+              : null;
+        if (!request) return;
         const result = await createR1DemoCommand(tenantId, siteId, {
           ...request, activationId: fresh.activationId!, hvacId: selectedHvac.hvacId!,
         });
@@ -981,7 +1009,7 @@ export default function HvacCommandPanel({
           className={`col-start-1 row-start-1 ${status === demoStatus ? "visible" : "invisible"}`}
         >{message}</p>)}
       </div>}
-      {isSimulator && demo.root && <div className="mb-4 flex flex-wrap gap-2"><BmsButton disabled={loading} onClick={() => void demo.refresh()}>Refresh DEMO state</BmsButton></div>}
+      {isSimulator && demo.root && <div className="mb-4 flex flex-wrap gap-2"><BmsButton disabled={loading} onClick={() => { setMappingRefresh(revision => revision + 1); void demo.refresh(); }}>Refresh DEMO state</BmsButton></div>}
       {!hasCommandTarget && (
         <BmsCard
           variant="glass"

@@ -11,7 +11,8 @@ export type R1State = {
 };
 export type R1DemoCommand =
   | { commandType: "SET_ON_OFF"; payload: { value: boolean } }
-  | { commandType: "SET_SETPOINT"; payload: { value: number } };
+  | { commandType: "SET_SETPOINT"; payload: { value: number } }
+  | { commandType: "RESTART_HVAC" | "SIMULATE_FAULT" | "CLEAR_FAULT"; payload: Record<string, never> };
 export type R1DemoResult = {
   commandId: string;
   activationId: string;
@@ -56,15 +57,17 @@ export async function createR1DemoCommand(tenantId: string, siteId: string,
   requireRoot();
   if (!isUuid(request.activationId) || !isUuid(request.hvacId) ||
       !(request.commandType === "SET_ON_OFF" && typeof request.payload.value === "boolean" ||
-        request.commandType === "SET_SETPOINT" && Number.isFinite(request.payload.value) && request.payload.value >= 16 && request.payload.value <= 30)) {
+        request.commandType === "SET_SETPOINT" && Number.isFinite(request.payload.value) && request.payload.value >= 16 && request.payload.value <= 30 ||
+        ["RESTART_HVAC", "SIMULATE_FAULT", "CLEAR_FAULT"].includes(request.commandType) &&
+          Object.keys(request.payload).length === 0)) {
     throw new Error("Invalid R1 DEMO command.");
   }
-  const executionDeadlineUtc = new Date(Date.now() + 120_000).toISOString();
+  const executionDeadlineUtc = new Date(Date.now() + (request.commandType === "RESTART_HVAC" ? 60_000 : 120_000)).toISOString();
   try {
     const data = await api<R1DemoResult>(`${base(tenantId, siteId)}/r1-demo-commands`, {
       method: "POST", requireHttps: true, handle403Redirect: false,
       body: JSON.stringify({ activationId: request.activationId, hvacId: request.hvacId,
-        commandType: request.commandType, payload: { value: request.payload.value }, executionDeadlineUtc }),
+        commandType: request.commandType, payload: request.payload, executionDeadlineUtc }),
     });
     if (!data || !isUuid(data.commandId) || data.activationId !== request.activationId ||
         typeof data.status !== "string" || !data.status || typeof data.executionDeadlineUtc !== "string" ||

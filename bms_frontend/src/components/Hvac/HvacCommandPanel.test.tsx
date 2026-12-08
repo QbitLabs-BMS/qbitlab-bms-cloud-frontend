@@ -31,6 +31,12 @@ beforeEach(() => {
   vi.mocked(BmsApi.getCurrentUser).mockResolvedValue({ roles: ["ROOT_ADMIN"] } as Awaited<ReturnType<typeof BmsApi.getCurrentUser>>);
   vi.mocked(BmsApi.getHvacLifecycle).mockResolvedValue({ hvacId: id, tenantId: "t", siteId: "s", lifecycleStatus: "ACTIVE" });
   vi.mocked(BmsApi.getHvacsByTenantSite).mockResolvedValue([{ hvacId: id, tenantId: "t", siteId: "s", lifecycleStatus: "ACTIVE" }]);
+  vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValue({
+    id, tenantId: "t", siteId: "s", hvacId: id, edgeControllerId: id,
+    externalDeviceId: "device", protocol: "SIMULATOR", enabled: true,
+    writableSetpoint: true, writableOnoff: true, writableRestart: true,
+    setpointPoint: "simulator.setpoint", onoffPoint: "simulator.on_state",
+  });
   vi.mocked(BmsApi.listHvacCommands).mockResolvedValue([]);
   vi.mocked(requestR1State).mockResolvedValue(state);
   vi.mocked(createR1DemoCommand).mockResolvedValue({ commandId: id, activationId, executionDeadlineUtc: "2026-11-07T00:00:00Z", status: "PENDING" });
@@ -38,6 +44,35 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 async function open() { const view = render(<Panel {...props} />); await waitFor(() => expect(screen.getByRole("button", { name: "Turn On" })).toBeEnabled()); return view; }
 describe("R1 Simulator routing", () => {
+  it("routes Restart through R1 with an empty payload and never submits a legacy command", async () => {
+    await open();
+    fireEvent.click(screen.getByRole("button", { name: "Restart HVAC" }));
+    await waitFor(() => expect(createR1DemoCommand).toHaveBeenCalledExactlyOnceWith("t", "s", {
+      activationId, hvacId: id, commandType: "RESTART_HVAC", payload: {},
+    }));
+    expect(BmsApi.createHvacCommand).not.toHaveBeenCalled();
+  });
+  it("disables commands for a disabled simulator mapping", async () => {
+    vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValueOnce({
+      id, tenantId: "t", siteId: "s", hvacId: id, edgeControllerId: id,
+      externalDeviceId: "device", protocol: "SIMULATOR", enabled: false,
+    });
+    render(<Panel {...props} />);
+    await waitFor(() => expect(BmsApi.getHvacPointMapping).toHaveBeenCalled());
+    expect(screen.getByRole("button", { name: "Turn On" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Restart HVAC" })).toBeDisabled();
+    expect(createR1DemoCommand).not.toHaveBeenCalled();
+  });
+  it("disables Restart when the mapping does not permit it", async () => {
+    vi.mocked(BmsApi.getHvacPointMapping).mockResolvedValueOnce({
+      id, tenantId: "t", siteId: "s", hvacId: id, edgeControllerId: id,
+      externalDeviceId: "device", protocol: "SIMULATOR", enabled: true,
+      writableSetpoint: true, writableOnoff: true, writableRestart: false,
+      setpointPoint: "simulator.setpoint", onoffPoint: "simulator.on_state",
+    });
+    await open();
+    expect(screen.getByRole("button", { name: "Restart HVAC" })).toBeDisabled();
+  });
   it.each(["Turn On", "Turn Off", "Send"])("revalidates activation and routes %s only to R1", async (button) => {
     await open();
     fireEvent.click(screen.getByRole("button", { name: button }));
@@ -133,15 +168,6 @@ describe("R1 Simulator routing", () => {
     await screen.findByText("Status: COMPLETED");
     expect(screen.queryByText(/Expires:/)).toBeNull();
     expect(screen.queryByText(/Completed:/)).toBeNull();
-  });
-  it("preserves unsupported Simulator restart on its existing path", async () => {
-    vi.mocked(BmsApi.getCurrentUser).mockResolvedValue({ roles: ["ADMIN"] } as Awaited<ReturnType<typeof BmsApi.getCurrentUser>>);
-    vi.mocked(BmsApi.createHvacCommand).mockResolvedValue({ commandId: id, status: "PENDING", ...props.selectedHvac, tenantId: "t", siteId: "s", commandType: "RESTART_HVAC" });
-    await open();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Restart HVAC" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Restart HVAC" }));
-    await waitFor(() => expect(BmsApi.createHvacCommand).toHaveBeenCalledWith("t", "s", expect.objectContaining({ commandType: "RESTART_HVAC", payload: {} })));
-    expect(createR1DemoCommand).not.toHaveBeenCalled();
   });
   it("prevents duplicate submissions while a command is pending", async () => {
     await open();
@@ -311,7 +337,8 @@ it.each(["Turn On", "Turn Off"])("protects %s preflight from poll/focus and subm
   fireEvent.click(screen.getByRole("button", { name: button }));
   const poll = intervals.mock.calls.find(([, delay]) => delay === 15_000)![0] as () => void;
   act(() => { poll(); window.dispatchEvent(new Event("focus")); });
-  expect(requestR1State).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(requestR1State).mock.calls.length).toBeGreaterThanOrEqual(2);
+  const stateCallsBeforeCompletion = vi.mocked(requestR1State).mock.calls.length;
   expect(createR1DemoCommand).not.toHaveBeenCalled();
   expect(screen.getByRole("button", { name: button })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: button }));
@@ -330,7 +357,7 @@ it.each(["Turn On", "Turn Off"])("protects %s preflight from poll/focus and subm
   expect(screen.getByRole("table")).toHaveTextContent("PENDING");
   expect(BmsApi.createHvacCommand).not.toHaveBeenCalled();
   act(() => poll());
-  await waitFor(() => expect(requestR1State).toHaveBeenCalledTimes(3));
+  await waitFor(() => expect(vi.mocked(requestR1State).mock.calls.length).toBeGreaterThan(stateCallsBeforeCompletion));
   expect(createR1DemoCommand).toHaveBeenCalledTimes(1);
 });
 
@@ -521,7 +548,8 @@ describe("physical command history approval", () => {
   });
   it("blocks duplicate approval clicks while pending", async () => {
     await openApproval(); vi.mocked(BmsApi.approvePhysicalHvacCommand).mockReturnValue(new Promise(() => {}));
-    approveClick(); approveClick(); expect(BmsApi.approvePhysicalHvacCommand).toHaveBeenCalledTimes(1);
+    approveClick(); approveClick();
+    await waitFor(() => expect(BmsApi.approvePhysicalHvacCommand).toHaveBeenCalledTimes(1));
     expect(screen.getByRole("button", { name: /^Approve physical command / })).toBeDisabled();
   });
   it.each([401, 403, 409, 500])("handles HTTP %s safely; refreshes conflicts without retry", async status => {

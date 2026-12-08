@@ -38,6 +38,32 @@ describe("R1 DEMO API", () => {
     await expect(createR1DemoCommand("t", "s", { ...command, activationId, hvacId: id })).resolves.toMatchObject({ commandId: id, status: "PENDING" });
     expect(api).toHaveBeenCalledExactlyOnceWith("/api/admin/tenants/t/sites/s/r1-demo-commands", expect.objectContaining({ requireHttps: true, method: "POST", handle403Redirect: false }));
   });
+  it.each(["RESTART_HVAC", "SIMULATE_FAULT", "CLEAR_FAULT"] as const)("sends %s through R1 with an empty payload", async commandType => {
+    vi.mocked(api).mockImplementation(async (_path, options) => {
+      const body = JSON.parse(options!.body as string);
+      expect(body.commandType).toBe(commandType);
+      expect(body.payload).toEqual({});
+      return { commandId: id, activationId, status: "PENDING", executionDeadlineUtc: body.executionDeadlineUtc };
+    });
+    await expect(createR1DemoCommand("t", "s", { activationId, hvacId: id, commandType, payload: {} }))
+      .resolves.toMatchObject({ status: "PENDING" });
+  });
+  it("confirms the same UTC instant and rejects a genuinely changed deadline", async () => {
+    const request = { activationId, hvacId: id, commandType: "SET_ON_OFF" as const, payload: { value: true } };
+    vi.mocked(api).mockImplementationOnce(async (_path, options) => {
+      const body = JSON.parse(options!.body as string);
+      return { commandId: id, activationId, status: "PENDING",
+        executionDeadlineUtc: body.executionDeadlineUtc.replace("Z", "+00:00") };
+    });
+    await expect(createR1DemoCommand("t", "s", request)).resolves.toMatchObject({ status: "PENDING" });
+    vi.mocked(api).mockImplementationOnce(async (_path, options) => {
+      const body = JSON.parse(options!.body as string);
+      return { commandId: id, activationId, status: "PENDING",
+        executionDeadlineUtc: new Date(Date.parse(body.executionDeadlineUtc) + 1000).toISOString() };
+    });
+    await expect(createR1DemoCommand("t", "s", request)).rejects.toThrow("Check history");
+    expect(api).toHaveBeenCalledTimes(2);
+  });
   it.each([NaN, Infinity, 15, 31])("rejects invalid setpoint %s before request", async (value) => {
     await expect(createR1DemoCommand("t", "s", { activationId, hvacId: id, commandType: "SET_SETPOINT", payload: { value } })).rejects.toThrow("Invalid");
     expect(api).not.toHaveBeenCalled();
