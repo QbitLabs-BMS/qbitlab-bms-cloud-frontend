@@ -60,8 +60,12 @@ function validShelf(value: RefrigerationShelf, equipmentId: string, shelfId?: st
     && sameId(value.equipmentId, equipmentId) && (shelfId === undefined || sameId(value.shelfId, shelfId));
 }
 
+function refrigerationPath(tenantId: string, siteId: string) {
+  return `/api/tenants/${encodeURIComponent(tenantId)}/sites/${encodeURIComponent(siteId)}/refrigeration`;
+}
+
 function equipmentPath(tenantId: string, siteId: string, equipmentId?: string) {
-  const base = `/api/tenants/${encodeURIComponent(tenantId)}/sites/${encodeURIComponent(siteId)}/refrigeration/equipment`;
+  const base = `${refrigerationPath(tenantId, siteId)}/equipment`;
   return equipmentId === undefined ? base : `${base}/${encodeURIComponent(equipmentId)}`;
 }
 
@@ -165,9 +169,13 @@ export function refrigerationErrorMessage(error: unknown, fallback: string): str
     case 404:
       if (code === "EQUIPMENT_NOT_FOUND") return "This equipment is no longer available at this site.";
       if (code === "SHELF_NOT_FOUND") return "This shelf is no longer available for this equipment.";
+      if (code === "SENSOR_NOT_FOUND") return "This sensor is no longer available at this site.";
+      if (code === "CHANNEL_NOT_FOUND") return "This channel is no longer available for this sensor.";
       if (code === "SITE_NOT_FOUND") return "This site is no longer available.";
       break;
     case 409:
+      if (code === "DUPLICATE_SENSOR_IDENTITY") return "That sensor identity is unavailable. Check the device identity before trying again.";
+      if (code === "MAPPING_CONFLICT") return "The current sensor mappings prevent this change. Review the refreshed mappings.";
       return code === "PARENT_LIFECYCLE_CONFLICT"
         ? "The current equipment or shelf status prevents this change."
         : "The record’s current lifecycle status prevents this change.";
@@ -175,4 +183,183 @@ export function refrigerationErrorMessage(error: unknown, fallback: string): str
       if (code === "REFRIGERATION_DISABLED") return "Refrigeration is disabled for this request.";
   }
   return fallback;
+}
+
+export const sensorCapabilities = {
+  TEMPERATURE: { label: "Temperature", kind: "MEASUREMENT", valueType: "NUMERIC", unit: "°C", shelf: true },
+  HUMIDITY: { label: "Humidity", kind: "MEASUREMENT", valueType: "NUMERIC", unit: "%", shelf: true },
+  DOOR_STATE: { label: "Door state", kind: "MEASUREMENT", valueType: "BOOLEAN", unit: null, shelf: false },
+  REFRIGERANT_PRESSURE: { label: "Refrigerant pressure", kind: "MEASUREMENT", valueType: "NUMERIC", unit: "kPa", shelf: false },
+  REFRIGERANT_LEAK_STATE: { label: "Refrigerant leak state", kind: "MEASUREMENT", valueType: "BOOLEAN", unit: null, shelf: false },
+  BATTERY_LEVEL: { label: "Battery level", kind: "DEVICE_DIAGNOSTIC", valueType: "NUMERIC", unit: "%", shelf: false },
+  COMMUNICATION_HEALTH: { label: "Communication health", kind: "DEVICE_DIAGNOSTIC", valueType: "BOOLEAN", unit: null, shelf: false },
+} as const;
+
+export type SensorCapability = keyof typeof sensorCapabilities;
+export type SensorProtocol = "LORAWAN" | "MQTT";
+type SensorMetadata = { displayName: string; manufacturer: string | null; model: string | null };
+type SensorIdentity = { protocol: SensorProtocol; identityNamespace: string; physicalDeviceId: string };
+
+export type WirelessSensor = SensorMetadata & SensorIdentity & {
+  sensorId: string;
+  tenantId: string;
+  siteId: string;
+  lifecycleStatus: RefrigerationLifecycle;
+};
+
+export type SensorChannelRequest = {
+  channelKey: string;
+  capabilityCode: SensorCapability;
+  kind: "MEASUREMENT" | "DEVICE_DIAGNOSTIC";
+  valueType: "NUMERIC" | "BOOLEAN";
+  unit: string | null;
+};
+export type SensorChannel = SensorChannelRequest & { channelId: string; sensorId: string };
+
+export type SensorMappingTarget = { equipmentId: string; shelfId: string | null };
+export type SensorMapping = SensorMappingTarget & {
+  mappingId: string;
+  tenantId: string;
+  siteId: string;
+  sensorId: string;
+  channelId: string;
+  effectiveFrom: string;
+  effectiveTo: string | null;
+};
+
+export type SensorMutation =
+  | { kind: "registerSensor"; details: SensorMetadata & SensorIdentity & { channels: SensorChannelRequest[] } }
+  | { kind: "editSensor"; sensorId: string; details: SensorMetadata & { newChannels?: SensorChannelRequest[] } }
+  | { kind: "sensorLifecycle"; sensorId: string; action: RefrigerationLifecycleAction }
+  | { kind: "mapChannel" | "reassignChannel"; sensorId: string; channelId: string; details: SensorMappingTarget }
+  | { kind: "unmapChannel"; sensorId: string; channelId: string };
+
+function sensorPath(tenantId: string, siteId: string, sensorId?: string) {
+  const base = `${refrigerationPath(tenantId, siteId)}/sensors`;
+  return sensorId === undefined ? base : `${base}/${encodeURIComponent(sensorId)}`;
+}
+
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" && uuid.test(value);
+}
+
+function nullableString(value: unknown) {
+  return value === null || typeof value === "string";
+}
+
+function validSensor(value: WirelessSensor, tenantId: string, siteId: string, sensorId?: string) {
+  return value && isUuid(value.sensorId) && sameId(value.tenantId, tenantId) && sameId(value.siteId, siteId)
+    && (sensorId === undefined || sameId(value.sensorId, sensorId))
+    && typeof value.displayName === "string" && lifecycles.has(value.lifecycleStatus)
+    && nullableString(value.manufacturer) && nullableString(value.model)
+    && typeof value.identityNamespace === "string" && typeof value.physicalDeviceId === "string"
+    && (value.protocol === "LORAWAN" || value.protocol === "MQTT");
+}
+
+function validChannel(value: SensorChannel, sensorId: string) {
+  if (!value || !isUuid(value.channelId) || !sameId(value.sensorId, sensorId)
+    || !Object.hasOwn(sensorCapabilities, value.capabilityCode) || typeof value.channelKey !== "string") return false;
+  const capability = sensorCapabilities[value.capabilityCode];
+  return value.kind === capability.kind && value.valueType === capability.valueType && value.unit === capability.unit;
+}
+
+function validInstant(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)
+    && Number.isFinite(Date.parse(value));
+}
+
+function validMapping(value: SensorMapping, tenantId: string, siteId: string) {
+  return value && isUuid(value.mappingId) && sameId(value.tenantId, tenantId) && sameId(value.siteId, siteId)
+    && isUuid(value.sensorId) && isUuid(value.channelId) && isUuid(value.equipmentId)
+    && (value.shelfId === null || isUuid(value.shelfId)) && validInstant(value.effectiveFrom)
+    && (value.effectiveTo === null || (validInstant(value.effectiveTo) && Date.parse(value.effectiveTo) >= Date.parse(value.effectiveFrom)));
+}
+
+function checkedList<T>(rows: T[], valid: (value: T) => unknown, signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (!Array.isArray(rows) || !rows.every(valid)) throw new Error("Invalid refrigeration collection response.");
+  return rows;
+}
+
+export async function loadWirelessSensors(tenantId: string, siteId: string, signal: AbortSignal, includeDecommissioned = false) {
+  const rows = await api<WirelessSensor[]>(`${sensorPath(tenantId, siteId)}?includeDecommissioned=${includeDecommissioned}`, options(signal));
+  return checkedList(rows, (row) => validSensor(row, tenantId, siteId), signal)
+    .filter((row) => includeDecommissioned || row.lifecycleStatus !== "DECOMMISSIONED");
+}
+
+export async function loadWirelessSensor(tenantId: string, siteId: string, sensorId: string, signal: AbortSignal) {
+  const row = await api<WirelessSensor>(sensorPath(tenantId, siteId, sensorId), options(signal));
+  signal.throwIfAborted();
+  if (!validSensor(row, tenantId, siteId, sensorId)) throw new Error("Invalid sensor response.");
+  return row;
+}
+
+export async function loadSensorChannels(tenantId: string, siteId: string, sensorId: string, signal: AbortSignal) {
+  const rows = await api<SensorChannel[]>(`${sensorPath(tenantId, siteId, sensorId)}/channels`, options(signal));
+  return checkedList(rows, (row) => validChannel(row, sensorId), signal);
+}
+
+export async function loadSensorMappings(
+  tenantId: string, siteId: string, sensorId: string, signal: AbortSignal, includeHistory = false,
+) {
+  const rows = await api<SensorMapping[]>(`${sensorPath(tenantId, siteId, sensorId)}/mappings?includeHistory=${includeHistory}`, options(signal));
+  return checkedList(rows, (row) => validMapping(row, tenantId, siteId) && sameId(row.sensorId, sensorId)
+    && (includeHistory || row.effectiveTo === null), signal);
+}
+
+export async function loadEquipmentSensorMappings(
+  tenantId: string, siteId: string, equipmentId: string, signal: AbortSignal, shelfId?: string,
+) {
+  const query = shelfId === undefined ? "" : `?shelfId=${encodeURIComponent(shelfId)}`;
+  const rows = await api<SensorMapping[]>(`${equipmentPath(tenantId, siteId, equipmentId)}/sensor-mappings${query}`, options(signal));
+  return checkedList(rows, (row) => validMapping(row, tenantId, siteId) && sameId(row.equipmentId, equipmentId)
+    && (shelfId === undefined || sameId(row.shelfId, shelfId)) && row.effectiveTo === null, signal);
+}
+
+function matchesRegisteredIdentity(sensor: WirelessSensor, identity: SensorIdentity) {
+  if (sensor.protocol !== identity.protocol) return false;
+  if (identity.protocol === "LORAWAN") {
+    return sensor.identityNamespace === "LORAWAN"
+      && sensor.physicalDeviceId === identity.physicalDeviceId.trim().replace(/[-:]/g, "").toUpperCase();
+  }
+  return sensor.identityNamespace === identity.identityNamespace.trim().toLowerCase()
+    && sensor.physicalDeviceId === identity.physicalDeviceId.trim().toLowerCase();
+}
+
+export async function submitSensorMutation(tenantId: string, siteId: string, mutation: SensorMutation, signal: AbortSignal) {
+  const sensorId = "sensorId" in mutation ? mutation.sensorId : undefined;
+  let path = sensorPath(tenantId, siteId, sensorId);
+  if ("channelId" in mutation) {
+    path += `/channels/${encodeURIComponent(mutation.channelId)}/mappings`;
+    if (mutation.kind === "unmapChannel") {
+      await api<void>(`${path}/current`, { ...options(signal, 204), method: "DELETE" });
+      signal.throwIfAborted();
+      return;
+    }
+    const { equipmentId, shelfId } = mutation.details;
+    if (mutation.kind === "reassignChannel") path += "/reassign";
+    const row = await api<SensorMapping>(path, {
+      ...options(signal, mutation.kind === "mapChannel" ? 201 : 200), method: "POST", body: JSON.stringify(mutation.details),
+    });
+    signal.throwIfAborted();
+    if (validMapping(row, tenantId, siteId) && sameId(row.sensorId, mutation.sensorId)
+      && sameId(row.channelId, mutation.channelId) && sameId(row.equipmentId, equipmentId)
+      && (shelfId === null ? row.shelfId === null : sameId(row.shelfId, shelfId)) && row.effectiveTo === null) return;
+    throw new Error("Invalid sensor mapping mutation response.");
+  }
+
+  const creating = mutation.kind === "registerSensor";
+  const expectedLifecycle = creating ? "INACTIVE" : "action" in mutation ? lifecycleResults[mutation.action] : undefined;
+  if ("action" in mutation) path += `/${mutation.action}`;
+  const row = await api<WirelessSensor>(path, {
+    ...options(signal, creating ? 201 : 200),
+    method: mutation.kind === "editSensor" ? "PUT" : "POST",
+    ...("details" in mutation ? { body: JSON.stringify(mutation.details) } : {}),
+  });
+  signal.throwIfAborted();
+  if (validSensor(row, tenantId, siteId, sensorId)
+    && (expectedLifecycle === undefined || row.lifecycleStatus === expectedLifecycle)
+    && (!("details" in mutation) || row.displayName === mutation.details.displayName)
+    && (!creating || matchesRegisteredIdentity(row, mutation.details))) return;
+  throw new Error("Invalid sensor mutation response.");
 }

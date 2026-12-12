@@ -475,3 +475,37 @@ it("refreshes the shelf list when a concurrent change returns SHELF_NOT_FOUND", 
   expect(screen.getByText("No shelves found.")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Decommission" })).toBeEnabled();
 });
+
+it.each(["equipment", "shelf"] as const)("reconciles a current mapping conflict for %s without a normal inventory mapping read", async (target) => {
+  const mappingTarget = target === "shelf" ? shelfId : null;
+  const lookup = `${detail}/sensor-mappings${mappingTarget ? `?shelfId=${shelfId}` : ""}`;
+  const operation = target === "shelf" ? shelfPath : detail;
+  equipment = [{ ...freezer, lifecycleStatus: "ACTIVE" }];
+  shelves = target === "shelf" ? [{ ...shelf, lifecycleStatus: "ACTIVE" }] : [];
+  overrides.set(`POST ${operation}/deactivate`, () => { throw apiError(409, "PARENT_LIFECYCLE_CONFLICT"); });
+  overrides.set(`GET ${lookup}`, () => [{
+    tenantId, siteId, equipmentId, shelfId: mappingTarget, sensorId: alternateId, channelId: shelfId,
+    mappingId: alternateId, effectiveFrom: "2026-11-18T11:00:00Z", effectiveTo: null,
+  }]);
+  render(view());
+  await select();
+  expect(request.mock.calls.some(([path]) => path.includes("/sensor-mappings"))).toBe(false);
+  click("Deactivate", target === "shelf" ? screen.getByRole("row", { name: /Top shelf/ }) : screen.getByRole("group", { name: "Equipment actions" }));
+  click("Confirm deactivate");
+  expect(await screen.findByRole("alert")).toHaveTextContent(target === "shelf"
+    ? "Unmap current sensor channels from this shelf" : "Unmap current sensor channels from this equipment and its shelves");
+  expectRequest("GET", lookup, 200);
+  expect(request.mock.calls.filter(([path]) => path === detail)).toHaveLength(2);
+  expect(request.mock.calls.filter(([path]) => path === shelvesPath)).toHaveLength(2);
+});
+
+it("explains both possible equipment restrictions when a mapping lookup fails and shelves do not establish a blocker", async () => {
+  equipment = [{ ...freezer, lifecycleStatus: "ACTIVE" }];
+  overrides.set(`POST ${detail}/deactivate`, () => { throw apiError(409, "PARENT_LIFECYCLE_CONFLICT"); });
+  overrides.set(`GET ${detail}/sensor-mappings`, () => { throw apiError(503, "REFRIGERATION_DISABLED"); });
+  render(view());
+  await select();
+  click("Deactivate", screen.getByRole("group", { name: "Equipment actions" }));
+  click("Confirm deactivate");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Shelf lifecycle status or current sensor mappings prevented this change");
+});

@@ -4,13 +4,23 @@ import {
   refrigerationError,
   refrigerationErrorMessage,
   submitRefrigerationMutation,
+  submitSensorMutation,
   type RefrigerationMutation,
+  type SensorMutation,
 } from "@/api/refrigeration";
 import { keycloak, onSessionLoss } from "@/keycloak";
 import { canManageRefrigeration } from "./refrigerationAccess";
 
+type MutationArea = "equipment" | "sensor";
+type Mutation = RefrigerationMutation | SensorMutation;
 type RefreshTarget = {
+  area?: MutationArea;
   equipmentId?: string;
+  shelfId?: string;
+  sensorId?: string;
+  channelId?: string;
+  parentConflict?: "deactivate" | "decommission";
+  decommission?: boolean;
   registration: boolean;
   uncertain: boolean;
 };
@@ -27,16 +37,12 @@ const confirmedMessage = "Change saved.";
 const states = new Map<string, MutationState>();
 const listeners = new Set<() => void>();
 
-function mutationMessage(error: unknown, mutation: RefrigerationMutation) {
+function mutationMessage(error: unknown, mutation: Mutation) {
   const { status, code } = refrigerationError(error);
   if (status === 409 && code === "PARENT_LIFECYCLE_CONFLICT") {
     switch (mutation.kind) {
       case "editEquipment":
         return "The category can only change while the equipment is inactive and has no shelves, including decommissioned shelves.";
-      case "equipmentLifecycle":
-        if (mutation.action === "deactivate") return "Deactivate all active shelves before deactivating this equipment.";
-        if (mutation.action === "decommission") return "Decommission all shelves before decommissioning this equipment.";
-        break;
       case "shelfLifecycle":
         if (mutation.action === "activate") return "Activate the parent equipment before activating this shelf.";
         break;
@@ -44,7 +50,14 @@ function mutationMessage(error: unknown, mutation: RefrigerationMutation) {
         return "This equipment is decommissioned and cannot accept new shelves.";
     }
   }
+  if (status === 409 && code === "MAPPING_CONFLICT" && mutation.kind === "sensorLifecycle") {
+    return "Unmap all current channels before changing this sensor’s lifecycle.";
+  }
   return refrigerationErrorMessage(error, "The server rejected this change.");
+}
+
+function isSensorMutation(mutation: Mutation): mutation is SensorMutation {
+  return mutation.kind === "registerSensor" || "sensorId" in mutation;
 }
 
 function subscribe(listener: () => void) {
@@ -74,8 +87,8 @@ function setState(scope: string, state?: MutationState) {
   else states.delete(scope);
   try {
     if (state) {
-      const { equipmentId, registration, uncertain, phase } = state;
-      sessionStorage.setItem(scope, JSON.stringify({ equipmentId, registration, uncertain: uncertain || phase === "pending" }));
+      const { phase, message: _message, ...target } = state;
+      sessionStorage.setItem(scope, JSON.stringify({ ...target, uncertain: state.uncertain || phase === "pending" }));
     } else {
       sessionStorage.removeItem(scope);
     }
@@ -88,11 +101,14 @@ function setState(scope: string, state?: MutationState) {
 export function useRefrigerationMutation(
   tenantId: string,
   siteId: string,
-  refreshRecords: (target: RefreshTarget, signal: AbortSignal) => Promise<boolean>,
+  refreshRecords: (target: RefreshTarget, signal: AbortSignal) => Promise<boolean | { loaded: boolean; message: string }>,
+  area: MutationArea = "equipment",
 ) {
   const subject = keycloak.subject;
   const scope = `refrigeration:mutation:${JSON.stringify([subject, tenantId.toLowerCase(), siteId.toLowerCase()])}`;
-  const state = useSyncExternalStore(subscribe, () => getState(scope));
+  const sharedState = useSyncExternalStore(subscribe, () => getState(scope));
+  const owns = (target?: RefreshTarget) => Boolean(target && (target.area ?? "equipment") === area);
+  const state = owns(sharedState) ? sharedState : undefined;
   const lifetime = useRef<AbortController>(null);
   const [notice, setNotice] = useState<{ message: string; error: boolean }>();
 
@@ -104,9 +120,11 @@ export function useRefrigerationMutation(
       unsubscribe();
       controller.abort();
       const current = states.get(scope);
-      if (current?.phase === "review") setState(scope, { ...current, phase: "needsRefresh" });
+      if (current?.phase === "review" && (current.area ?? "equipment") === area) {
+        setState(scope, { ...current, phase: "needsRefresh" });
+      }
     };
-  }, [scope]);
+  }, [area, scope]);
 
   function isCurrent(signal: AbortSignal) {
     return !signal.aborted && keycloak.authenticated && keycloak.subject === subject;
@@ -114,7 +132,8 @@ export function useRefrigerationMutation(
 
   async function refresh(previous: MutationState, signal: AbortSignal) {
     setState(scope, { ...previous, phase: "refreshing" });
-    const loaded = await refreshRecords(previous, signal);
+    const result = await refreshRecords(previous, signal).catch(() => false as const);
+    const loaded = typeof result === "boolean" ? result : result.loaded;
     if (!loaded || !isCurrent(signal)) {
       setState(scope, { ...previous, phase: "needsRefresh" });
       if (isCurrent(signal)) {
@@ -127,16 +146,25 @@ export function useRefrigerationMutation(
       return;
     }
     setState(scope);
-    setNotice({ message: previous.message, error: previous.message !== confirmedMessage });
+    const message = typeof result === "boolean" ? previous.message : result.message;
+    setNotice({ message, error: message !== confirmedMessage });
   }
 
-  function submit(mutation: RefrigerationMutation) {
+  function submit(mutation: Mutation) {
     const signal = lifetime.current?.signal;
     if (!signal || !isCurrent(signal) || !canManageRefrigeration() || getState(scope)) return false;
 
+    const sensor = isSensorMutation(mutation);
+    if ((sensor ? "sensor" : "equipment") !== area) return false;
+
     const pending: MutationState = {
+      area,
+      decommission: mutation.kind === "sensorLifecycle" && mutation.action === "decommission",
+      sensorId: "sensorId" in mutation ? mutation.sensorId : undefined,
+      channelId: "channelId" in mutation ? mutation.channelId : undefined,
+      shelfId: "shelfId" in mutation ? mutation.shelfId : undefined,
       equipmentId: "equipmentId" in mutation ? mutation.equipmentId : undefined,
-      registration: mutation.kind === "registerEquipment" || mutation.kind === "registerShelf",
+      registration: mutation.kind === "registerEquipment" || mutation.kind === "registerShelf" || mutation.kind === "registerSensor",
       uncertain: false,
       phase: "pending",
       message: "Saving change…",
@@ -147,9 +175,10 @@ export function useRefrigerationMutation(
     void (async () => {
       let result = { ...pending, message: confirmedMessage };
       try {
-        await submitRefrigerationMutation(tenantId, siteId, mutation, signal);
+        if (sensor) await submitSensorMutation(tenantId, siteId, mutation, signal);
+        else await submitRefrigerationMutation(tenantId, siteId, mutation, signal);
       } catch (error) {
-        const { status } = refrigerationError(error);
+        const { status, code } = refrigerationError(error);
         const message = mutationMessage(error, mutation);
         if (!signal.aborted && (status === 400 || status === 401 || status === 403 || isRefrigerationDisabled(error))) {
           setState(scope);
@@ -158,6 +187,9 @@ export function useRefrigerationMutation(
         }
         if (!signal.aborted && (status === 404 || status === 409)) {
           result = { ...pending, message };
+          if (code === "PARENT_LIFECYCLE_CONFLICT"
+            && (mutation.kind === "equipmentLifecycle" || mutation.kind === "shelfLifecycle")
+            && mutation.action !== "activate") result.parentConflict = mutation.action;
         } else {
           setState(scope, { ...pending, phase: "needsRefresh", uncertain: true, message: uncertainMessage });
           return;
@@ -173,16 +205,18 @@ export function useRefrigerationMutation(
   function reconcile() {
     const signal = lifetime.current?.signal;
     const previous = getState(scope);
-    if (!signal || !isCurrent(signal) || previous?.phase !== "needsRefresh") return;
+    if (!signal || !isCurrent(signal) || previous?.phase !== "needsRefresh" || !owns(previous)) return;
     setNotice(undefined);
     void refresh(previous, signal);
   }
 
   function acknowledgeReview() {
-    if (getState(scope)?.phase !== "review") return;
+    const previous = getState(scope);
+    const signal = lifetime.current?.signal;
+    if (!signal || !isCurrent(signal) || previous?.phase !== "review" || !owns(previous)) return;
     setState(scope);
     setNotice(undefined);
   }
 
-  return { state, notice, submit, reconcile, acknowledgeReview };
+  return { state, otherAreaPending: Boolean(sharedState && !state), notice, submit, reconcile, acknowledgeReview };
 }

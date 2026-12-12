@@ -5,6 +5,7 @@ import type { SiteDto } from "@/api/bms";
 import {
   isRefrigerationDisabled,
   loadRefrigerationEquipment,
+  loadEquipmentSensorMappings,
   loadRefrigerationEquipmentDetails,
   loadRefrigerationShelves,
   refrigerationError,
@@ -27,6 +28,7 @@ import {
   RefrigerationManagementDialog,
   type ManagementDialog,
 } from "./RefrigerationManagement";
+import { RefrigerationSensorManagement } from "./RefrigerationSensorManagement";
 import { useRefrigerationMutation } from "./useRefrigerationMutation";
 
 export default function RefrigerationSitePage() {
@@ -46,6 +48,7 @@ function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteI
   const navigate = useNavigate();
   const [site, setSite] = useState<SiteDto>();
   const [failed, setFailed] = useState(false);
+  const [view, setView] = useState<"equipment" | "sensors">("equipment");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -85,7 +88,14 @@ function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteI
             <h1 className="text-3xl font-bold">Refrigeration</h1>
             <p className="mt-2 text-slate-300">{site.siteName}</p>
           </BmsCard>
-          <RefrigerationInventory tenantId={tenantId} siteId={site.siteId} />
+          <div role="group" aria-label="Refrigeration views" className="flex flex-wrap gap-2">
+            <BmsButton type="button" variant={view === "equipment" ? "primary" : "secondary"}
+              aria-pressed={view === "equipment"} onClick={() => setView("equipment")}>Equipment</BmsButton>
+            <BmsButton type="button" variant={view === "sensors" ? "primary" : "secondary"}
+              aria-pressed={view === "sensors"} onClick={() => setView("sensors")}>Wireless sensors</BmsButton>
+          </div>
+          {view === "equipment" ? <RefrigerationInventory tenantId={tenantId} siteId={site.siteId} />
+            : <RefrigerationSensorManagement tenantId={tenantId} siteId={site.siteId} />}
         </>
       ) : (
         <BmsCard variant="section" className="p-6 text-slate-300">
@@ -203,10 +213,13 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
   }, [siteId, subject, tenantId]);
 
   useEffect(() => {
-    void readInventory(false, true);
+    // Reconciliation can start before this mount effect runs.
+    if (!inventoryRequest.current || inventoryRequest.current.signal.aborted) void readInventory(false, true);
   }, [readInventory]);
 
-  async function readSelection(equipmentId: string, parentSignal?: AbortSignal) {
+  async function readSelection(
+    equipmentId: string, parentSignal?: AbortSignal, parentConflict?: "deactivate" | "decommission", shelfId?: string,
+  ) {
     selectionRequest.current?.abort();
     const controller = new AbortController();
     selectionRequest.current = controller;
@@ -214,13 +227,30 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
     const current = () => !signal.aborted && keycloak.authenticated && subject === keycloak.subject;
     setSelection({ status: "loading", equipmentId });
     try {
-      const [equipment, shelves] = await Promise.all([
+      const [equipment, shelves, mappings] = await Promise.all([
         loadRefrigerationEquipmentDetails(tenantId, siteId, equipmentId, signal),
         loadRefrigerationShelves(tenantId, siteId, equipmentId, signal),
+        parentConflict ? loadEquipmentSensorMappings(tenantId, siteId, equipmentId, signal, shelfId).catch(() => undefined) : undefined,
       ]);
       if (!current()) return false;
       setSelection({ status: "loaded", equipmentId, equipment, shelves });
-      return true;
+      if (!parentConflict) return true;
+
+      const shelfBlock = parentConflict === "deactivate"
+        ? "Deactivate all active shelves before deactivating this equipment."
+        : "Decommission all shelves before decommissioning this equipment.";
+      const mappingBlock = shelfId ? "Unmap current sensor channels from this shelf before continuing."
+        : "Unmap current sensor channels from this equipment and its shelves before continuing.";
+      if (shelfId) {
+        return { loaded: true, message: mappings?.length ? mappingBlock
+          : "The shelf’s current lifecycle status or sensor mappings prevented this change. Review the refreshed shelf." };
+      }
+      const hasShelfBlock = shelves.some((shelf) => parentConflict === "deactivate"
+        ? shelf.lifecycleStatus === "ACTIVE" : shelf.lifecycleStatus !== "DECOMMISSIONED");
+      if (hasShelfBlock && mappings?.length) return { loaded: true, message: `${shelfBlock} ${mappingBlock}` };
+      if (hasShelfBlock) return { loaded: true, message: shelfBlock };
+      if (mappings?.length) return { loaded: true, message: mappingBlock };
+      return { loaded: true, message: "Shelf lifecycle status or current sensor mappings prevented this change. Review both before trying again." };
     } catch (error) {
       if (!current()) return false;
       setSelection({ status: "failed", equipmentId, message: refrigerationErrorMessage(error, "Failed to load equipment details and shelves.") });
@@ -233,11 +263,11 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
     const includeHistory = showHistory || (target.uncertain && target.registration && !target.equipmentId);
     const [inventoryLoaded, selectionLoaded] = await Promise.all([
       readInventory(includeHistory, false, signal),
-      target.equipmentId ? readSelection(target.equipmentId, signal) : true,
+      target.equipmentId ? readSelection(target.equipmentId, signal, target.parentConflict, target.shelfId) : true,
     ]);
-    return inventoryLoaded && selectionLoaded;
+    return inventoryLoaded ? selectionLoaded : false;
   });
-  const blocked = Boolean(mutation.state) || loadingInventory || inventory.status !== "loaded";
+  const blocked = Boolean(mutation.state) || mutation.otherAreaPending || loadingInventory || inventory.status !== "loaded";
   const reviewing = mutation.state?.phase === "review";
 
   function closeSelection() {
@@ -280,6 +310,7 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
             {!mutation.state && <BmsButton type="button" variant="secondary" disabled={loadingInventory} onClick={() => void readInventory(showHistory, false)}>Reload inventory</BmsButton>}
           </div>
         )}
+        {mutation.otherAreaPending && <p role="status">Open Wireless sensors to review the pending change.</p>}
         {mutation.notice && (
           <p role={mutation.notice.error ? "alert" : "status"} className={mutation.notice.error ? "text-rose-300" : "text-emerald-300"}>
             {mutation.notice.message}
