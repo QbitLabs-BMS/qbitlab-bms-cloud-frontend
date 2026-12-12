@@ -3,14 +3,23 @@ import type { Page, SiteDto, TenantDto } from "@/api/bms";
 import { api } from "@/api/http";
 import { keycloak, onSessionLoss } from "@/keycloak";
 
-export const refrigerationRoles = [
+const managementRoles = [
   "ROOT_ADMIN",
   "BMS_ADMIN",
   "ADMIN",
   "TECHNICIAN",
+];
+
+export const refrigerationRoles = [
+  ...managementRoles,
   "FACILITY_MANAGER",
   "SITE_MANAGER",
 ];
+
+export function canManageRefrigeration() {
+  return keycloak.authenticated && Boolean(keycloak.subject)
+    && managementRoles.some((role) => keycloak.hasRealmRole(role));
+}
 
 export const refrigerationTenantsPath = "/refrigeration/tenants";
 

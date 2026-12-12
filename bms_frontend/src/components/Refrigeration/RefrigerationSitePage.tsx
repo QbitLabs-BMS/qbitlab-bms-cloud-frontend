@@ -1,18 +1,33 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Navigate, useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 import type { SiteDto } from "@/api/bms";
 import {
   isRefrigerationDisabled,
   loadRefrigerationEquipment,
+  loadRefrigerationEquipmentDetails,
+  loadRefrigerationShelves,
+  refrigerationError,
+  refrigerationErrorMessage,
   type RefrigerationEquipment,
+  type RefrigerationShelf,
 } from "@/api/refrigeration";
+import { keycloak, onSessionLoss } from "@/keycloak";
 import { BmsBadge, BmsButton, BmsCard, BmsDashboardWidgetCard } from "@/components/UI";
 import {
+  canManageRefrigeration,
   isRefrigerationAccessDenied,
   loadRefrigerationSites,
   refrigerationSitesPath,
 } from "./refrigerationAccess";
+import {
+  categoryLabels,
+  lifecycleLabels,
+  RefrigerationManagement,
+  RefrigerationManagementDialog,
+  type ManagementDialog,
+} from "./RefrigerationManagement";
+import { useRefrigerationMutation } from "./useRefrigerationMutation";
 
 export default function RefrigerationSitePage() {
   const { tenantId, siteId } = useParams();
@@ -81,28 +96,19 @@ function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteI
   );
 }
 
-const categoryLabels: Record<RefrigerationEquipment["category"], string> = {
-  FREEZER: "Freezer",
-  REFRIGERATOR: "Refrigerator",
-  COLD_ROOM: "Cold room",
-};
-
-const lifecycleLabels: Record<RefrigerationEquipment["lifecycleStatus"], string> = {
-  ACTIVE: "Active",
-  INACTIVE: "Inactive",
-  DECOMMISSIONED: "Decommissioned",
-};
-
 function RefrigerationEquipmentSummary({ equipment }: { equipment: RefrigerationEquipment[] }) {
   const categories = { FREEZER: 0, REFRIGERATOR: 0, COLD_ROOM: 0 };
-  const lifecycles = { ACTIVE: 0, INACTIVE: 0, DECOMMISSIONED: 0 };
+  const lifecycles = { ACTIVE: 0, INACTIVE: 0 };
+  let total = 0;
   for (const item of equipment) {
+    if (item.lifecycleStatus === "DECOMMISSIONED") continue;
+    total += 1;
     categories[item.category] += 1;
     lifecycles[item.lifecycleStatus] += 1;
   }
 
   const metrics = [
-    { label: "Total equipment", count: equipment.length },
+    { label: "Total equipment", count: total },
     { label: "Freezers", count: categories.FREEZER },
     { label: "Refrigerators", count: categories.REFRIGERATOR },
     { label: "Cold rooms", count: categories.COLD_ROOM },
@@ -133,45 +139,171 @@ function RefrigerationEquipmentSummary({ equipment }: { equipment: Refrigeration
 }
 
 type InventoryState =
-  | { status: "loading" | "disabled" | "failed" | "denied" }
+  | { status: "loading" | "disabled" | "denied" }
+  | { status: "failed"; message: string }
   | { status: "loaded"; equipment: RefrigerationEquipment[] };
 
+type Selection = { equipmentId: string } & (
+  | { status: "loading" }
+  | { status: "failed"; message: string }
+  | { status: "loaded"; equipment: RefrigerationEquipment; shelves: RefrigerationShelf[] }
+);
+
 function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId: string }) {
-  const [state, setState] = useState<InventoryState>({ status: "loading" });
+  const subject = keycloak.subject;
+  const [inventory, setInventory] = useState<InventoryState>({ status: "loading" });
+  const [loadingInventory, setLoadingInventory] = useState(true);
+  const [showHistory, setShowHistory] = useState(false);
+  const [selection, setSelection] = useState<Selection>();
+  const [dialog, setDialog] = useState<ManagementDialog>();
+  const inventoryRequest = useRef<AbortController>(null);
+  const selectionRequest = useRef<AbortController>(null);
+  const selectionHeading = useRef<HTMLHeadingElement>(null);
+  const selectedId = selection?.equipmentId;
+  const manage = canManageRefrigeration();
+
+  useLayoutEffect(() => {
+    const cancel = () => {
+      inventoryRequest.current?.abort();
+      selectionRequest.current?.abort();
+    };
+    const unsubscribe = onSessionLoss(cancel);
+    return () => {
+      unsubscribe();
+      cancel();
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (selectedId) selectionHeading.current?.focus();
+  }, [selectedId]);
+
+  const readInventory = useCallback(async (includeHistory: boolean, redirectOnDenied: boolean, parentSignal?: AbortSignal) => {
+    inventoryRequest.current?.abort();
+    const controller = new AbortController();
+    inventoryRequest.current = controller;
+    const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
+    const current = () => !signal.aborted && keycloak.authenticated && subject === keycloak.subject;
+    setLoadingInventory(true);
+    try {
+      const equipment = await loadRefrigerationEquipment(tenantId, siteId, signal, includeHistory);
+      if (!current()) return false;
+      setInventory({ status: "loaded", equipment });
+      setShowHistory(includeHistory);
+      return true;
+    } catch (error) {
+      if (!current()) return false;
+      if (redirectOnDenied && isRefrigerationAccessDenied(error)) setInventory({ status: "denied" });
+      else if (isRefrigerationDisabled(error)) setInventory({ status: "disabled" });
+      else setInventory({ status: "failed", message: refrigerationErrorMessage(error, "Failed to load equipment inventory.") });
+      return false;
+    } finally {
+      if (current()) setLoadingInventory(false);
+    }
+  }, [siteId, subject, tenantId]);
 
   useEffect(() => {
+    void readInventory(false, true);
+  }, [readInventory]);
+
+  async function readSelection(equipmentId: string, parentSignal?: AbortSignal) {
+    selectionRequest.current?.abort();
     const controller = new AbortController();
-    const { signal } = controller;
+    selectionRequest.current = controller;
+    const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
+    const current = () => !signal.aborted && keycloak.authenticated && subject === keycloak.subject;
+    setSelection({ status: "loading", equipmentId });
+    try {
+      const [equipment, shelves] = await Promise.all([
+        loadRefrigerationEquipmentDetails(tenantId, siteId, equipmentId, signal),
+        loadRefrigerationShelves(tenantId, siteId, equipmentId, signal),
+      ]);
+      if (!current()) return false;
+      setSelection({ status: "loaded", equipmentId, equipment, shelves });
+      return true;
+    } catch (error) {
+      if (!current()) return false;
+      setSelection({ status: "failed", equipmentId, message: refrigerationErrorMessage(error, "Failed to load equipment details and shelves.") });
+      const { status, code } = refrigerationError(error);
+      return status === 404 && code === "EQUIPMENT_NOT_FOUND";
+    }
+  }
 
-    void loadRefrigerationEquipment(tenantId, siteId, signal)
-      .then((equipment) => {
-        if (!signal.aborted) setState({ status: "loaded", equipment });
-      })
-      .catch((error: unknown) => {
-        if (signal.aborted) return;
-        if (isRefrigerationAccessDenied(error)) setState({ status: "denied" });
-        else if (isRefrigerationDisabled(error)) setState({ status: "disabled" });
-        else setState({ status: "failed" });
-      });
+  const mutation = useRefrigerationMutation(tenantId, siteId, async (target, signal) => {
+    const includeHistory = showHistory || (target.uncertain && target.registration && !target.equipmentId);
+    const [inventoryLoaded, selectionLoaded] = await Promise.all([
+      readInventory(includeHistory, false, signal),
+      target.equipmentId ? readSelection(target.equipmentId, signal) : true,
+    ]);
+    return inventoryLoaded && selectionLoaded;
+  });
+  const blocked = Boolean(mutation.state) || loadingInventory || inventory.status !== "loaded";
+  const reviewing = mutation.state?.phase === "review";
 
-    return () => controller.abort();
-  }, [tenantId, siteId]);
+  function closeSelection() {
+    selectionRequest.current?.abort();
+    setSelection(undefined);
+  }
 
-  if (state.status === "denied") return <Navigate to="/access-denied" replace />;
+  if (inventory.status === "denied") return <Navigate to="/access-denied" replace />;
 
   return (
     <>
-      {state.status === "loaded" && <RefrigerationEquipmentSummary equipment={state.equipment} />}
+      {inventory.status === "loaded" && <RefrigerationEquipmentSummary equipment={inventory.equipment} />}
       <BmsCard variant="section" className="min-w-0 space-y-4 p-4 sm:p-6">
-        <h2 className="text-xl font-semibold text-white">Equipment inventory</h2>
-        {state.status === "loading" && <p role="status" className="text-slate-300">Loading equipment...</p>}
-        {state.status === "disabled" && <p role="status" className="bms-empty-state">Refrigeration inventory is disabled.</p>}
-        {state.status === "failed" && (
-          <p role="alert" className="rounded-xl border border-rose-500/20 bg-rose-500/10 p-4 text-rose-300">
-            Failed to load equipment inventory.
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-xl font-semibold text-white">Equipment inventory</h2>
+          <div className="flex flex-wrap gap-2">
+            {inventory.status === "loaded" && (
+              <BmsButton type="button" variant="secondary" disabled={blocked} onClick={() => {
+                const selectedRow = inventory.equipment.find((item) => item.equipmentId === selectedId);
+                if (showHistory && selectedRow?.lifecycleStatus === "DECOMMISSIONED") {
+                  closeSelection();
+                }
+                void readInventory(!showHistory, false);
+              }}>
+                {showHistory ? "Hide decommissioned equipment" : "Show decommissioned equipment"}
+              </BmsButton>
+            )}
+            {manage && inventory.status === "loaded" && (
+              <BmsButton type="button" disabled={blocked} onClick={() => setDialog({ kind: "registerEquipment" })}>
+                Register equipment
+              </BmsButton>
+            )}
+          </div>
+        </div>
+        {loadingInventory && <p role="status" className="text-slate-300">Loading equipment...</p>}
+        {inventory.status === "disabled" && <p role="status" className="bms-empty-state">Refrigeration inventory is disabled.</p>}
+        {inventory.status === "failed" && (
+          <div className="space-y-2">
+            <p role="alert" className="text-rose-300">{inventory.message}</p>
+            {!mutation.state && <BmsButton type="button" variant="secondary" disabled={loadingInventory} onClick={() => void readInventory(showHistory, false)}>Reload inventory</BmsButton>}
+          </div>
+        )}
+        {mutation.notice && (
+          <p role={mutation.notice.error ? "alert" : "status"} className={mutation.notice.error ? "text-rose-300" : "text-emerald-300"}>
+            {mutation.notice.message}
           </p>
         )}
-        {state.status === "loaded" && (state.equipment.length === 0 ? (
+        {mutation.state && (
+          <div className="space-y-3 rounded-xl border border-slate-500/40 p-4 text-slate-200">
+            {(mutation.state.phase === "pending" || mutation.state.phase === "refreshing") && (
+              <p role="status">{mutation.state.phase === "pending" ? mutation.state.message : "Refreshing affected records…"}</p>
+            )}
+            {mutation.state.phase === "needsRefresh" && (
+              <>
+                <p role="status">{mutation.state.message}</p>
+                <BmsButton type="button" variant="secondary" onClick={mutation.reconcile}>Refresh affected records</BmsButton>
+              </>
+            )}
+            {reviewing && (
+              <p role="status">
+                Review the refreshed records below. The original request may still have taken effect or may still complete.
+              </p>
+            )}
+          </div>
+        )}
+        {inventory.status === "loaded" && (inventory.equipment.length === 0 ? (
           <p className="bms-empty-state">No refrigeration equipment found.</p>
         ) : (
           <div className="bms-table-wrap">
@@ -182,14 +314,21 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
                     <th scope="col">Equipment</th>
                     <th scope="col">Category</th>
                     <th scope="col">Lifecycle status</th>
+                    <th scope="col">Details</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {state.equipment.map((item) => (
+                  {inventory.equipment.map((item) => (
                     <tr key={item.equipmentId}>
                       <td className="font-medium [overflow-wrap:anywhere]">{item.displayName}</td>
                       <td>{categoryLabels[item.category]}</td>
                       <td><BmsBadge>{lifecycleLabels[item.lifecycleStatus]}</BmsBadge></td>
+                      <td>
+                        <BmsButton type="button" size="sm" variant="secondary" disabled={Boolean(mutation.state)}
+                          aria-label={`View ${item.displayName}`}
+                          aria-expanded={selection?.equipmentId === item.equipmentId}
+                          onClick={() => void readSelection(item.equipmentId)}>View</BmsButton>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -198,6 +337,38 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
           </div>
         ))}
       </BmsCard>
+      {selection && (
+        <BmsCard variant="section" className="min-w-0 space-y-4 p-4 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 ref={selectionHeading} tabIndex={-1} className="text-xl font-semibold text-white [overflow-wrap:anywhere]">
+              {selection.status === "loaded" ? selection.equipment.displayName : "Equipment details"}
+            </h2>
+            <BmsButton type="button" size="sm" variant="ghost" disabled={Boolean(mutation.state)} onClick={closeSelection}>Close details</BmsButton>
+          </div>
+          {selection.status === "loading" && <p role="status" className="text-slate-300">Loading equipment details and shelves…</p>}
+          {selection.status === "failed" && (
+            <div className="space-y-2">
+              <p role="alert" className="text-rose-300">{selection.message}</p>
+              {!mutation.state && <BmsButton type="button" size="sm" variant="secondary" onClick={() => void readSelection(selection.equipmentId)}>Reload details</BmsButton>}
+            </div>
+          )}
+          {selection.status === "loaded" && (
+            <RefrigerationManagement key={selection.equipmentId} equipment={selection.equipment} shelves={selection.shelves}
+              canManage={manage && !blocked} forceHistory={reviewing && mutation.state?.registration === true && Boolean(mutation.state.equipmentId)}
+              openDialog={setDialog} />
+          )}
+        </BmsCard>
+      )}
+      {reviewing && (
+        <BmsCard variant="section" className="space-y-3 p-4 text-slate-200 sm:p-6">
+          <p>{mutation.state?.registration
+            ? "Check whether the registration already exists. Continue only after deciding whether another registration is appropriate."
+            : "Check the current records before deciding whether to make another change."}</p>
+          <BmsButton type="button" variant="secondary" onClick={mutation.acknowledgeReview}>I reviewed the records</BmsButton>
+        </BmsCard>
+      )}
+      {dialog && <RefrigerationManagementDialog dialog={dialog} blocked={blocked || !manage}
+        onClose={() => setDialog(undefined)} submit={mutation.submit} />}
     </>
   );
 }

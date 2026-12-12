@@ -28,8 +28,9 @@ const currentPath = sitePath("tenant-a", "site-a");
 const currentEquipmentPath = equipmentPath("tenant-a", "site-a");
 const siteA = { siteId: "site-a", siteName: "Main Site" };
 const siteB = { siteId: "site-b", siteName: "Other Site" };
+const equipmentId = (suffix: string) => `00000000-0000-0000-0000-00000000000${suffix}`;
 const freezer: RefrigerationEquipment = {
-  equipmentId: "equipment-a",
+  equipmentId: equipmentId("a"),
   tenantId: "tenant-a",
   siteId: "site-a",
   displayName: "Walk-in freezer",
@@ -94,17 +95,17 @@ it("uses one scoped inventory response for the table and equipment summary", asy
   expect(screen.queryByRole("region", summaryRegion)).toBeNull();
   expect(request.mock.calls[1]).toEqual([
     currentEquipmentPath,
-    { signal: expect.any(AbortSignal), handle403Redirect: false },
+    { signal: expect.any(AbortSignal), handle403Redirect: false, expectedStatus: 200 },
   ]);
 
   await act(async () => inventory.resolve([
     freezer,
-    { ...freezer, equipmentId: "equipment-b", displayName: "Storage room", category: "COLD_ROOM", lifecycleStatus: "INACTIVE" },
-    { ...freezer, equipmentId: "equipment-c", displayName: "Retired fridge", category: "REFRIGERATOR", lifecycleStatus: "DECOMMISSIONED" },
-    { ...freezer, equipmentId: "equipment-d", displayName: "Drinks fridge", category: "REFRIGERATOR" },
-    { ...freezer, equipmentId: "equipment-e", displayName: "Prep fridge", category: "REFRIGERATOR" },
-    { ...freezer, equipmentId: "equipment-f", displayName: "Produce room", category: "COLD_ROOM" },
-    { ...freezer, equipmentId: "equipment-g", displayName: "Dairy room", category: "COLD_ROOM" },
+    { ...freezer, equipmentId: equipmentId("b"), displayName: "Storage room", category: "COLD_ROOM", lifecycleStatus: "INACTIVE" },
+    { ...freezer, equipmentId: equipmentId("c"), displayName: "Retired fridge", category: "REFRIGERATOR", lifecycleStatus: "DECOMMISSIONED" },
+    { ...freezer, equipmentId: equipmentId("d"), displayName: "Drinks fridge", category: "REFRIGERATOR" },
+    { ...freezer, equipmentId: equipmentId("e"), displayName: "Prep fridge", category: "REFRIGERATOR" },
+    { ...freezer, equipmentId: equipmentId("f"), displayName: "Produce room", category: "COLD_ROOM" },
+    { ...freezer, equipmentId: equipmentId("7"), displayName: "Dairy room", category: "COLD_ROOM" },
   ]));
   expect(screen.getByText("Main Site")).toBeInTheDocument();
   expectSummaryCounts([6, 1, 2, 3, 5, 1]);
@@ -114,6 +115,20 @@ it("uses one scoped inventory response for the table and equipment summary", asy
   expect(table.getByRole("row", { name: /Walk-in freezer Freezer Active/ })).toBeInTheDocument();
   expect(table.getByRole("row", { name: /Storage room Cold room Inactive/ })).toBeInTheDocument();
   expect(table.queryByText("Retired fridge")).toBeNull();
+});
+
+
+it("keeps all six counts operational when decommissioned equipment is displayed", async () => {
+  const retired: RefrigerationEquipment[] = (["FREEZER", "REFRIGERATOR", "COLD_ROOM"] as const).map((category, index) => ({
+    ...freezer, equipmentId: equipmentId(String(index + 1)), displayName: `Retired ${category}`, category, lifecycleStatus: "DECOMMISSIONED",
+  }));
+  request.mockResolvedValueOnce([siteA]).mockResolvedValueOnce([freezer]).mockResolvedValueOnce([freezer, ...retired]);
+  render(view());
+  expect(await screen.findByText(freezer.displayName)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Show decommissioned equipment" }));
+  expect(await screen.findByText("Retired FREEZER")).toBeInTheDocument();
+  expect(request.mock.calls[2][0]).toBe(currentEquipmentPath.replace("false", "true"));
+  expectSummaryCounts([1, 1, 0, 0, 1, 0]);
 });
 
 it("shows an empty inventory when the API returns an empty array", async () => {
@@ -160,7 +175,7 @@ it.each([{ tenantId: "tenant-b" }, { siteId: "site-b" }])(
   "rejects all inventory if a row belongs to another scope (%o)",
   async (scope: Partial<RefrigerationEquipment>) => {
     request.mockResolvedValueOnce([siteA]).mockResolvedValueOnce([
-      freezer, { ...freezer, equipmentId: "wrong", displayName: "Other scope", ...scope },
+      freezer, { ...freezer, equipmentId: equipmentId("f"), displayName: "Other scope", ...scope },
     ]);
     render(view());
     expect(await screen.findByRole("alert")).toHaveTextContent("Failed to load equipment inventory.");
