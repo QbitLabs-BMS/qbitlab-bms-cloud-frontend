@@ -81,6 +81,9 @@ it("searches across tenant pages and follows the scoped site route and return li
   request
     .mockResolvedValueOnce({ content: [{ tenantId: "tenant-b", name: "Other Tenant" }], totalPages: 2 })
     .mockResolvedValueOnce({ content: [{ tenantId: "tenant-a", name: "Main Tenant" }], totalPages: 2 })
+    .mockResolvedValueOnce([mainSite])
+    .mockResolvedValueOnce([mainSite])
+    .mockResolvedValueOnce([])
     .mockResolvedValue([mainSite]);
 
   render(view(tenants));
@@ -95,7 +98,12 @@ it("searches across tenant pages and follows the scoped site route and return li
   fireEvent.click(await screen.findByRole("button", { name: "Open Refrigeration" }));
   expect(await screen.findByRole("heading", { name: "Refrigeration" })).toBeInTheDocument();
   expect(screen.getByText("Main Site")).toBeInTheDocument();
-  expect(request.mock.calls.slice(2).map(([path]) => path)).toEqual([apiSites("tenant-a"), apiSites("tenant-a")]);
+  expect(await screen.findByText("No refrigeration equipment found.")).toBeInTheDocument();
+  expect(request.mock.calls.slice(2).map(([path]) => path)).toEqual([
+    apiSites("tenant-a"),
+    apiSites("tenant-a"),
+    "/api/tenants/tenant-a/sites/site-a/refrigeration/equipment?includeDecommissioned=false",
+  ]);
   expect(screen.getByRole("link", { name: "Refrigeration" })).toHaveAttribute("aria-current", "page");
   fireEvent.click(screen.getByRole("button", { name: "Back to Sites" }));
   expect(await screen.findByRole("button", { name: "Open Refrigeration" })).toBeInTheDocument();
