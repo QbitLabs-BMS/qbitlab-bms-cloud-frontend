@@ -7,7 +7,7 @@ import {
   loadRefrigerationEquipment,
   type RefrigerationEquipment,
 } from "@/api/refrigeration";
-import { BmsBadge, BmsButton, BmsCard } from "@/components/UI";
+import { BmsBadge, BmsButton, BmsCard, BmsDashboardWidgetCard } from "@/components/UI";
 import {
   isRefrigerationAccessDenied,
   loadRefrigerationSites,
@@ -93,6 +93,45 @@ const lifecycleLabels: Record<RefrigerationEquipment["lifecycleStatus"], string>
   DECOMMISSIONED: "Decommissioned",
 };
 
+function RefrigerationEquipmentSummary({ equipment }: { equipment: RefrigerationEquipment[] }) {
+  const categories = { FREEZER: 0, REFRIGERATOR: 0, COLD_ROOM: 0 };
+  const lifecycles = { ACTIVE: 0, INACTIVE: 0, DECOMMISSIONED: 0 };
+  for (const item of equipment) {
+    categories[item.category] += 1;
+    lifecycles[item.lifecycleStatus] += 1;
+  }
+
+  const metrics = [
+    { label: "Total equipment", count: equipment.length },
+    { label: "Freezers", count: categories.FREEZER },
+    { label: "Refrigerators", count: categories.REFRIGERATOR },
+    { label: "Cold rooms", count: categories.COLD_ROOM },
+    { label: "Active lifecycle", count: lifecycles.ACTIVE },
+    { label: "Inactive lifecycle", count: lifecycles.INACTIVE },
+  ];
+
+  return (
+    <section aria-labelledby="refrigeration-equipment-summary" className="space-y-4">
+      <h2 id="refrigeration-equipment-summary" className="text-xl font-semibold text-white">
+        Equipment summary
+      </h2>
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {metrics.map(({ label, count }) => (
+          <BmsDashboardWidgetCard
+            key={label}
+            title={label}
+            subtitle={null}
+            showDragHandle={false}
+            contentClassName="min-h-0!"
+          >
+            <p className="wrap-break-word text-3xl font-bold tabular-nums text-white">{count}</p>
+          </BmsDashboardWidgetCard>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 type InventoryState =
   | { status: "loading" | "disabled" | "failed" | "denied" }
   | { status: "loaded"; equipment: RefrigerationEquipment[] };
@@ -121,41 +160,44 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
   if (state.status === "denied") return <Navigate to="/access-denied" replace />;
 
   return (
-    <BmsCard variant="section" className="min-w-0 space-y-4 p-4 sm:p-6">
-      <h2 className="text-xl font-semibold text-white">Equipment inventory</h2>
-      {state.status === "loading" && <p role="status" className="text-slate-300">Loading equipment...</p>}
-      {state.status === "disabled" && <p role="status" className="bms-empty-state">Refrigeration inventory is disabled.</p>}
-      {state.status === "failed" && (
-        <p role="alert" className="rounded-xl border border-rose-500/20 bg-rose-500/10 p-4 text-rose-300">
-          Failed to load equipment inventory.
-        </p>
-      )}
-      {state.status === "loaded" && (state.equipment.length === 0 ? (
-        <p className="bms-empty-state">No refrigeration equipment found.</p>
-      ) : (
-        <div className="bms-table-wrap">
-          <div className="overflow-x-auto" role="region" aria-label="Equipment inventory table" tabIndex={0}>
-            <table className="bms-table min-w-80">
-              <thead>
-                <tr>
-                  <th scope="col">Equipment</th>
-                  <th scope="col">Category</th>
-                  <th scope="col">Lifecycle status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {state.equipment.map((item) => (
-                  <tr key={item.equipmentId}>
-                    <td className="font-medium [overflow-wrap:anywhere]">{item.displayName}</td>
-                    <td>{categoryLabels[item.category]}</td>
-                    <td><BmsBadge>{lifecycleLabels[item.lifecycleStatus]}</BmsBadge></td>
+    <>
+      {state.status === "loaded" && <RefrigerationEquipmentSummary equipment={state.equipment} />}
+      <BmsCard variant="section" className="min-w-0 space-y-4 p-4 sm:p-6">
+        <h2 className="text-xl font-semibold text-white">Equipment inventory</h2>
+        {state.status === "loading" && <p role="status" className="text-slate-300">Loading equipment...</p>}
+        {state.status === "disabled" && <p role="status" className="bms-empty-state">Refrigeration inventory is disabled.</p>}
+        {state.status === "failed" && (
+          <p role="alert" className="rounded-xl border border-rose-500/20 bg-rose-500/10 p-4 text-rose-300">
+            Failed to load equipment inventory.
+          </p>
+        )}
+        {state.status === "loaded" && (state.equipment.length === 0 ? (
+          <p className="bms-empty-state">No refrigeration equipment found.</p>
+        ) : (
+          <div className="bms-table-wrap">
+            <div className="overflow-x-auto" role="region" aria-label="Equipment inventory table" tabIndex={0}>
+              <table className="bms-table min-w-80">
+                <thead>
+                  <tr>
+                    <th scope="col">Equipment</th>
+                    <th scope="col">Category</th>
+                    <th scope="col">Lifecycle status</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {state.equipment.map((item) => (
+                    <tr key={item.equipmentId}>
+                      <td className="font-medium [overflow-wrap:anywhere]">{item.displayName}</td>
+                      <td>{categoryLabels[item.category]}</td>
+                      <td><BmsBadge>{lifecycleLabels[item.lifecycleStatus]}</BmsBadge></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
-        </div>
-      ))}
-    </BmsCard>
+        ))}
+      </BmsCard>
+    </>
   );
 }

@@ -21,6 +21,7 @@ type BmsDashboardWidgetCardProps = Omit<
 
   dragAttributes?: ButtonHTMLAttributes<HTMLButtonElement>;
   dragListeners?: ButtonHTMLAttributes<HTMLButtonElement>;
+  showDragHandle?: boolean;
 
   onHide?: () => void;
   hideLabel?: string;
@@ -42,6 +43,7 @@ export function BmsDashboardWidgetCard({
   size = "medium",
   dragAttributes,
   dragListeners,
+  showDragHandle = true,
   onHide,
   hideLabel = "Hide widget",
   dragLabel = "Drag widget",
@@ -77,23 +79,25 @@ export function BmsDashboardWidgetCard({
           <div className="flex shrink-0 items-center gap-2">
             {headerAction}
 
-            <BmsButton
-              type="button"
-              variant="ghost"
-              size="sm"
-              aria-label={dragLabel}
-              title={dragLabel}
-              className={cn(
-                iconButtonClass,
-                "cursor-grab border-cyan-300/25 bg-cyan-400/10 text-cyan-100",
-                "hover:border-cyan-300/60 hover:bg-cyan-400/20 hover:text-white",
-                "active:cursor-grabbing"
-              )}
-              {...dragAttributes}
-              {...dragListeners}
-            >
-              <GripVertical className="h-4.5 w-4.5" strokeWidth={2.4} />
-            </BmsButton>
+            {showDragHandle && (
+              <BmsButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label={dragLabel}
+                title={dragLabel}
+                className={cn(
+                  iconButtonClass,
+                  "cursor-grab border-cyan-300/25 bg-cyan-400/10 text-cyan-100",
+                  "hover:border-cyan-300/60 hover:bg-cyan-400/20 hover:text-white",
+                  "active:cursor-grabbing"
+                )}
+                {...dragAttributes}
+                {...dragListeners}
+              >
+                <GripVertical className="h-4.5 w-4.5" strokeWidth={2.4} />
+              </BmsButton>
+            )}
 
             {onHide && (
               <BmsButton

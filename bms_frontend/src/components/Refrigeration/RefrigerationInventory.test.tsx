@@ -3,6 +3,7 @@ import { MemoryRouter, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppRoutes } from "@/App.tsx";
 import type { RefrigerationEquipment } from "@/api/refrigeration";
+import { BmsDashboardWidgetCard } from "@/components/UI";
 
 const { request, session, sessionListeners } = vi.hoisted(() => ({
   request: vi.fn(),
@@ -36,6 +37,18 @@ const freezer: RefrigerationEquipment = {
   lifecycleStatus: "ACTIVE",
 };
 
+const summaryRegion = { name: "Equipment summary" };
+
+function expectSummaryCounts(counts: number[]) {
+  const summary = within(screen.getByRole("region", summaryRegion));
+  expect(summary.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent)).toEqual([
+    "Total equipment", "Freezers", "Refrigerators", "Cold rooms", "Active lifecycle", "Inactive lifecycle",
+  ]);
+  expect(summary.getAllByRole("paragraph").map((value) => value.textContent)).toEqual(counts.map(String));
+  expect(summary.queryByRole("button")).toBeNull();
+  expect(summary.queryByText("Drag to reorder dashboard")).toBeNull();
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
@@ -66,17 +79,19 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-it("waits for scoped discovery and renders only operational inventory fields", async () => {
+it("uses one scoped inventory response for the table and equipment summary", async () => {
   const discovery = deferred<(typeof siteA)[]>();
   const inventory = deferred<RefrigerationEquipment[]>();
   request.mockReturnValueOnce(discovery.promise).mockReturnValueOnce(inventory.promise);
   render(view());
 
   expect(screen.getByText("Loading site...")).toBeInTheDocument();
+  expect(screen.queryByRole("region", summaryRegion)).toBeNull();
   expect(request).toHaveBeenCalledTimes(1);
   expect(request.mock.calls[0][0]).toBe(discoveryPath("tenant-a"));
   await act(async () => discovery.resolve([siteA]));
   expect(screen.getByRole("status")).toHaveTextContent("Loading equipment...");
+  expect(screen.queryByRole("region", summaryRegion)).toBeNull();
   expect(request.mock.calls[1]).toEqual([
     currentEquipmentPath,
     { signal: expect.any(AbortSignal), handle403Redirect: false },
@@ -86,7 +101,14 @@ it("waits for scoped discovery and renders only operational inventory fields", a
     freezer,
     { ...freezer, equipmentId: "equipment-b", displayName: "Storage room", category: "COLD_ROOM", lifecycleStatus: "INACTIVE" },
     { ...freezer, equipmentId: "equipment-c", displayName: "Retired fridge", category: "REFRIGERATOR", lifecycleStatus: "DECOMMISSIONED" },
+    { ...freezer, equipmentId: "equipment-d", displayName: "Drinks fridge", category: "REFRIGERATOR" },
+    { ...freezer, equipmentId: "equipment-e", displayName: "Prep fridge", category: "REFRIGERATOR" },
+    { ...freezer, equipmentId: "equipment-f", displayName: "Produce room", category: "COLD_ROOM" },
+    { ...freezer, equipmentId: "equipment-g", displayName: "Dairy room", category: "COLD_ROOM" },
   ]));
+  expect(screen.getByText("Main Site")).toBeInTheDocument();
+  expectSummaryCounts([6, 1, 2, 3, 5, 1]);
+  expect(request).toHaveBeenCalledTimes(2);
   const table = within(screen.getByRole("table"));
   expect(table.getByRole("columnheader", { name: "Lifecycle status" })).toBeInTheDocument();
   expect(table.getByRole("row", { name: /Walk-in freezer Freezer Active/ })).toBeInTheDocument();
@@ -98,12 +120,14 @@ it("shows an empty inventory when the API returns an empty array", async () => {
   request.mockResolvedValueOnce([siteA]).mockResolvedValueOnce([]);
   render(view());
   expect(await screen.findByText("No refrigeration equipment found.")).toBeInTheDocument();
+  expectSummaryCounts([0, 0, 0, 0, 0, 0]);
 });
 
 it("does not request inventory when the site is missing from scoped discovery", async () => {
   request.mockResolvedValueOnce([siteB]);
   render(view());
   expect(await screen.findByRole("heading", { name: "Access Denied" })).toBeInTheDocument();
+  expect(screen.queryByRole("region", summaryRegion)).toBeNull();
   expect(request).toHaveBeenCalledTimes(1);
 });
 
@@ -113,6 +137,7 @@ it.each([401, 403])("routes inventory access denial (%i) to the existing page", 
   expect(await screen.findByRole("heading", { name: "Access Denied" })).toBeInTheDocument();
   expect(screen.queryByText("Protected details")).toBeNull();
   expect(screen.queryByText("Main Site")).toBeNull();
+  expect(screen.queryByRole("region", summaryRegion)).toBeNull();
 });
 
 it("distinguishes a disabled module from an empty inventory", async () => {
@@ -120,6 +145,7 @@ it("distinguishes a disabled module from an empty inventory", async () => {
   render(view());
   expect(await screen.findByText("Refrigeration inventory is disabled.")).toBeInTheDocument();
   expect(screen.queryByText("No refrigeration equipment found.")).toBeNull();
+  expect(screen.queryByRole("region", summaryRegion)).toBeNull();
 });
 
 it.each([400, 404, 500, 503])("displays a generic inventory failure for HTTP %i", async (status: number) => {
@@ -127,6 +153,7 @@ it.each([400, 404, 500, 503])("displays a generic inventory failure for HTTP %i"
   render(view());
   expect(await screen.findByRole("alert")).toHaveTextContent("Failed to load equipment inventory.");
   expect(screen.queryByText("Protected details")).toBeNull();
+  expect(screen.queryByRole("region", summaryRegion)).toBeNull();
 });
 
 it.each([{ tenantId: "tenant-b" }, { siteId: "site-b" }])(
@@ -139,6 +166,7 @@ it.each([{ tenantId: "tenant-b" }, { siteId: "site-b" }])(
     expect(await screen.findByRole("alert")).toHaveTextContent("Failed to load equipment inventory.");
     expect(screen.queryByRole("table")).toBeNull();
     expect(screen.queryByText("Other scope")).toBeNull();
+    expect(screen.queryByRole("region", summaryRegion)).toBeNull();
   },
 );
 
@@ -163,6 +191,30 @@ it.each(["tenant-b", "tenant-a"])("cancels outdated inventory when navigating to
   expect(screen.getByText("Other Site")).toBeInTheDocument();
   expect(screen.queryByText(freezer.displayName)).toBeNull();
   expect(screen.queryByRole("heading", { name: "Access Denied" })).toBeNull();
+  expectSummaryCounts([0, 0, 0, 0, 0, 0]);
+});
+
+it.each([
+  { tenant: "tenant-a", nextSite: siteB },
+  { tenant: "tenant-b", nextSite: siteA },
+])("clears loaded summary counts when the route changes to $tenant/$nextSite.siteId", async ({ tenant, nextSite }) => {
+  const nextInventory = deferred<RefrigerationEquipment[]>();
+  request.mockResolvedValueOnce([siteA])
+    .mockResolvedValueOnce([freezer])
+    .mockResolvedValueOnce([nextSite])
+    .mockReturnValueOnce(nextInventory.promise);
+  render(view(sitePath(tenant, nextSite.siteId)));
+  await screen.findByRole("region", summaryRegion);
+  expectSummaryCounts([1, 1, 0, 0, 1, 0]);
+
+  fireEvent.click(screen.getByRole("button", { name: "Switch scope" }));
+  expect(screen.queryByRole("region", summaryRegion)).toBeNull();
+  expect(await screen.findByRole("status")).toHaveTextContent("Loading equipment...");
+  expect(screen.queryByRole("region", summaryRegion)).toBeNull();
+  expect(request.mock.calls[3][0]).toBe(equipmentPath(tenant, nextSite.siteId));
+
+  await act(async () => nextInventory.resolve([]));
+  expectSummaryCounts([0, 0, 0, 0, 0, 0]);
 });
 
 it("clears loaded inventory immediately on an account change and cancels pending inventory on session loss", async () => {
@@ -173,10 +225,12 @@ it("clears loaded inventory immediately on an account change and cancels pending
     .mockReturnValueOnce(pending.promise);
   const rendered = render(view());
   expect(await screen.findByText(freezer.displayName)).toBeInTheDocument();
+  expectSummaryCounts([1, 1, 0, 0, 1, 0]);
 
   session.subject = "user-2";
   rendered.rerender(view());
   expect(screen.queryByText(freezer.displayName)).toBeNull();
+  expect(screen.queryByRole("region", summaryRegion)).toBeNull();
   expect(screen.getByText("Loading site...")).toBeInTheDocument();
   await waitFor(() => expect(request).toHaveBeenCalledTimes(4));
   act(() => sessionListeners.forEach((listener) => listener()));
@@ -184,4 +238,21 @@ it("clears loaded inventory immediately on an account change and cancels pending
   expect(request.mock.calls[3][1].signal.aborted).toBe(true);
   await act(async () => pending.resolve([freezer]));
   expect(screen.queryByText(freezer.displayName)).toBeNull();
+  expect(screen.queryByRole("region", summaryRegion)).toBeNull();
+});
+
+it("preserves the shared dashboard widget reorder controls by default", () => {
+  const onDrag = vi.fn();
+  const onHide = vi.fn();
+  render(
+    <BmsDashboardWidgetCard title="Dashboard widget" dragListeners={{ onPointerDown: onDrag }} onHide={onHide}>
+      Widget content
+    </BmsDashboardWidgetCard>,
+  );
+
+  expect(screen.getByText("Drag to reorder dashboard")).toBeInTheDocument();
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Drag widget" }));
+  fireEvent.click(screen.getByRole("button", { name: "Hide widget" }));
+  expect(onDrag).toHaveBeenCalledOnce();
+  expect(onHide).toHaveBeenCalledOnce();
 });
