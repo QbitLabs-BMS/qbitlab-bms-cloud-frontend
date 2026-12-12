@@ -7,6 +7,8 @@ import { AnimatePresence, motion } from "framer-motion";
 import { ChevronDown } from "lucide-react";
 
 import { cn } from "@/lib/cn";
+import { hasNavigationRole } from "@/utils/siteNavigation";
+import { useRefrigerationSession } from "@/components/Refrigeration/refrigerationAccess";
 
 function isGroup(item: NavItem): item is NavItem & { children: NavItem[] } {
   return Array.isArray(item.children) && item.children.length > 0;
@@ -167,6 +169,10 @@ type SidebarProps = {
 
 export default function Sidebar({ headerAction, onNavigate }: SidebarProps) {
   const { pathname } = useLocation();
+  const session = useRefrigerationSession();
+  const visibleItems = navItems.filter(({ allowedRoles }) =>
+    !allowedRoles || (session !== null && hasNavigationRole(...allowedRoles)),
+  );
 
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
 
@@ -206,7 +212,7 @@ export default function Sidebar({ headerAction, onNavigate }: SidebarProps) {
       </div>
 
       <nav aria-label="Main navigation" className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain px-3 py-2">
-        {navItems.map((item) => (
+        {visibleItems.map((item) => (
           <SidebarNode
             key={item.label}
             item={item}

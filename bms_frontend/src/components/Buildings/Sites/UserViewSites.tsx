@@ -8,18 +8,25 @@ import {
   FileCheck2,
   LayoutTemplate,
   Search,
+  Snowflake,
   Sparkles,
 } from "lucide-react";
 
 import { BmsApi, type SiteDto, type TenantDto } from "@/api/bms";
 import { BmsButton, BmsCard, BmsEntityCard, BmsInput } from "@/components/UI";
+import {
+  isRefrigerationAccessDenied,
+  loadRefrigerationSites,
+  refrigerationSitesPath,
+  refrigerationTenantsPath,
+} from "@/components/Refrigeration/refrigerationAccess";
 
-export default function UserViewSites() {
+export default function UserViewSites({ refrigeration = false }: { refrigeration?: boolean }) {
   const { tenantId } = useParams<{ tenantId: string }>();
-  return <ScopedUserSites key={tenantId} tenantId={tenantId} />;
+  return <ScopedUserSites key={tenantId} tenantId={tenantId} refrigeration={refrigeration} />;
 }
 
-function ScopedUserSites({ tenantId }: { tenantId?: string }) {
+function ScopedUserSites({ tenantId, refrigeration }: { tenantId?: string; refrigeration: boolean }) {
   const navigate = useNavigate();
 
   const [loading, setLoading] = useState(true);
@@ -35,21 +42,29 @@ function ScopedUserSites({ tenantId }: { tenantId?: string }) {
       setLoading(false);
       return;
     }
-    let cancelled = false;
-    void Promise.all([BmsApi.getTenantById(tenantId), BmsApi.getSitesByTenant(tenantId)])
+    const controller = new AbortController();
+    const { signal } = controller;
+    const request = refrigeration
+      ? loadRefrigerationSites(tenantId, signal).then((rows) => [null, rows] as const)
+      : Promise.all([BmsApi.getTenantById(tenantId), BmsApi.getSitesByTenant(tenantId)]);
+
+    void request
       .then(([tenantData, siteData]) => {
-        if (cancelled) return;
+        if (signal.aborted) return;
         setTenant(tenantData ?? null);
         setSites(Array.isArray(siteData) ? siteData : []);
       })
       .catch(error => {
-        if (cancelled) return;
-        if (error?.status === 403) navigate("/access-denied", { replace: true });
-        else setErrorMessage("Failed to load tenant sites.");
+        if (signal.aborted) return;
+        if (refrigeration ? isRefrigerationAccessDenied(error) : error?.status === 403) {
+          navigate("/access-denied", { replace: true });
+        } else {
+          setErrorMessage("Failed to load tenant sites.");
+        }
       })
-      .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
-  }, [tenantId, navigate]);
+      .finally(() => { if (!signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [tenantId, navigate, refrigeration]);
 
   const filteredSites = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -138,7 +153,7 @@ function ScopedUserSites({ tenantId }: { tenantId?: string }) {
         <BmsButton
           type="button"
           variant="ghost"
-          onClick={() => navigate("/buildings/user/tenants")}
+          onClick={() => navigate(refrigeration ? refrigerationTenantsPath : "/buildings/user/tenants")}
         >
           <ArrowLeft className="h-4 w-4" />
           Back to Tenants
@@ -153,7 +168,7 @@ function ScopedUserSites({ tenantId }: { tenantId?: string }) {
           <div>
             <div className="flex items-center gap-2 text-sm font-semibold uppercase tracking-[0.2em] text-blue-300">
               <Sparkles className="h-4 w-4" />
-              Buildings
+              {refrigeration ? "Refrigeration" : "Buildings"}
             </div>
 
             <h1 className="mt-3 text-3xl font-bold">
@@ -161,8 +176,9 @@ function ScopedUserSites({ tenantId }: { tenantId?: string }) {
             </h1>
 
             <p className="mt-2 max-w-2xl text-sm text-slate-300">
-              Select a site to view buildings, HVAC equipment, or compliance
-              evidence reports.
+              {refrigeration
+                ? "Select a site to open its refrigeration page."
+                : "Select a site to view buildings, HVAC equipment, or compliance evidence reports."}
             </p>
           </div>
 
@@ -202,8 +218,9 @@ function ScopedUserSites({ tenantId }: { tenantId?: string }) {
             </h2>
 
             <p className="mt-1 text-sm text-slate-400">
-              Choose a site to continue to plans, HVAC equipment, or compliance
-              reports.
+              {refrigeration
+                ? "Choose from the sites available to your account."
+                : "Choose a site to continue to plans, HVAC equipment, or compliance reports."}
             </p>
           </div>
 
@@ -219,7 +236,7 @@ function ScopedUserSites({ tenantId }: { tenantId?: string }) {
           >
             <p className="text-base font-medium text-white">No sites found</p>
             <p className="mt-1 text-sm text-slate-400">
-              Try another search keyword.
+              {refrigeration && !search.trim() ? "No sites are available." : "Try another search keyword."}
             </p>
           </BmsCard>
         ) : (
@@ -244,7 +261,13 @@ function ScopedUserSites({ tenantId }: { tenantId?: string }) {
                     </>
                   )}
                   visibleActionCount={2}
-                  actions={[
+                  actions={refrigeration ? [{
+                    label: <><Snowflake className="h-4 w-4 shrink-0" />Open Refrigeration</>,
+                    variant: "primary",
+                    onClick: () => {
+                      if (siteId) navigate(`${refrigerationSitesPath(tenantId)}/${encodeURIComponent(siteId)}`);
+                    },
+                  }] : [
                     {
                       label: <><Fan className="h-4 w-4 shrink-0" />View HVACs</>,
                       variant: "primary",

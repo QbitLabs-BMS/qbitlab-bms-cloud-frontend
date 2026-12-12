@@ -7,36 +7,47 @@ import {
   Sparkles,
 } from "lucide-react";
 
-import { BmsApi, type Page, type TenantDto } from "@/api/bms";
+import { BmsApi, type TenantDto } from "@/api/bms";
 import { BmsCard, BmsEntityCard, BmsInput } from "@/components/UI";
+import {
+  isRefrigerationAccessDenied,
+  loadRefrigerationTenants,
+  refrigerationSitesPath,
+} from "@/components/Refrigeration/refrigerationAccess";
 
-export default function UserViewTenants() {
+export default function UserViewTenants({ refrigeration = false }: { refrigeration?: boolean }) {
   const navigate = useNavigate();
 
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [tenants, setTenants] = useState<TenantDto[]>([]);
+  const [tenants, setTenants] = useState<Partial<TenantDto>[]>([]);
   const [search, setSearch] = useState("");
 
   useEffect(() => {
-    void loadTenants();
-  }, []);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const request = refrigeration
+      ? loadRefrigerationTenants(signal)
+      : BmsApi.getMyTenants().then((page) => page?.content ?? []);
 
-  async function loadTenants() {
-    try {
-      setLoading(true);
-      setErrorMessage(null);
+    void request
+      .then((rows) => {
+        if (!signal.aborted) setTenants(rows);
+      })
+      .catch((error: unknown) => {
+        if (signal.aborted) return;
+        if (refrigeration && isRefrigerationAccessDenied(error)) {
+          navigate("/access-denied", { replace: true });
+          return;
+        }
+        setErrorMessage("Failed to load tenants.");
+      })
+      .finally(() => {
+        if (!signal.aborted) setLoading(false);
+      });
 
-      const page = (await BmsApi.getMyTenants()) as Page<TenantDto>;
-
-      setTenants(page?.content ?? []);
-    } catch (error) {
-      console.error(error);
-      setErrorMessage("Failed to load tenants.");
-    } finally {
-      setLoading(false);
-    }
-  }
+    return () => controller.abort();
+  }, [navigate, refrigeration]);
 
   const filteredTenants = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -63,16 +74,16 @@ export default function UserViewTenants() {
   }, [tenants, search]);
 
   function handleOpenTenantSites(tenantId: string) {
-    navigate(`/user/tenants/${tenantId}/sites`);
+    navigate(refrigeration ? refrigerationSitesPath(tenantId) : `/user/tenants/${tenantId}/sites`);
   }
 
-  function buildLocationText(tenant: TenantDto) {
+  function buildLocationText(tenant: Partial<TenantDto>) {
     return [tenant.addressLine1, tenant.city, tenant.postcode]
       .filter((value) => value && String(value).trim().length > 0)
       .join(", ");
   }
 
-  function buildRegionText(tenant: TenantDto) {
+  function buildRegionText(tenant: Partial<TenantDto>) {
     return [tenant.country, tenant.timezone]
       .filter((value) => value && String(value).trim().length > 0)
       .join(" • ");
@@ -107,13 +118,15 @@ export default function UserViewTenants() {
           <div>
             <div className="flex items-center gap-2 text-sm font-semibold uppercase tracking-[0.2em] text-blue-300">
               <Sparkles className="h-4 w-4" />
-              Buildings
+              {refrigeration ? "Refrigeration" : "Buildings"}
             </div>
 
             <h1 className="mt-3 text-3xl font-bold">Tenants</h1>
 
             <p className="mt-2 max-w-2xl text-sm text-slate-300">
-              Select a tenant to explore sites, floor plans, and HVAC equipment.
+              {refrigeration
+                ? "Select a tenant to view its refrigeration sites."
+                : "Select a tenant to explore sites, floor plans, and HVAC equipment."}
             </p>
           </div>
 
@@ -167,7 +180,7 @@ export default function UserViewTenants() {
           <BmsCard variant="glass" className="border-dashed p-10 text-center">
             <p className="text-base font-medium text-white">No tenants found</p>
             <p className="mt-1 text-sm text-slate-400">
-              Try another search keyword.
+              {refrigeration && !search.trim() ? "No tenants are available." : "Try another search keyword."}
             </p>
           </BmsCard>
         ) : (

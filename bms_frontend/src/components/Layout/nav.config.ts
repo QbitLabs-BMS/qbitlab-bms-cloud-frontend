@@ -7,16 +7,22 @@ import {
   FileCheck2,
   FileImage,
   Shield,
+  Snowflake,
   User,
   UserPlus,
   Zap,
 } from "lucide-react";
+import {
+  refrigerationRoles,
+  refrigerationTenantsPath,
+} from "@/components/Refrigeration/refrigerationAccess";
 
 export type NavItem = {
   label: string;
   path?: string;
   children?: NavItem[];
   icon: LucideIcon;
+  allowedRoles?: string[];
 };
 
 export const navItems: NavItem[] = [
@@ -65,6 +71,13 @@ export const navItems: NavItem[] = [
         icon: BuildingIcon,
       },
     ],
+  },
+
+  {
+    label: "Refrigeration",
+    path: refrigerationTenantsPath,
+    icon: Snowflake,
+    allowedRoles: refrigerationRoles,
   },
 
   {

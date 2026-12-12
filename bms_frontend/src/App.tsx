@@ -2,6 +2,7 @@ import type { FC } from "react";
 import {
   BrowserRouter,
   Navigate,
+  Outlet,
   Route,
   Routes,
   useNavigate,
@@ -24,6 +25,12 @@ import UploadFloorPlanPage from "./components/FloorPlan/UploadFloorPlanPage";
 import UserViewFloorPlan from "./components/Buildings/FloorPlans/UserViewFloorPlan";
 import UserViewTenants from "./components/Buildings/Tenants/UserViewTenants";
 import UserViewSites from "./components/Buildings/Sites/UserViewSites";
+import RefrigerationSitePage from "./components/Refrigeration/RefrigerationSitePage";
+import {
+  refrigerationRoles,
+  refrigerationTenantsPath,
+  useRefrigerationSession,
+} from "./components/Refrigeration/refrigerationAccess";
 
 import HvacDeviceMappingPage from "./components/DeviceMapping/HvacDeviceMappingPage";
 import SiteHvacDetailsPage from "./components/ViewHvacDetails/SiteHvacDetailsPage";
@@ -52,7 +59,12 @@ import { HvacFaultMappingRoute } from "./components/HvacFaults/HvacFaultMappingR
 import { HvacFaultAlarmsRoute } from "./components/HvacFaults/HvacFaultAlarmsRoute";
 import { ContinuousCommissioningRoute } from "./components/continuousCommissioning/ContinuousCommissioningRoute";
 
-const AppRoutes: FC = () => {
+function RefrigerationSession() {
+  const session = useRefrigerationSession();
+  return session === null ? <Navigate to="/access-denied" replace /> : <Outlet key={session} />;
+}
+
+export const AppRoutes: FC = () => {
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -62,6 +74,19 @@ const AppRoutes: FC = () => {
   return (
     <Routes>
       <Route path="/" element={<Navigate to="/dashboard" replace />} />
+
+      <Route
+        path={refrigerationTenantsPath}
+        element={
+          <ProtectedRoute allowedRoles={refrigerationRoles}>
+            <RefrigerationSession />
+          </ProtectedRoute>
+        }
+      >
+        <Route index element={<UserViewTenants refrigeration />} />
+        <Route path=":tenantId/sites" element={<UserViewSites refrigeration />} />
+        <Route path=":tenantId/sites/:siteId" element={<RefrigerationSitePage />} />
+      </Route>
 
       {/* ================= USER / TECHNICIAN ROUTES ================= */}
 
