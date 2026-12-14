@@ -29,6 +29,7 @@ import {
   type ManagementDialog,
 } from "./RefrigerationManagement";
 import { RefrigerationSensorManagement } from "./RefrigerationSensorManagement";
+import { RefrigerationEdgeControllers } from "./RefrigerationEdgeControllers";
 import { useRefrigerationMutation } from "./useRefrigerationMutation";
 
 export default function RefrigerationSitePage() {
@@ -48,7 +49,7 @@ function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteI
   const navigate = useNavigate();
   const [site, setSite] = useState<SiteDto>();
   const [failed, setFailed] = useState(false);
-  const [view, setView] = useState<"equipment" | "sensors">("equipment");
+  const [view, setView] = useState<"equipment" | "sensors" | "edges">("equipment");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -93,9 +94,12 @@ function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteI
               aria-pressed={view === "equipment"} onClick={() => setView("equipment")}>Equipment</BmsButton>
             <BmsButton type="button" variant={view === "sensors" ? "primary" : "secondary"}
               aria-pressed={view === "sensors"} onClick={() => setView("sensors")}>Wireless sensors</BmsButton>
+            <BmsButton type="button" variant={view === "edges" ? "primary" : "secondary"}
+              aria-pressed={view === "edges"} onClick={() => setView("edges")}>Edge Controllers</BmsButton>
           </div>
           {view === "equipment" ? <RefrigerationInventory tenantId={tenantId} siteId={site.siteId} />
-            : <RefrigerationSensorManagement tenantId={tenantId} siteId={site.siteId} />}
+            : view === "sensors" ? <RefrigerationSensorManagement tenantId={tenantId} siteId={site.siteId} />
+              : <RefrigerationEdgeControllers tenantId={tenantId} siteId={site.siteId} />}
         </>
       ) : (
         <BmsCard variant="section" className="p-6 text-slate-300">

@@ -185,6 +185,156 @@ export function refrigerationErrorMessage(error: unknown, fallback: string): str
   return fallback;
 }
 
+export type EdgeCredentialState = "UNISSUED" | "ACTIVE" | "REVOKED";
+export type EdgeCredentialAction = "issue" | "rotate" | "revoke";
+
+export type RefrigerationEdge = {
+  edgeId: string;
+  edgeKey: string;
+  tenantId: string;
+  siteId: string;
+  displayName: string;
+  credentialState: EdgeCredentialState;
+  createdAt: string;
+  lastSeenAt: string | null;
+  softwareVersion: string | null;
+};
+
+export type RefrigerationEdgeCredential = {
+  edgeId: string;
+  edgeKey: string;
+  secret: string;
+  credentialEpoch: number;
+  issuedAt: string;
+};
+
+export type RefrigerationEdgeMutation =
+  | { kind: "register"; displayName: string }
+  | { kind: EdgeCredentialAction; edge: RefrigerationEdge };
+
+const edgeErrors = {
+  denied: "The server denied access. Check your session and permissions.",
+  disabled: "Refrigeration is disabled.",
+  invalid: "Check the controller details and try again.",
+  missing: "The controller or site is no longer available.",
+  conflict: "The controller’s credential state changed.",
+  https: "Credential changes require an HTTPS API endpoint.",
+  unconfirmed: "The server response could not be confirmed.",
+};
+
+export class RefrigerationEdgeError extends Error {
+  readonly kind: keyof typeof edgeErrors;
+
+  constructor(kind: keyof typeof edgeErrors) {
+    super(edgeErrors[kind]);
+    this.kind = kind;
+  }
+}
+
+function safeEdgeError(error: unknown) {
+  const { status, code } = refrigerationError(error);
+  if (status === 401 || status === 403) return new RefrigerationEdgeError("denied");
+  if (status === 503 && code === "REFRIGERATION_DISABLED") return new RefrigerationEdgeError("disabled");
+  if (status === 400 && code === "INVALID_REQUEST") return new RefrigerationEdgeError("invalid");
+  if (status === 404 && (code === "EDGE_NOT_FOUND" || code === "SITE_NOT_FOUND")) return new RefrigerationEdgeError("missing");
+  if (status === 409 && code === "EDGE_CREDENTIAL_STATE_CONFLICT") return new RefrigerationEdgeError("conflict");
+  if (error instanceof Error && error.message === "Credential issuance requires an HTTPS API endpoint.") {
+    return new RefrigerationEdgeError("https");
+  }
+  return new RefrigerationEdgeError("unconfirmed");
+}
+
+export function canChangeEdgeCredential(action: EdgeCredentialAction, state: EdgeCredentialState) {
+  return state === (action === "issue" ? "UNISSUED" : "ACTIVE");
+}
+
+function edgeInstant(value: unknown): value is string {
+  return typeof value === "string"
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/.test(value)
+    && Number.isFinite(Date.parse(value));
+}
+
+function parseRefrigerationEdge(value: unknown, tenantId: string, siteId: string): RefrigerationEdge {
+  if (typeof value !== "object" || value === null) throw new RefrigerationEdgeError("unconfirmed");
+  const { edgeId, edgeKey, tenantId: rowTenant, siteId: rowSite, displayName, credentialState,
+    createdAt, lastSeenAt = null, softwareVersion = null } = value as Partial<RefrigerationEdge>;
+  if (!isUuid(edgeId) || !isUuid(rowTenant) || !isUuid(rowSite) || !sameId(rowTenant, tenantId)
+    || !sameId(rowSite, siteId) || typeof edgeKey !== "string" || !edgeKey.trim()
+    || typeof displayName !== "string" || !displayName.trim() || displayName.length > 255
+    || (credentialState !== "UNISSUED" && credentialState !== "ACTIVE" && credentialState !== "REVOKED")
+    || !edgeInstant(createdAt) || (lastSeenAt !== null && !edgeInstant(lastSeenAt))
+    || (softwareVersion !== null && (typeof softwareVersion !== "string" || softwareVersion.length > 100))) {
+    throw new RefrigerationEdgeError("unconfirmed");
+  }
+  return { edgeId, edgeKey, tenantId: rowTenant, siteId: rowSite, displayName, credentialState,
+    createdAt, lastSeenAt, softwareVersion };
+}
+
+export async function loadRefrigerationEdges(tenantId: string, siteId: string, signal: AbortSignal) {
+  let response: unknown;
+  try {
+    response = await api<unknown>(`${refrigerationPath(tenantId, siteId)}/edge-controllers`, options(signal, 200));
+  } catch (error) {
+    signal.throwIfAborted();
+    throw safeEdgeError(error);
+  }
+  signal.throwIfAborted();
+  if (!Array.isArray(response)) throw new RefrigerationEdgeError("unconfirmed");
+  const edges = response.map((row) => parseRefrigerationEdge(row, tenantId, siteId));
+  if (new Set(edges.map((edge) => edge.edgeId.toLowerCase())).size !== edges.length
+    || new Set(edges.map((edge) => edge.edgeKey)).size !== edges.length) {
+    throw new RefrigerationEdgeError("unconfirmed");
+  }
+  return edges;
+}
+
+export async function submitRefrigerationEdgeMutation(
+  tenantId: string, siteId: string, mutation: RefrigerationEdgeMutation, signal: AbortSignal,
+): Promise<RefrigerationEdgeCredential | undefined> {
+  const path = `${refrigerationPath(tenantId, siteId)}/edge-controllers`;
+  const action = mutation.kind;
+  const edge = mutation.kind === "register" ? undefined : mutation.edge;
+  const name = mutation.kind === "register" ? mutation.displayName.trim() : undefined;
+  if (mutation.kind === "register" && (!name || mutation.displayName.length > 255)) {
+    throw new RefrigerationEdgeError("invalid");
+  }
+  if (mutation.kind !== "register") {
+    const target = parseRefrigerationEdge(mutation.edge, tenantId, siteId);
+    if (!canChangeEdgeCredential(mutation.kind, target.credentialState)) throw new RefrigerationEdgeError("conflict");
+  }
+  let response: unknown;
+  try {
+    response = await api<unknown>(
+      edge ? `${path}/${encodeURIComponent(edge.edgeId)}/credential/${action}` : path,
+      {
+        ...options(signal, edge ? 200 : 201), method: "POST",
+        ...(edge ? { requireHttps: true } : { body: JSON.stringify({ displayName: name }) }),
+      },
+    );
+  } catch (error) {
+    signal.throwIfAborted();
+    throw safeEdgeError(error);
+  }
+  signal.throwIfAborted();
+  if (action === "register" || action === "revoke") {
+    const saved = parseRefrigerationEdge(response, tenantId, siteId);
+    if (edge ? !sameId(saved.edgeId, edge.edgeId) || saved.edgeKey !== edge.edgeKey || saved.credentialState !== "REVOKED"
+      : saved.displayName !== name || saved.credentialState !== "UNISSUED") {
+      throw new RefrigerationEdgeError("unconfirmed");
+    }
+    return;
+  }
+  if (!edge || typeof response !== "object" || response === null) throw new RefrigerationEdgeError("unconfirmed");
+  const { edgeId, edgeKey, secret, credentialEpoch, issuedAt } = response as Partial<RefrigerationEdgeCredential>;
+  if (!isUuid(edgeId) || !sameId(edgeId, edge.edgeId) || edgeKey !== edge.edgeKey
+    || typeof secret !== "string" || !secret.trim() || typeof credentialEpoch !== "number"
+    || !Number.isSafeInteger(credentialEpoch) || (action === "issue" ? credentialEpoch !== 1 : credentialEpoch < 2)
+    || !edgeInstant(issuedAt)) {
+    throw new RefrigerationEdgeError("unconfirmed");
+  }
+  return { edgeId, edgeKey, secret, credentialEpoch, issuedAt };
+}
+
 export const sensorCapabilities = {
   TEMPERATURE: { label: "Temperature", kind: "MEASUREMENT", valueType: "NUMERIC", unit: "°C", shelf: true },
   HUMIDITY: { label: "Humidity", kind: "MEASUREMENT", valueType: "NUMERIC", unit: "%", shelf: true },
