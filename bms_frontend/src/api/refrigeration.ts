@@ -186,7 +186,25 @@ export function refrigerationErrorMessage(error: unknown, fallback: string): str
 }
 
 export type EdgeCredentialState = "UNISSUED" | "ACTIVE" | "REVOKED";
-export type EdgeCredentialAction = "issue" | "rotate" | "revoke";
+
+const edgeActionPermissions = {
+  edit: "UPDATE_DISPLAY_NAME",
+  activate: "ACTIVATE",
+  inactivate: "INACTIVATE",
+  decommission: "DECOMMISSION",
+  delete: "DELETE",
+  issue: "ISSUE_CREDENTIAL",
+  rotate: "ROTATE_CREDENTIAL",
+  revoke: "REVOKE_CREDENTIAL",
+  reissue: "REISSUE_CREDENTIAL",
+} as const;
+export type EdgeAction = keyof typeof edgeActionPermissions;
+type EdgeActionPermission = (typeof edgeActionPermissions)[EdgeAction];
+const knownEdgePermissions = new Set<string>(Object.values(edgeActionPermissions));
+const edgeCredentialActions = new Set<EdgeAction>(["issue", "rotate", "revoke", "reissue"]);
+const edgeLifecycleResults: Partial<Record<"register" | EdgeAction, RefrigerationLifecycle>> = {
+  register: "ACTIVE", activate: "ACTIVE", inactivate: "INACTIVE", decommission: "DECOMMISSIONED",
+};
 
 export type RefrigerationEdge = {
   edgeId: string;
@@ -194,7 +212,9 @@ export type RefrigerationEdge = {
   tenantId: string;
   siteId: string;
   displayName: string;
+  lifecycleStatus: RefrigerationLifecycle;
   credentialState: EdgeCredentialState;
+  permittedActions: EdgeActionPermission[];
   createdAt: string;
   lastSeenAt: string | null;
   softwareVersion: string | null;
@@ -210,7 +230,8 @@ export type RefrigerationEdgeCredential = {
 
 export type RefrigerationEdgeMutation =
   | { kind: "register"; displayName: string }
-  | { kind: EdgeCredentialAction; edge: RefrigerationEdge };
+  | { kind: "edit"; edge: RefrigerationEdge; displayName: string }
+  | { kind: Exclude<EdgeAction, "edit">; edge: RefrigerationEdge };
 
 const edgeErrors = {
   denied: "The server denied access. Check your session and permissions.",
@@ -218,6 +239,8 @@ const edgeErrors = {
   invalid: "Check the controller details and try again.",
   missing: "The controller or site is no longer available.",
   conflict: "The controller’s credential state changed.",
+  lifecycleConflict: "The controller’s current lifecycle status prevents this action.",
+  deleteConflict: "This controller can no longer be deleted. A heartbeat, active credential, or dependent record can prevent deletion.",
   https: "Credential changes require an HTTPS API endpoint.",
   unconfirmed: "The server response could not be confirmed.",
 };
@@ -238,14 +261,21 @@ function safeEdgeError(error: unknown) {
   if (status === 400 && code === "INVALID_REQUEST") return new RefrigerationEdgeError("invalid");
   if (status === 404 && (code === "EDGE_NOT_FOUND" || code === "SITE_NOT_FOUND")) return new RefrigerationEdgeError("missing");
   if (status === 409 && code === "EDGE_CREDENTIAL_STATE_CONFLICT") return new RefrigerationEdgeError("conflict");
+  if (status === 409 && code === "EDGE_LIFECYCLE_CONFLICT") return new RefrigerationEdgeError("lifecycleConflict");
+  if (status === 409 && code === "EDGE_DELETE_CONFLICT") return new RefrigerationEdgeError("deleteConflict");
   if (error instanceof Error && error.message === "Credential issuance requires an HTTPS API endpoint.") {
     return new RefrigerationEdgeError("https");
   }
   return new RefrigerationEdgeError("unconfirmed");
 }
 
-export function canChangeEdgeCredential(action: EdgeCredentialAction, state: EdgeCredentialState) {
-  return state === (action === "issue" ? "UNISSUED" : "ACTIVE");
+export function canManageRefrigerationEdge(edge: RefrigerationEdge, action: EdgeAction) {
+  return edge.permittedActions.includes(edgeActionPermissions[action]);
+}
+
+function parseEdgePermissions(value: unknown): EdgeActionPermission[] {
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) return [];
+  return [...new Set(value.filter((item): item is EdgeActionPermission => knownEdgePermissions.has(item)))];
 }
 
 function edgeInstant(value: unknown): value is string {
@@ -256,18 +286,19 @@ function edgeInstant(value: unknown): value is string {
 
 function parseRefrigerationEdge(value: unknown, tenantId: string, siteId: string): RefrigerationEdge {
   if (typeof value !== "object" || value === null) throw new RefrigerationEdgeError("unconfirmed");
-  const { edgeId, edgeKey, tenantId: rowTenant, siteId: rowSite, displayName, credentialState,
-    createdAt, lastSeenAt = null, softwareVersion = null } = value as Partial<RefrigerationEdge>;
+  const { edgeId, edgeKey, tenantId: rowTenant, siteId: rowSite, displayName, lifecycleStatus, credentialState,
+    permittedActions, createdAt, lastSeenAt = null, softwareVersion = null } = value as Partial<RefrigerationEdge>;
   if (!isUuid(edgeId) || !isUuid(rowTenant) || !isUuid(rowSite) || !sameId(rowTenant, tenantId)
     || !sameId(rowSite, siteId) || typeof edgeKey !== "string" || !edgeKey.trim()
     || typeof displayName !== "string" || !displayName.trim() || displayName.length > 255
+    || !lifecycleStatus || !lifecycles.has(lifecycleStatus)
     || (credentialState !== "UNISSUED" && credentialState !== "ACTIVE" && credentialState !== "REVOKED")
     || !edgeInstant(createdAt) || (lastSeenAt !== null && !edgeInstant(lastSeenAt))
     || (softwareVersion !== null && (typeof softwareVersion !== "string" || softwareVersion.length > 100))) {
     throw new RefrigerationEdgeError("unconfirmed");
   }
-  return { edgeId, edgeKey, tenantId: rowTenant, siteId: rowSite, displayName, credentialState,
-    createdAt, lastSeenAt, softwareVersion };
+  return { edgeId, edgeKey, tenantId: rowTenant, siteId: rowSite, displayName, lifecycleStatus, credentialState,
+    permittedActions: parseEdgePermissions(permittedActions), createdAt, lastSeenAt, softwareVersion };
 }
 
 export async function loadRefrigerationEdges(tenantId: string, siteId: string, signal: AbortSignal) {
@@ -291,35 +322,43 @@ export async function loadRefrigerationEdges(tenantId: string, siteId: string, s
 export async function submitRefrigerationEdgeMutation(
   tenantId: string, siteId: string, mutation: RefrigerationEdgeMutation, signal: AbortSignal,
 ): Promise<RefrigerationEdgeCredential | undefined> {
-  const path = `${refrigerationPath(tenantId, siteId)}/edge-controllers`;
+  let path = `${refrigerationPath(tenantId, siteId)}/edge-controllers`;
   const action = mutation.kind;
-  const edge = mutation.kind === "register" ? undefined : mutation.edge;
-  const name = mutation.kind === "register" ? mutation.displayName.trim() : undefined;
-  if (mutation.kind === "register" && (!name || mutation.displayName.length > 255)) {
-    throw new RefrigerationEdgeError("invalid");
+  const credentialAction = action !== "register" && edgeCredentialActions.has(action);
+  let name: string | undefined;
+  if ("displayName" in mutation) {
+    name = mutation.displayName.trim();
+    if (!name || mutation.displayName.length > 255) throw new RefrigerationEdgeError("invalid");
   }
-  if (mutation.kind !== "register") {
-    const target = parseRefrigerationEdge(mutation.edge, tenantId, siteId);
-    if (!canChangeEdgeCredential(mutation.kind, target.credentialState)) throw new RefrigerationEdgeError("conflict");
+  const edge = mutation.kind === "register" ? undefined : parseRefrigerationEdge(mutation.edge, tenantId, siteId);
+  if (edge && action !== "register") {
+    if (!canManageRefrigerationEdge(edge, action)) throw new RefrigerationEdgeError("denied");
+    path += `/${encodeURIComponent(edge.edgeId)}`;
+    if (credentialAction) path += `/credential/${action}`;
+    else if (action !== "edit" && action !== "delete") path += `/${action}`;
   }
   let response: unknown;
   try {
-    response = await api<unknown>(
-      edge ? `${path}/${encodeURIComponent(edge.edgeId)}/credential/${action}` : path,
-      {
-        ...options(signal, edge ? 200 : 201), method: "POST",
-        ...(edge ? { requireHttps: true } : { body: JSON.stringify({ displayName: name }) }),
-      },
-    );
+    response = await api<unknown>(path, {
+      ...options(signal, action === "delete" ? 204 : action === "register" ? 201 : 200),
+      method: action === "delete" ? "DELETE" : action === "edit" ? "PUT" : "POST",
+      ...(credentialAction ? { requireHttps: true } : {}),
+      ...(name !== undefined ? { body: JSON.stringify({ displayName: name }) } : {}),
+    });
   } catch (error) {
     signal.throwIfAborted();
     throw safeEdgeError(error);
   }
   signal.throwIfAborted();
-  if (action === "register" || action === "revoke") {
+  if (action === "delete") return;
+  if (!credentialAction || action === "revoke") {
     const saved = parseRefrigerationEdge(response, tenantId, siteId);
-    if (edge ? !sameId(saved.edgeId, edge.edgeId) || saved.edgeKey !== edge.edgeKey || saved.credentialState !== "REVOKED"
-      : saved.displayName !== name || saved.credentialState !== "UNISSUED") {
+    const expectedLifecycle = edgeLifecycleResults[action];
+    if ((edge && (!sameId(saved.edgeId, edge.edgeId) || saved.edgeKey !== edge.edgeKey))
+      || (name !== undefined && saved.displayName !== name)
+      || (expectedLifecycle !== undefined && saved.lifecycleStatus !== expectedLifecycle)
+      || (action === "register" && saved.credentialState !== "UNISSUED")
+      || (action === "revoke" && saved.credentialState !== "REVOKED")) {
       throw new RefrigerationEdgeError("unconfirmed");
     }
     return;

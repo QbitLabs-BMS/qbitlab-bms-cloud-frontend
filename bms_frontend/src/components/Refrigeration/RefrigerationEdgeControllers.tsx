@@ -1,36 +1,60 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import {
-  canChangeEdgeCredential,
+  canManageRefrigerationEdge,
   loadRefrigerationEdges,
   RefrigerationEdgeError,
   submitRefrigerationEdgeMutation,
 } from "@/api/refrigeration";
 import type {
-  EdgeCredentialAction,
+  EdgeAction,
   RefrigerationEdge,
   RefrigerationEdgeCredential,
   RefrigerationEdgeMutation,
 } from "@/api/refrigeration";
 import { BmsBadge, BmsButton, BmsCard, BmsFormModal, BmsFormModalFooter, BmsInput } from "@/components/UI";
+import { BmsManageMenu } from "@/components/UI/BmsManageMenu";
 import { keycloak, onSessionLoss } from "@/keycloak";
+import { lifecycleLabels } from "./RefrigerationManagement";
 
 type SiteScope = { tenantId: string; siteId: string };
 type Inventory = { status: "loading" | "disabled" | "denied" | "failed" }
-  | { status: "loaded"; edges: RefrigerationEdge[] };
+  | { status: "loaded"; edges: RefrigerationEdge[]; authorization: number };
 type Dialog = { kind: "register" }
-  | { kind: "confirm"; action: EdgeCredentialAction; edge: RefrigerationEdge }
+  | { kind: "edit"; edge: RefrigerationEdge }
+  | { kind: "confirm"; action: Exclude<EdgeAction, "edit">; edge: RefrigerationEdge }
   | { kind: "credential"; credential: RefrigerationEdgeCredential };
 
-const actionLabels = { issue: "Issue credential", rotate: "Rotate credential", revoke: "Revoke credential" };
+const actionLabels: Record<EdgeAction, string> = {
+  edit: "Edit display name",
+  activate: "Activate",
+  inactivate: "Inactivate",
+  decommission: "Decommission",
+  issue: "Issue credential",
+  rotate: "Rotate credential",
+  revoke: "Revoke credential",
+  reissue: "Reissue credential",
+  delete: "Permanently delete",
+};
+const edgeActions = Object.keys(actionLabels) as EdgeAction[];
+const destructiveActions = new Set<EdgeAction>(["inactivate", "decommission", "delete", "rotate", "revoke"]);
 const actionDetails = {
+  activate: "The controller can authenticate again if its credential is active.",
+  inactivate: "The controller will lose access until it is activated again.",
+  decommission: "Decommissioning is irreversible. The controller will permanently lose access and any active credential will be revoked.",
+  delete: "This permanently removes the controller. This action cannot be undone.",
   issue: "The secret is shown once. Securely store it before closing the dialog.",
   rotate: "The current secret becomes invalid immediately. Install the replacement before the controller can authenticate again.",
-  revoke: "The controller will lose access immediately. A revoked controller has no further credential actions.",
+  revoke: "The controller will lose access immediately. It needs a reissued credential to authenticate again.",
+  reissue: "A new secret will be displayed once. Install it on the controller to restore access.",
 };
 const credentialLabels = { UNISSUED: "Unissued", ACTIVE: "Active", REVOKED: "Revoked" };
-const confirmedMessages = {
+const lifecycleBadges = { ACTIVE: "cyan", INACTIVE: "neutral", DECOMMISSIONED: "warning" } as const;
+const credentialBadges = { UNISSUED: "neutral", ACTIVE: "success", REVOKED: "danger" } as const;
+const confirmedMessages: Record<RefrigerationEdgeMutation["kind"], string> = {
   register: "Controller registered.", issue: "Credential issued.", rotate: "Credential rotated.", revoke: "Credential revoked.",
+  edit: "Controller display name updated.", activate: "Controller activated.", inactivate: "Controller inactivated.",
+  decommission: "Controller decommissioned.", delete: "Controller permanently deleted.", reissue: "Credential reissued.",
 };
 
 // Keep only an interrupted-write flag across view changes or a reload in this browser tab.
@@ -71,6 +95,7 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
   );
   const [dialog, setDialog] = useState<Dialog>();
   const [roles, setRoles] = useState(currentRoles);
+  const lastRoles = useRef(roles);
   const [writeDenied, setWriteDenied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error?: boolean }>();
@@ -81,6 +106,35 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
 
   const isCurrent = useCallback((signal: AbortSignal) =>
     !signal.aborted && keycloak.authenticated && keycloak.subject === subject, [subject]);
+
+  const refresh = useCallback(async (): Promise<void> => {
+    const signal = lifetime.current?.signal;
+    if (!signal || !isCurrent(signal) || reading.current) return;
+    const permission = authorization.current;
+    reading.current = true;
+    setInventory({ status: "loading" });
+    if (hasInterruptedWrite(scope)) setRecovery("refresh");
+    try {
+      const edges = await loadRefrigerationEdges(tenantId, siteId, signal);
+      if (!isCurrent(signal) || permission !== authorization.current) return;
+      setInventory({ status: "loaded", edges, authorization: permission });
+      if (hasInterruptedWrite(scope)) setRecovery("review");
+    } catch (error) {
+      if (!isCurrent(signal) || permission !== authorization.current) return;
+      const kind = error instanceof RefrigerationEdgeError ? error.kind : "unconfirmed";
+      if (kind === "denied") {
+        setDialog(undefined);
+        setNotice(undefined);
+        setWriteDenied(true);
+      }
+      setInventory({ status: kind === "disabled" || kind === "denied" ? kind : "failed" });
+    } finally {
+      if (!signal.aborted) {
+        reading.current = false;
+        if (permission !== authorization.current) await refresh();
+      }
+    }
+  }, [isCurrent, scope, siteId, tenantId]);
 
   useLayoutEffect(() => {
     const controller = new AbortController();
@@ -102,12 +156,13 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
         return;
       }
       const next = currentRoles();
-      if (!next.root) authorization.current += 1;
+      if (next.root === lastRoles.current.root && next.register === lastRoles.current.register) return;
+      lastRoles.current = next;
+      authorization.current += 1;
       setRoles(next);
-      setDialog((open) => {
-        if (open?.kind === "register") return next.register ? open : undefined;
-        return next.root ? open : undefined;
-      });
+      setDialog(undefined);
+      setInventory({ status: "loading" });
+      if (!writing.current) void refresh();
     };
     keycloak.onAuthRefreshSuccess = refreshAuthorization;
     return () => {
@@ -115,46 +170,21 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
       unsubscribe();
       if (keycloak.onAuthRefreshSuccess === refreshAuthorization) keycloak.onAuthRefreshSuccess = previousRefresh;
     };
-  }, [isCurrent]);
-
-  const refresh = useCallback(async () => {
-    const signal = lifetime.current?.signal;
-    if (!signal || !isCurrent(signal) || reading.current) return;
-    reading.current = true;
-    setInventory({ status: "loading" });
-    if (hasInterruptedWrite(scope)) setRecovery("refresh");
-    try {
-      const edges = await loadRefrigerationEdges(tenantId, siteId, signal);
-      if (!isCurrent(signal)) return;
-      setInventory({ status: "loaded", edges });
-      if (hasInterruptedWrite(scope)) setRecovery("review");
-    } catch (error) {
-      if (!isCurrent(signal)) return;
-      const kind = error instanceof RefrigerationEdgeError ? error.kind : "unconfirmed";
-      if (kind === "denied") {
-        setDialog(undefined);
-        setNotice(undefined);
-        setWriteDenied(true);
-      }
-      setInventory({ status: kind === "disabled" || kind === "denied" ? kind : "failed" });
-    } finally {
-      if (!signal.aborted) reading.current = false;
-    }
-  }, [isCurrent, scope, siteId, tenantId]);
+  }, [isCurrent, refresh]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
   async function submit(mutation: RefrigerationEdgeMutation) {
     const signal = lifetime.current?.signal;
-    const rolesNow = currentRoles();
     if (!signal || !isCurrent(signal) || writing.current || reading.current || writeDenied
       || hasInterruptedWrite(scope) || inventory.status !== "loaded"
-      || !(mutation.kind === "register" ? rolesNow.register : rolesNow.root)) return;
+      || inventory.authorization !== authorization.current
+      || (mutation.kind === "register" && !currentRoles().register)) return;
     if (mutation.kind !== "register") {
       const targetId = mutation.edge.edgeId;
       const target = inventory.edges.find((edge) => edge.edgeId === targetId);
-      if (!target || !canChangeEdgeCredential(mutation.kind, target.credentialState)) return;
-      mutation = { kind: mutation.kind, edge: target };
+      if (!target || !canManageRefrigerationEdge(target, mutation.kind)) return;
+      mutation = { ...mutation, edge: target };
     }
 
     const permission = authorization.current;
@@ -184,9 +214,10 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
       setNotice({ text: failure.message, error: true });
       if (failure.kind === "denied") setWriteDenied(true);
       if (failure.kind === "disabled") setInventory({ status: "disabled" });
-      refreshAfterWrite = failure.kind === "conflict" || failure.kind === "missing";
+      refreshAfterWrite = failure.kind === "conflict" || failure.kind === "lifecycleConflict"
+        || failure.kind === "deleteConflict" || failure.kind === "missing";
     } finally {
-      if (refreshAfterWrite) await refresh();
+      if (refreshAfterWrite || permission !== authorization.current) await refresh();
       if (isCurrent(signal)) {
         writing.current = false;
         setSaving(false);
@@ -235,42 +266,47 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
           <div className="overflow-x-auto" role="region" tabIndex={0} aria-label="Edge Controllers table">
             <table className="bms-table">
               <thead><tr>
-                <th scope="col">Controller</th><th scope="col">Credential state</th>
+                <th scope="col">Controller</th><th scope="col">Lifecycle status</th><th scope="col">Credential state</th>
                 <th scope="col">Reported software version</th><th scope="col">Last reported heartbeat</th>
-                {roles.root && <th scope="col">Credential actions</th>}
+                <th scope="col">Actions</th>
               </tr></thead>
-              <tbody>{inventory.edges.map((edge) => (
-                <tr key={edge.edgeId}>
-                  <th scope="row" className="[overflow-wrap:anywhere]">{edge.displayName}
-                    <span className="block font-normal text-slate-300">{edge.edgeKey}</span>
-                  </th>
-                  <td><BmsBadge>{credentialLabels[edge.credentialState]}</BmsBadge></td>
-                  <td>{edge.softwareVersion?.trim() || "Not reported"}</td>
-                  <td>{edge.lastSeenAt ? <time dateTime={edge.lastSeenAt}>
-                    {heartbeatFormat.format(new Date(edge.lastSeenAt))}
-                  </time> : "Never received"}</td>
-                  {roles.root && <td>
-                    <div className="flex flex-wrap gap-2">
-                      {edge.credentialState === "REVOKED" && <span>None</span>}
-                      {(Object.keys(actionLabels) as EdgeCredentialAction[]).filter((action) =>
-                        canChangeEdgeCredential(action, edge.credentialState)).map((action) => (
-                        <BmsButton key={action} type="button" size="sm" variant="secondary" disabled={!canWrite}
-                          onClick={() => setDialog({ kind: "confirm", action, edge })}>{actionLabels[action]}</BmsButton>
-                      ))}
-                    </div>
-                  </td>}
-                </tr>
-              ))}</tbody>
+              <tbody>{inventory.edges.map((edge) => {
+                const actions = edgeActions.filter((action) => canManageRefrigerationEdge(edge, action));
+                return (
+                  <tr key={edge.edgeId}>
+                    <th scope="row" className="[overflow-wrap:anywhere]">{edge.displayName}
+                      <span className="block font-normal text-slate-300">{edge.edgeKey}</span>
+                    </th>
+                    <td><BmsBadge variant={lifecycleBadges[edge.lifecycleStatus]}>{lifecycleLabels[edge.lifecycleStatus]}</BmsBadge></td>
+                    <td><BmsBadge variant={credentialBadges[edge.credentialState]}>{credentialLabels[edge.credentialState]}</BmsBadge></td>
+                    <td>{edge.softwareVersion?.trim() || "Not reported"}</td>
+                    <td>{edge.lastSeenAt ? <time dateTime={edge.lastSeenAt}>
+                      {heartbeatFormat.format(new Date(edge.lastSeenAt))}
+                    </time> : "Never received"}</td>
+                    <td>{actions.length ? <BmsManageMenu label={edge.displayName} actions={actions.map((action) => ({
+                      label: actionLabels[action],
+                      variant: destructiveActions.has(action) ? "danger" : "secondary",
+                      disabled: !canWrite,
+                      onClick: () => setDialog(action === "edit" ? { kind: "edit", edge } : { kind: "confirm", action, edge }),
+                    }))} /> : "None"}</td>
+                  </tr>
+                );
+              })}</tbody>
             </table>
           </div>
         </div>
       ))}
-      {dialog?.kind === "register" && roles.register && <RegisterDialog onClose={() => setDialog(undefined)}
+      {dialog?.kind === "register" && roles.register && <DisplayNameDialog onClose={() => setDialog(undefined)}
+        title="Register Edge Controller" submitLabel="Register"
         onSubmit={(displayName) => void submit({ kind: "register", displayName })} />}
-      {dialog?.kind === "confirm" && roles.root && <EdgeDialog title={actionLabels[dialog.action]} onClose={() => setDialog(undefined)}>
+      {dialog?.kind === "edit" && <DisplayNameDialog onClose={() => setDialog(undefined)}
+        title="Edit Edge Controller" submitLabel="Save" initialName={dialog.edge.displayName}
+        onSubmit={(displayName) => void submit({ kind: "edit", edge: dialog.edge, displayName })} />}
+      {dialog?.kind === "confirm" && <EdgeDialog title={actionLabels[dialog.action]} onClose={() => setDialog(undefined)}>
         <p className="font-medium [overflow-wrap:anywhere]">{dialog.edge.displayName} ({dialog.edge.edgeKey})</p>
         <p>{actionDetails[dialog.action]}</p>
-        <BmsButton type="button" onClick={() => void submit({ kind: dialog.action, edge: dialog.edge })}>
+        <BmsButton type="button" variant={destructiveActions.has(dialog.action) ? "danger" : "primary"}
+          onClick={() => void submit({ kind: dialog.action, edge: dialog.edge })}>
           Confirm {dialog.action}
         </BmsButton>
       </EdgeDialog>}
@@ -322,16 +358,18 @@ function EdgeDialog({ title, onClose, children }: { title: string; onClose: () =
   </div>;
 }
 
-function RegisterDialog({ onClose, onSubmit }: { onClose: () => void; onSubmit: (name: string) => void }) {
-  const [name, setName] = useState("");
+function DisplayNameDialog({ title, submitLabel, initialName = "", onClose, onSubmit }: {
+  title: string; submitLabel: string; initialName?: string; onClose: () => void; onSubmit: (name: string) => void;
+}) {
+  const [name, setName] = useState(initialName);
   const validName = Boolean(name.trim()) && name.length <= 255;
-  return <EdgeDialog title="Register Edge Controller" onClose={onClose}>
+  return <EdgeDialog title={title} onClose={onClose}>
     <form className="space-y-4" onSubmit={(event) => {
       event.preventDefault();
       if (validName) onSubmit(name.trim());
     }}>
       <BmsInput label="Display name" value={name} onChange={(event) => setName(event.target.value)} maxLength={255} required />
-      <BmsFormModalFooter submitLabel="Register" canSubmit={validName} onCancel={onClose} />
+      <BmsFormModalFooter submitLabel={submitLabel} canSubmit={validName} onCancel={onClose} />
     </form>
   </EdgeDialog>;
 }
