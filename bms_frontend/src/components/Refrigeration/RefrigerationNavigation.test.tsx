@@ -166,8 +166,14 @@ it("keeps the Buildings tenant and site destinations and actions", async () => {
     if (path.startsWith("/api/me/tenants?")) {
       return { content: [{ tenantId: "tenant-a", name: "Main Tenant" }] };
     }
+    if (path === "/api/tenants/tenant-a/profile") return {
+      moduleProfile: { effectiveModuleStates: { HVAC: "ENABLED", REFRIGERATION: "TENANT_MODULE_NOT_ASSIGNED" } },
+    };
     if (path === "/api/tenants/tenant-a") return { name: "Main Tenant" };
     if (path.startsWith("/api/tenants/query/tenant-a/sites?")) return [mainSite];
+    if (path === "/api/tenants/tenant-a/sites/site-a/profile") return {
+      moduleProfile: { effectiveModuleStates: { HVAC: "ENABLED", REFRIGERATION: "SITE_MODULE_NOT_ASSIGNED" } },
+    };
     throw new Error(`Unexpected selector request ${path}`);
   });
   render(view("/buildings/user/tenants"));

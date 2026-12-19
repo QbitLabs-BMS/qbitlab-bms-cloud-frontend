@@ -9,6 +9,7 @@ type ConfirmDeleteTenantModalProps = {
 
   error?: string | null;
   success?: boolean;
+  eligible?: boolean;
 
   onClose: () => void;
   onConfirmDelete: () => Promise<void> | void;
@@ -21,6 +22,7 @@ const ConfirmDeleteTenantModal = ({
   deleting = false,
   error,
   success,
+  eligible = false,
   onClose,
   onConfirmDelete,
 }: ConfirmDeleteTenantModalProps) => {
@@ -36,6 +38,7 @@ const ConfirmDeleteTenantModal = ({
       icon={<Building2 className="h-5 w-5" />}
       description="This will permanently delete this tenant and may affect sites, HVACs, mappings, floor plans, telemetry views, and maintenance workflows under it."
       deleting={deleting}
+      confirmDisabled={!eligible}
       error={error}
       success={success}
       successMessage="Tenant deleted successfully."

@@ -9,6 +9,13 @@ import { BmsButton, BmsEntityCard } from "@/components/UI";
 import AddSiteModal from "./AddSiteModal";
 import UpdateTenantModel from "./UpdateTenantModel";
 import ConfirmDeleteTenantModal from "./ConfirmDeleteTenantModel";
+import TenantSiteManagementModal from "@/components/Forms/TenantSiteManagement/TenantSiteManagementModal";
+import {
+  apiErrorMessage,
+  tenantSiteManagementApi,
+  type DeletionEligibility,
+  type LifecycleProfile,
+} from "@/api/tenantSiteManagement";
 
 const TenantsPage: FC = () => {
   const nav = useNavigate();
@@ -31,6 +38,10 @@ const TenantsPage: FC = () => {
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
   const [deleteSuccess, setDeleteSuccess] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [deletionEligibility, setDeletionEligibility] = useState<DeletionEligibility | null>(null);
+  const [profiles, setProfiles] = useState<Record<string, LifecycleProfile>>({});
+  const [profileFailures, setProfileFailures] = useState<Set<string>>(new Set());
+  const [managementTenant, setManagementTenant] = useState<TenantDto | null>(null);
 
   const refetch = async () => {
     try {
@@ -50,6 +61,15 @@ const TenantsPage: FC = () => {
         : [];
 
       setTenants(list);
+      const loaded = await Promise.all(list.map(async (tenant: TenantDto) => {
+        try {
+          return [tenant.tenantId, await tenantSiteManagementApi.getLifecycle({ tenantId: tenant.tenantId })] as const;
+        } catch {
+          return [tenant.tenantId, null] as const;
+        }
+      }));
+      setProfiles(Object.fromEntries(loaded.filter((item): item is readonly [string, LifecycleProfile] => item[1] !== null)));
+      setProfileFailures(new Set(loaded.filter(([, profile]) => profile === null).map(([id]) => id)));
     } catch (e) {
       console.log("Failed to fetch tenants:", e);
       setTenants([]);
@@ -95,12 +115,22 @@ const TenantsPage: FC = () => {
     setAddSiteTenantTitle("");
   };
 
-  const handleOpenDeleteTenant = (t: TenantDto) => {
+  const handleOpenDeleteTenant = async (t: TenantDto) => {
     setDeleteTenantId(t.tenantId);
     setDeleteTenantName(t.tenantName ?? t.name ?? "");
     setDeleteErr(null);
     setDeleteSuccess(false);
+    setDeletionEligibility(null);
     setOpenDeleteTenant(true);
+    try {
+      const eligibility = await tenantSiteManagementApi.getDeletionEligibility({ tenantId: t.tenantId });
+      setDeletionEligibility(eligibility);
+      if (!eligibility.deletionAvailable) {
+        setDeleteErr(`Permanent deletion is blocked: ${eligibility.blockerCodes.join(", ") || "dependencies remain"}.`);
+      }
+    } catch (cause) {
+      setDeleteErr(apiErrorMessage(cause));
+    }
   };
 
   const handleCloseDeleteTenant = () => {
@@ -110,16 +140,18 @@ const TenantsPage: FC = () => {
     setDeleteTenantName("");
     setDeleteErr(null);
     setDeleteSuccess(false);
+    setDeletionEligibility(null);
   };
 
   const confirmDeleteTenant = async () => {
-    if (!deleteTenantId) return;
+    if (!deleteTenantId || !deletionEligibility?.deletionAvailable
+      || !profiles[deleteTenantId]?.permittedActions.includes("DELETE_TENANT")) return;
 
     try {
       setDeleting(true);
       setDeleteErr(null);
 
-      await BmsApi.deleteTenant(deleteTenantId);
+      await tenantSiteManagementApi.delete({ tenantId: deleteTenantId });
       setDeleteSuccess(true);
 
       await refetch();
@@ -128,11 +160,7 @@ const TenantsPage: FC = () => {
         handleCloseDeleteTenant();
       }, 1200);
     } catch (e: any) {
-      const msg =
-        e?.response?.data?.message ||
-        e?.message ||
-        "Failed to delete tenant. Please try again.";
-      setDeleteErr(String(msg));
+      setDeleteErr(apiErrorMessage(e));
     } finally {
       setDeleting(false);
     }
@@ -215,6 +243,8 @@ const TenantsPage: FC = () => {
           {cards.map((t) => {
             const tenantTitle = t.tenantName ?? t.name ?? "Unnamed Tenant";
             const created = t.createdAt ? new Date(t.createdAt) : null;
+            const profile = profiles[t.tenantId];
+            const permitted = (action: string) => profile?.permittedActions.includes(action) === true;
 
             return (
               <BmsEntityCard
@@ -223,6 +253,7 @@ const TenantsPage: FC = () => {
                 title={tenantTitle}
                 icon={<Building2 className="h-5 w-5" />}
                 entityId={t.tenantId}
+                helperText={profileFailures.has(t.tenantId) ? "Module status unavailable. Management actions were not loaded." : undefined}
                 meta={created && !Number.isNaN(created.getTime()) && (
                   <p>
                     <span className="text-slate-500">Created:</span>{" "}
@@ -240,21 +271,26 @@ const TenantsPage: FC = () => {
                     onClick: () =>
                       nav(`/admin/tenants/query/${t.tenantId}/sites`),
                   },
-                  {
+                  ...(permitted("CREATE_SITE") ? [{
                     label: "Add Site",
                     variant: "secondary",
                     onClick: () => openAddSite(t),
-                  },
-                  {
+                  } as const] : []),
+                  ...(permitted("EDIT_TENANT") ? [{
                     label: "Edit Tenant",
                     variant: "ghost",
                     onClick: () => openEditTenant(t),
-                  },
-                  {
+                  } as const] : []),
+                  ...(profile ? [{
+                    label: "Lifecycle & Modules",
+                    variant: "secondary" as const,
+                    onClick: () => setManagementTenant(t),
+                  }] : []),
+                  ...(permitted("DELETE_TENANT") ? [{
                     label: "Delete Tenant",
                     variant: "danger",
-                    onClick: () => handleOpenDeleteTenant(t),
-                  },
+                    onClick: () => void handleOpenDeleteTenant(t),
+                  } as const] : []),
                 ]}
               />
             );
@@ -288,9 +324,18 @@ const TenantsPage: FC = () => {
         deleting={deleting}
         error={deleteErr}
         success={deleteSuccess}
+        eligible={deletionEligibility?.deletionAvailable === true}
         onClose={handleCloseDeleteTenant}
         onConfirmDelete={confirmDeleteTenant}
       />
+
+      {managementTenant && <TenantSiteManagementModal
+        open
+        scope={{ tenantId: managementTenant.tenantId }}
+        entityName={managementTenant.tenantName ?? managementTenant.name ?? "Tenant"}
+        onClose={() => setManagementTenant(null)}
+        onChanged={refetch}
+      />}
     </>
   );
 };

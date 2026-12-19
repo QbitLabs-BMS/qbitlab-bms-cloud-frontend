@@ -20,6 +20,7 @@ import {
   refrigerationSitesPath,
   refrigerationTenantsPath,
 } from "@/components/Refrigeration/refrigerationAccess";
+import { isModuleEffective, tenantSiteManagementApi } from "@/api/tenantSiteManagement";
 
 export default function UserViewSites({ refrigeration = false }: { refrigeration?: boolean }) {
   const { tenantId } = useParams<{ tenantId: string }>();
@@ -46,7 +47,13 @@ function ScopedUserSites({ tenantId, refrigeration }: { tenantId?: string; refri
     const { signal } = controller;
     const request = refrigeration
       ? loadRefrigerationSites(tenantId, signal).then((rows) => [null, rows] as const)
-      : Promise.all([BmsApi.getTenantById(tenantId), BmsApi.getSitesByTenant(tenantId)]);
+      : Promise.all([BmsApi.getTenantById(tenantId), BmsApi.getSitesByTenant(tenantId)])
+          .then(async ([tenantData, siteData]) => {
+            const rows = Array.isArray(siteData) ? siteData : [];
+            const profiles = await Promise.all(rows.map((site) =>
+              tenantSiteManagementApi.getSiteProfile(tenantId, site.siteId, signal)));
+            return [tenantData, rows.filter((_, index) => isModuleEffective(profiles[index].moduleProfile, "HVAC"))] as const;
+          });
 
     void request
       .then(([tenantData, siteData]) => {

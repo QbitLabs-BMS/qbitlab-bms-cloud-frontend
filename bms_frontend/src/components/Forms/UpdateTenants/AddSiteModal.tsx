@@ -10,9 +10,11 @@ import {
   AlertCircle,
   CheckCircle2,
 } from "lucide-react";
-import { useMemo, useState, type FC, type SubmitEventHandler } from "react";
+import { useEffect, useMemo, useState, type FC, type SubmitEventHandler } from "react";
 
 import { BmsButton, BmsInput } from "@/components/UI";
+import ModuleSelection from "@/components/Forms/TenantSiteManagement/ModuleSelection";
+import { apiErrorMessage, tenantSiteManagementApi, type ModuleCode } from "@/api/tenantSiteManagement";
 
 type AddSiteModalProps = {
   open: boolean;
@@ -34,6 +36,8 @@ const AddSiteModal: FC<AddSiteModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
+  const [allowedModules, setAllowedModules] = useState<ModuleCode[]>([]);
+  const [loadingModules, setLoadingModules] = useState(false);
 
   const initialForm = useMemo<CreateSiteRequest>(
     () => ({
@@ -42,11 +46,28 @@ const AddSiteModal: FC<AddSiteModalProps> = ({
       city: "",
       postcode: "",
       timezone: "Pacific/Auckland",
+      modules: [],
     }),
     []
   );
 
   const [form, setForm] = useState<CreateSiteRequest>(initialForm);
+
+  useEffect(() => {
+    if (!open || !tenantId) return;
+    const controller = new AbortController();
+    setLoadingModules(true);
+    setErr(null);
+    void tenantSiteManagementApi.getTenantProfile(tenantId, controller.signal)
+      .then((profile) => {
+        if (controller.signal.aborted) return;
+        setAllowedModules(profile.moduleProfile.modules);
+        setForm((current) => ({ ...current, modules: profile.moduleProfile.modules }));
+      })
+      .catch((error) => { if (!controller.signal.aborted) setErr(apiErrorMessage(error)); })
+      .finally(() => { if (!controller.signal.aborted) setLoadingModules(false); });
+    return () => controller.abort();
+  }, [open, tenantId]);
 
   const resetLocalState = () => {
     setErr(null);
@@ -78,6 +99,7 @@ const AddSiteModal: FC<AddSiteModalProps> = ({
     if (!form.city.trim()) return "City is required.";
     if (!form.postcode.trim()) return "Postcode is required.";
     if (!form.timezone.trim()) return "Timezone is required.";
+    if (!form.modules?.length) return "Select at least one module.";
     return null;
   };
 
@@ -87,7 +109,9 @@ const AddSiteModal: FC<AddSiteModalProps> = ({
     Boolean(form.addressLine1.trim()) &&
     Boolean(form.city.trim()) &&
     Boolean(form.postcode.trim()) &&
-    Boolean(form.timezone.trim());
+    Boolean(form.timezone.trim()) &&
+    Boolean(form.modules?.length) &&
+    !loadingModules;
 
   const handleSubmit: SubmitEventHandler<HTMLFormElement> = async (event) => {
     event.preventDefault();
@@ -113,13 +137,8 @@ const AddSiteModal: FC<AddSiteModalProps> = ({
         resetLocalState();
         onClose();
       }, 1000);
-    } catch (error: any) {
-      const message =
-        error?.response?.data?.message ||
-        error?.message ||
-        "Failed to create site. Please try again.";
-
-      setErr(String(message));
+    } catch (error: unknown) {
+      setErr(apiErrorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -281,6 +300,13 @@ const AddSiteModal: FC<AddSiteModalProps> = ({
                     }
                     disabled={saving}
                     placeholder="e.g., Pacific/Auckland"
+                  />
+
+                  <ModuleSelection
+                    value={form.modules ?? []}
+                    allowed={allowedModules}
+                    disabled={saving || loadingModules}
+                    onChange={(modules) => setField("modules", modules)}
                   />
                 </div>
 

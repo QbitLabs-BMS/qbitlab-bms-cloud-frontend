@@ -14,6 +14,7 @@ import {
   loadRefrigerationTenants,
   refrigerationSitesPath,
 } from "@/components/Refrigeration/refrigerationAccess";
+import { isModuleEffective, tenantSiteManagementApi } from "@/api/tenantSiteManagement";
 
 export default function UserViewTenants({ refrigeration = false }: { refrigeration?: boolean }) {
   const navigate = useNavigate();
@@ -28,7 +29,12 @@ export default function UserViewTenants({ refrigeration = false }: { refrigerati
     const { signal } = controller;
     const request = refrigeration
       ? loadRefrigerationTenants(signal)
-      : BmsApi.getMyTenants().then((page) => page?.content ?? []);
+      : BmsApi.getMyTenants().then(async (page) => {
+          const rows = page?.content ?? [];
+          const profiles = await Promise.all(rows.map((tenant) =>
+            tenantSiteManagementApi.getTenantProfile(tenant.tenantId, signal)));
+          return rows.filter((_, index) => isModuleEffective(profiles[index].moduleProfile, "HVAC"));
+        });
 
     void request
       .then((rows) => {

@@ -11,6 +11,7 @@ type ConfirmDeleteSiteModalProps = {
   deleting?: boolean;
   error?: string | null;
   success?: boolean;
+  eligible?: boolean;
 
   onClose: () => void;
   onConfirmDelete: () => Promise<void> | void;
@@ -23,6 +24,7 @@ const ConfirmDeleteSiteModal = ({
   deleting = false,
   error,
   success,
+  eligible = false,
   onClose,
   onConfirmDelete,
 }: ConfirmDeleteSiteModalProps) => {
@@ -38,6 +40,7 @@ const ConfirmDeleteSiteModal = ({
       icon={<Building2 className="h-5 w-5" />}
       description="This will permanently delete this site and may affect HVACs, mappings, floor plans, telemetry views, and maintenance records under it."
       deleting={deleting}
+      confirmDisabled={!eligible}
       error={error}
       success={success}
       successMessage="Site deleted successfully."

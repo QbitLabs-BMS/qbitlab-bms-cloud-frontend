@@ -1,4 +1,4 @@
-import { BmsApi, type SiteDto } from "@/api/bms";
+import type { SiteDto } from "@/api/bms";
 import { api } from "@/api/http";
 import { useEffect, useState, type FC } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -13,6 +13,7 @@ import {
   Sparkles,
   Trash2,
   Wind,
+  Snowflake,
 } from "lucide-react";
 
 import { hasNavigationRole } from "@/utils/siteNavigation";
@@ -23,6 +24,15 @@ import AddHvacModal from "./AddHvacModal";
 import UpdateSiteModel from "./UpdateSiteModal";
 import ConfirmDeleteSiteModel from "./ConfirmDeleteSiteModel";
 import BackButton from "@/components/common/BackButton";
+import TenantSiteManagementModal from "@/components/Forms/TenantSiteManagement/TenantSiteManagementModal";
+import {
+  apiErrorMessage,
+  isModuleEffective,
+  tenantSiteManagementApi,
+  type DeletionEligibility,
+  type LifecycleProfile,
+} from "@/api/tenantSiteManagement";
+import { refrigerationSitesPath } from "@/components/Refrigeration/refrigerationAccess";
 
 const SitesPage: FC = () => {
   const nav = useNavigate();
@@ -46,6 +56,10 @@ const SitesPage: FC = () => {
   const [deletingSite, setDeletingSite] = useState(false);
   const [deleteSiteError, setDeleteSiteError] = useState<string | null>(null);
   const [deleteSiteSuccess, setDeleteSiteSuccess] = useState(false);
+  const [deletionEligibility, setDeletionEligibility] = useState<DeletionEligibility | null>(null);
+  const [profiles, setProfiles] = useState<Record<string, LifecycleProfile>>({});
+  const [profileFailures, setProfileFailures] = useState<Set<string>>(new Set());
+  const [managementSite, setManagementSite] = useState<SiteDto | null>(null);
 
   const loadSites = async () => {
     if (!tenantId) return;
@@ -55,7 +69,17 @@ const SitesPage: FC = () => {
 
     try {
       const data = await api<SiteDto[]>(`/api/tenants/query/${tenantId}/sites`);
-      setSites(Array.isArray(data) ? data : []);
+      const rows = Array.isArray(data) ? data : [];
+      setSites(rows);
+      const loaded = await Promise.all(rows.map(async (site) => {
+        try {
+          return [site.siteId, await tenantSiteManagementApi.getLifecycle({ tenantId, siteId: site.siteId })] as const;
+        } catch {
+          return [site.siteId, null] as const;
+        }
+      }));
+      setProfiles(Object.fromEntries(loaded.filter((item): item is readonly [string, LifecycleProfile] => item[1] !== null)));
+      setProfileFailures(new Set(loaded.filter(([, profile]) => profile === null).map(([id]) => id)));
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "An unknown error occurred");
       setSites([]);
@@ -69,22 +93,33 @@ const SitesPage: FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tenantId]);
 
-  const onAskDeleteSite = (site: SiteDto) => {
+  const onAskDeleteSite = async (site: SiteDto) => {
     setSiteToDelete(site);
     setDeleteSiteError(null);
     setDeleteSiteSuccess(false);
+    setDeletionEligibility(null);
     setOpenDeleteSite(true);
+    try {
+      const eligibility = await tenantSiteManagementApi.getDeletionEligibility({ tenantId: tenantId!, siteId: site.siteId });
+      setDeletionEligibility(eligibility);
+      if (!eligibility.deletionAvailable) {
+        setDeleteSiteError(`Permanent deletion is blocked: ${eligibility.blockerCodes.join(", ") || "dependencies remain"}.`);
+      }
+    } catch (cause) {
+      setDeleteSiteError(apiErrorMessage(cause));
+    }
   };
 
   const onConfirmDeleteSite = async () => {
-    if (!siteToDelete || !tenantId) return;
+    if (!siteToDelete || !tenantId || !deletionEligibility?.deletionAvailable
+      || !profiles[siteToDelete.siteId]?.permittedActions.includes("DELETE_SITE")) return;
 
     setDeletingSite(true);
     setDeleteSiteError(null);
     setDeleteSiteSuccess(false);
 
     try {
-      await BmsApi.deleteSite(tenantId, siteToDelete.siteId);
+      await tenantSiteManagementApi.delete({ tenantId, siteId: siteToDelete.siteId });
 
       setDeleteSiteSuccess(true);
       await loadSites();
@@ -95,7 +130,7 @@ const SitesPage: FC = () => {
         setDeleteSiteSuccess(false);
       }, 700);
     } catch (err: unknown) {
-      setDeleteSiteError(err instanceof Error ? err.message : "Delete failed");
+      setDeleteSiteError(apiErrorMessage(err));
     } finally {
       setDeletingSite(false);
     }
@@ -191,6 +226,10 @@ const SitesPage: FC = () => {
         <div className="bms-entity-grid">
           {sites.map((site) => {
             const address = formatAddress(site);
+            const profile = profiles[site.siteId];
+            const permitted = (action: string) => profile?.permittedActions.includes(action) === true;
+            const hvacEnabled = profile ? isModuleEffective(profile, "HVAC") : false;
+            const refrigerationEnabled = profile ? isModuleEffective(profile, "REFRIGERATION") : false;
 
             return (
               <BmsEntityCard
@@ -199,6 +238,7 @@ const SitesPage: FC = () => {
                 title={site.siteName || "Unnamed Site"}
                 icon={<Building2 className="h-5 w-5" />}
                 entityId={site.siteId}
+                helperText={profileFailures.has(site.siteId) ? "Module status unavailable. Operational and management actions were not loaded." : undefined}
                 visibleActionCount={2}
                 primaryActionOnOwnRow
                 meta={
@@ -224,7 +264,7 @@ const SitesPage: FC = () => {
                   </div>
                 }
                 actions={[
-                  {
+                  ...(hvacEnabled ? [{
                     label: (
                       <>
                         <Wind className="h-4 w-4" />
@@ -236,26 +276,25 @@ const SitesPage: FC = () => {
                       nav(
                         `/admin/tenants/query/${tenantId}/sites/${site.siteId}/hvacs`
                       ),
-                  },
-                  {
+                  } as const, {
                     label: (
                       <>
                         <Layers className="h-4 w-4" />
-                        Building Workspace
+                        View Plans
                       </>
                     ),
                     variant: "ghost",
                     onClick: () =>
                       nav(
-                        `/admin/tenants/${tenantId}/sites/${site.siteId}/building-workspace`
+                        `/admin/tenants/${tenantId}/sites/${site.siteId}/floor-plans/view`
                       ),
-                  },
-                  ...(tenantId && site.siteId && hasNavigationRole("ROOT_ADMIN", "ADMIN", "BMS_ADMIN") ? [{
+                  } as const] : []),
+                  ...(hvacEnabled && tenantId && site.siteId && hasNavigationRole("ROOT_ADMIN", "ADMIN", "BMS_ADMIN") ? [{
                     label: <><Cpu className="h-4 w-4" />Edge Controller</>,
                     variant: "secondary" as const,
                     onClick: () => nav(`/admin/tenants/${tenantId}/sites/${site.siteId}/edge-controller`),
                   }] : []),
-                  {
+                  ...(hvacEnabled ? [{
                     label: (
                       <>
                         <Plus className="h-4 w-4" />
@@ -264,8 +303,7 @@ const SitesPage: FC = () => {
                     ),
                     variant: "secondary",
                     onClick: () => handleOpenAddHvac(site),
-                  },
-                  {
+                  } as const, {
                     label: (
                       <>
                         <Cpu className="h-4 w-4" />
@@ -277,8 +315,7 @@ const SitesPage: FC = () => {
                       nav(
                         `/admin/tenants/${tenantId}/sites/${site.siteId}/hvac-device-mapping`
                       ),
-                  },
-                  {
+                  } as const, {
                     label: (
                       <>
                         <Cpu className="h-4 w-4" />
@@ -296,12 +333,11 @@ const SitesPage: FC = () => {
                           },
                         }
                       ),
-                  },
-                  {
+                  } as const, {
                     label: (
                       <>
                         <Image className="h-4 w-4" />
-                        Upload Drawings
+                        Add Floor Plan
                       </>
                     ),
                     variant: "ghost",
@@ -309,8 +345,13 @@ const SitesPage: FC = () => {
                       nav(
                         `/admin/tenants/${tenantId}/sites/${site.siteId}/floor-plans/upload`
                       ),
-                  },
-                  {
+                  } as const] : []),
+                  ...(refrigerationEnabled ? [{
+                    label: <><Snowflake className="h-4 w-4" />Open Refrigeration</>,
+                    variant: "secondary" as const,
+                    onClick: () => nav(`${refrigerationSitesPath(tenantId!)}/${encodeURIComponent(site.siteId)}`),
+                  }] : []),
+                  ...(permitted("EDIT_SITE") ? [{
                     label: (
                       <>
                         <Pencil className="h-4 w-4" />
@@ -319,8 +360,13 @@ const SitesPage: FC = () => {
                     ),
                     variant: "warning",
                     onClick: () => handleOpenEditSite(site),
-                  },
-                  {
+                  } as const] : []),
+                  ...(profile ? [{
+                    label: "Lifecycle & Modules",
+                    variant: "secondary" as const,
+                    onClick: () => setManagementSite(site),
+                  }] : []),
+                  ...(permitted("DELETE_SITE") ? [{
                     label: (
                       <>
                         <Trash2 className="h-4 w-4" />
@@ -328,8 +374,8 @@ const SitesPage: FC = () => {
                       </>
                     ),
                     variant: "danger",
-                    onClick: () => onAskDeleteSite(site),
-                  },
+                    onClick: () => void onAskDeleteSite(site),
+                  } as const] : []),
                 ]}
               />
             );
@@ -367,16 +413,26 @@ const SitesPage: FC = () => {
           deleting={deletingSite}
           error={deleteSiteError}
           success={deleteSiteSuccess}
+          eligible={deletionEligibility?.deletionAvailable === true}
           onClose={() => {
             if (deletingSite) return;
             setOpenDeleteSite(false);
             setSiteToDelete(null);
             setDeleteSiteError(null);
             setDeleteSiteSuccess(false);
+            setDeletionEligibility(null);
           }}
           onConfirmDelete={onConfirmDeleteSite}
         />
       )}
+
+      {tenantId && managementSite && <TenantSiteManagementModal
+        open
+        scope={{ tenantId, siteId: managementSite.siteId }}
+        entityName={managementSite.siteName || "Site"}
+        onClose={() => setManagementSite(null)}
+        onChanged={loadSites}
+      />}
     </div>
   );
 };

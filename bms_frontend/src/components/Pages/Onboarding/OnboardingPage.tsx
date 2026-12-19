@@ -12,6 +12,8 @@ import {
 
 import { api } from "../../../api/http";
 import { BmsButton, BmsCard } from "@/components/UI";
+import { keycloak } from "@/keycloak";
+import type { ModuleCode } from "@/api/tenantSiteManagement";
 
 import TenantForm from "./Components/TenantForm";
 import SiteForm from "./Components/SiteForm";
@@ -36,6 +38,8 @@ export default function OnboardingPage() {
   const [tenant, setTenant] = useState<TenantResponse | null>(null);
   const [site, setSite] = useState<SiteResponse | null>(null);
   const [hvacs, setHvacs] = useState<HvacResponse[]>([]);
+  const [tenantModules, setTenantModules] = useState<ModuleCode[]>([]);
+  const [siteModules, setSiteModules] = useState<ModuleCode[]>([]);
 
   const doneTenant = Boolean(tenant);
   const doneSite = Boolean(site);
@@ -65,11 +69,11 @@ export default function OnboardingPage() {
       label: "Site",
       done: doneSite,
     },
-    {
+    ...(siteModules.includes("HVAC") ? [{
       key: "HVAC",
       label: "HVAC",
       done: doneHvac,
-    },
+    } as const] : []),
     {
       key: "DONE",
       label: "Finish",
@@ -81,6 +85,8 @@ export default function OnboardingPage() {
     setTenant(null);
     setSite(null);
     setHvacs([]);
+    setTenantModules([]);
+    setSiteModules([]);
     setStep("TENANT");
     setError(null);
   };
@@ -92,11 +98,12 @@ export default function OnboardingPage() {
     try {
       const created = await api<TenantResponse>("/api/tenants", {
         method: "POST",
-        body: JSON.stringify(values),
+        body: JSON.stringify({ ...values, ownerUserId: keycloak.subject }),
         auth: true,
       });
 
       setTenant(created);
+      setTenantModules(values.modules);
       setStep("SITE");
     } catch (e: any) {
       setError(e?.message ?? "Failed to create tenant");
@@ -122,7 +129,8 @@ export default function OnboardingPage() {
       );
 
       setSite(created);
-      setStep("HVAC");
+      setSiteModules(values.modules);
+      setStep(values.modules.includes("HVAC") ? "HVAC" : "DONE");
     } catch (e: any) {
       setError(e?.message ?? "Failed to create site");
     } finally {
@@ -380,6 +388,7 @@ export default function OnboardingPage() {
             <SiteForm
               busy={busy}
               tenant={tenant}
+              allowedModules={tenantModules}
               onBack={() => setStep("TENANT")}
               onSubmit={handleCreateSite}
             />
@@ -403,33 +412,32 @@ export default function OnboardingPage() {
                   Setup complete
                 </p>
                 <h2 className="mt-1 text-xl font-semibold text-white">
-                  Tenant, site, and HVAC registration completed
+                  Tenant and site registration completed
                 </h2>
               </div>
 
               <div className="space-y-4 text-sm text-slate-300">
                 <p>
-                  Your tenant, site, and HVAC setup has been created
-                  successfully. You can now continue to dashboard flows, device
-                  mapping, or add more HVAC units.
+                  Your selected modules have been assigned successfully.
+                  {siteModules.includes("HVAC") ? " You can continue to HVAC device mapping or add more HVAC units." : " Refrigeration onboarding does not require HVAC equipment or an HVAC Edge Controller."}
                 </p>
 
                 <div className="flex flex-wrap gap-3">
-                  <BmsButton
+                  {siteModules.includes("HVAC") && <BmsButton
                     type="button"
                     variant="primary"
                     onClick={() => window.alert("Navigate to dashboard here")}
                   >
                     Go to Dashboard
-                  </BmsButton>
+                  </BmsButton>}
 
-                  <BmsButton
+                  {siteModules.includes("HVAC") && <BmsButton
                     type="button"
                     variant="secondary"
                     onClick={() => setStep("HVAC")}
                   >
                     Add more HVACs
-                  </BmsButton>
+                  </BmsButton>}
                 </div>
               </div>
             </BmsCard>

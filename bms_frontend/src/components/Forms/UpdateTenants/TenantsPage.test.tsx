@@ -3,8 +3,13 @@ import { afterEach, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { BmsApi } from "@/api/bms";
 import TenantsPage from "./TenantsPage";
+import { tenantSiteManagementApi } from "@/api/tenantSiteManagement";
 
 vi.mock("@/api/bms", () => ({ BmsApi: { getMyTenants: vi.fn() } }));
+vi.mock("@/api/tenantSiteManagement", async (original) => {
+  const actual = await original<typeof import("@/api/tenantSiteManagement")>();
+  return { ...actual, tenantSiteManagementApi: { getLifecycle: vi.fn() } };
+});
 vi.mock("./AddSiteModal", () => ({
   default: ({ open, tenantId }: { open: boolean; tenantId: string }) => open ? <p>Add site for {tenantId}</p> : null,
 }));
@@ -13,6 +18,12 @@ vi.mock("./ConfirmDeleteTenantModel", () => ({ default: () => null }));
 afterEach(cleanup);
 
 it("acceptance correction moves Add Site into Manage and shows Created only for a valid date", async () => {
+  vi.mocked(tenantSiteManagementApi.getLifecycle).mockImplementation(async ({ tenantId }) => ({
+    tenantId, siteId: null, lifecycleStatus: "ACTIVE",
+    moduleAssignmentStates: { HVAC: "ENABLED", REFRIGERATION: null },
+    effectiveModuleStates: { HVAC: "ENABLED", REFRIGERATION: "TENANT_MODULE_NOT_ASSIGNED" },
+    permittedActions: ["EDIT_TENANT", "CREATE_SITE", "DELETE_TENANT"],
+  }));
   vi.mocked(BmsApi.getMyTenants).mockResolvedValue({
     content: [
       { tenantId: "dated", tenantName: "Dated Tenant", createdAt: "2026-11-01T00:00:00Z" },

@@ -1,10 +1,11 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import type { ReactNode } from "react";
-import { useForm } from "react-hook-form";
+import { Controller, useForm } from "react-hook-form";
 
 import { BmsButton, BmsCard, BmsInput } from "@/components/UI";
 
 import { tenantSchema, type TenantFormValues } from "./onboarding.types";
+import ModuleSelection from "@/components/Forms/TenantSiteManagement/ModuleSelection";
 
 type TenantFormProps = {
   busy: boolean;
@@ -42,6 +43,7 @@ export default function TenantForm({ busy, onSubmit }: TenantFormProps) {
       addressLine1: "",
       city: "",
       postcode: "",
+      modules: ["HVAC"],
     },
   });
 
@@ -121,6 +123,11 @@ export default function TenantForm({ busy, onSubmit }: TenantFormProps) {
             />
           </FormField>
         </div>
+
+        <Controller control={form.control} name="modules" render={({ field }) => (
+          <ModuleSelection value={field.value} disabled={disabled} onChange={field.onChange} />
+        )} />
+        {errors.modules?.message && <p className="text-xs font-medium text-rose-300">{errors.modules.message}</p>}
 
         <div className="flex flex-col gap-3 border-t border-white/10 pt-5 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-xs leading-5 text-slate-400">

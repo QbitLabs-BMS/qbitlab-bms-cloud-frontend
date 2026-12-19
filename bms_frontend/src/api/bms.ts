@@ -8,6 +8,7 @@ import type { BmsUserResponse, CreateBmsUserRequest } from "@/types/userManageme
 import { keycloak } from "@/keycloak";
 import type { HvacDeletionEligibility, HvacLifecycleAction, HvacLifecycleResponse, HvacLifecycleStatus } from "@/types/hvac";
 import type { FloorPlanPlacement, UpsertFloorPlanPlacementRequest } from "@/components/FloorPlan/types/floorplan.types";
+import type { ModuleCode } from "./tenantSiteManagement";
 
 export type TenantDto = {
     tenantName?: string;
@@ -167,6 +168,7 @@ export type CreateSiteRequest = {
     city: string;
     postcode: string;
     timezone: string;
+    modules?: ModuleCode[];
 };
 
 export type CreateHvacRequest = {
@@ -1305,7 +1307,7 @@ export const BmsApi = {
 
     // Add Site to existing Tenant
     addSiteToExistingTenant: async (tenantId: string, req: CreateSiteRequest) =>
-            await api<SiteDto>(`/api/tenants/update/${tenantId}/sites`, {
+            await api<SiteDto>(`/api/tenants/${tenantId}/sites`, {
                 method: "POST",
                 body: JSON.stringify(req),
                 headers: {"Content-Type": "application/json"},
