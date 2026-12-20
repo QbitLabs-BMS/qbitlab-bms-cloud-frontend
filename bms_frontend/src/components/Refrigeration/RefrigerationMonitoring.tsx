@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { Box, Table2 } from "lucide-react";
 import {
   loadEquipmentMeasurementHistory,
   sensorCapabilities,
@@ -8,7 +9,12 @@ import {
   type SensorCapability,
 } from "@/api/refrigeration";
 import { BmsBadge, BmsButton, BmsCard } from "@/components/UI";
-import { useSiteRefrigerationTelemetry, type RefrigerationLiveChannel } from "@/hooks/useSiteRefrigerationTelemetry";
+import {
+  useSiteRefrigerationTelemetry,
+  type RefrigerationLiveChannel,
+  type RefrigerationTelemetrySnapshot,
+} from "@/hooks/useSiteRefrigerationTelemetry";
+import { RefrigerationThreeView } from "./RefrigerationThreeView";
 
 type Props = { tenantId: string; siteId: string; operatingMode: RefrigerationOperatingMode };
 const equipmentCapabilities: SensorCapability[] = ["TEMPERATURE", "HUMIDITY", "DOOR_STATE", "REFRIGERANT_PRESSURE", "REFRIGERANT_LEAK_STATE"];
@@ -90,10 +96,9 @@ function History({ tenantId, siteId, operatingMode, equipment }: Props & { equip
   </div>;
 }
 
-export function RefrigerationMonitoring({ tenantId, siteId, operatingMode }: Props) {
-  const telemetry = useSiteRefrigerationTelemetry(tenantId, siteId, operatingMode);
-  if (telemetry.blocked) return <p role="alert">Refrigeration monitoring is unavailable. Authorization required.</p>;
-  if (telemetry.loading && !telemetry.equipment.length) return <BmsCard variant="section" className="p-6">Loading refrigeration monitoring…</BmsCard>;
+function RefrigerationTableView({ tenantId, siteId, operatingMode, telemetry }: Props & {
+  telemetry: RefrigerationTelemetrySnapshot;
+}) {
   const diagnosticRows = telemetry.channels.filter((channel) => diagnostics.includes(channel.capabilityCode));
   return <div className="space-y-4">
     {telemetry.connection === "disconnected" && <p role="status" className="rounded-lg border border-amber-400/30 bg-amber-500/10 p-3 text-amber-200">
@@ -130,5 +135,55 @@ export function RefrigerationMonitoring({ tenantId, siteId, operatingMode }: Pro
       <dl className="grid gap-3 sm:grid-cols-2">{diagnosticRows.map((channel) =>
         <Reading key={channel.channelId} capability={channel.capabilityCode} channels={[channel]} now={telemetry.now} />)}</dl>
     </BmsCard>}
+  </div>;
+}
+
+export function RefrigerationMonitoring({ tenantId, siteId, operatingMode }: Props) {
+  const telemetry = useSiteRefrigerationTelemetry(tenantId, siteId, operatingMode);
+  const [view, setView] = useState<"table" | "3d">("table");
+  const [graphicsFailed, setGraphicsFailed] = useState(false);
+  const [graphicsRevision, setGraphicsRevision] = useState(0);
+
+  useEffect(() => setGraphicsFailed(false), [tenantId, siteId, operatingMode]);
+  const graphicsFailure = useCallback(() => {
+    setGraphicsFailed(true);
+    setView("table");
+  }, []);
+
+  function retryGraphics() {
+    setGraphicsFailed(false);
+    setGraphicsRevision((revision) => revision + 1);
+    setView("3d");
+  }
+
+  if (telemetry.blocked) return <p role="alert">Refrigeration monitoring is unavailable. Authorization required.</p>;
+  if (telemetry.loading && !telemetry.equipment.length) return <BmsCard variant="section" className="p-6">Loading refrigeration monitoring…</BmsCard>;
+
+  return <div className="space-y-4">
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-slate-900/80 p-3 shadow-lg">
+      <div>
+        <p className="text-sm font-semibold text-white">Monitoring view</p>
+        <p className="text-xs text-slate-400">The table and digital twin use the same live monitoring session.</p>
+      </div>
+      <div role="group" aria-label="Refrigeration monitoring view" className="flex rounded-xl border border-white/10 bg-slate-950 p-1">
+        <BmsButton type="button" size="sm" variant={view === "table" ? "primary" : "ghost"}
+          aria-pressed={view === "table"} onClick={() => setView("table")}>
+          <Table2 className="h-4 w-4" /> Table View
+        </BmsButton>
+        <BmsButton type="button" size="sm" variant={view === "3d" ? "primary" : "ghost"}
+          aria-pressed={view === "3d"} onClick={() => setView("3d")}>
+          <Box className="h-4 w-4" /> 3D View
+        </BmsButton>
+      </div>
+    </div>
+    {graphicsFailed && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-sm text-amber-100" role="alert">
+      <span>3D graphics are unavailable. Table View remains active.</span>
+      <BmsButton type="button" size="sm" variant="secondary" onClick={retryGraphics}>Retry 3D</BmsButton>
+    </div>}
+    {view === "3d" ? <RefrigerationThreeView
+      key={JSON.stringify([tenantId, siteId, operatingMode, graphicsRevision])}
+      tenantId={tenantId} siteId={siteId} operatingMode={operatingMode}
+      telemetry={telemetry} onGraphicsFailure={graphicsFailure} />
+      : <RefrigerationTableView tenantId={tenantId} siteId={siteId} operatingMode={operatingMode} telemetry={telemetry} />}
   </div>;
 }
