@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -19,6 +20,7 @@ vi.mock("@/keycloak", () => ({
   },
 }));
 vi.mock("@/api/http", () => ({ api: request }));
+vi.mock("./RefrigerationMonitoring", () => ({ RefrigerationMonitoring: () => <div>Monitoring fixture</div> }));
 
 const sitePath = (tenant: string, site: string) => `/refrigeration/tenants/${tenant}/sites/${site}`;
 const equipmentPath = (tenant: string, site: string) =>
@@ -36,6 +38,7 @@ const freezer: RefrigerationEquipment = {
   displayName: "Walk-in freezer",
   category: "FREEZER",
   lifecycleStatus: "ACTIVE",
+  operatingMode: "PRODUCTION",
 };
 
 const summaryRegion = { name: "Equipment summary" };
@@ -65,10 +68,27 @@ function SwitchScope({ target }: { target: string }) {
   return <button type="button" onClick={() => navigate(target)}>Switch scope</button>;
 }
 
+function AutoOpenEquipment() {
+  useEffect(() => {
+    const open = () => {
+      const button = [...document.querySelectorAll("button")].find((item) => item.textContent === "Equipment");
+      if (!button) return false;
+      if (button.getAttribute("aria-pressed") !== "true") button.click();
+      return true;
+    };
+    open();
+    const observer = new MutationObserver(open);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, []);
+  return null;
+}
+
 function view(target?: string) {
   return (
     <MemoryRouter initialEntries={[currentPath]}>
       {target && <SwitchScope target={target} />}
+      <AutoOpenEquipment />
       <AppRoutes />
     </MemoryRouter>
   );
@@ -112,8 +132,8 @@ it("uses one scoped inventory response for the table and equipment summary", asy
   expect(request).toHaveBeenCalledTimes(2);
   const table = within(screen.getByRole("table"));
   expect(table.getByRole("columnheader", { name: "Lifecycle status" })).toBeInTheDocument();
-  expect(table.getByRole("row", { name: /Walk-in freezer Freezer Active/ })).toBeInTheDocument();
-  expect(table.getByRole("row", { name: /Storage room Cold room Inactive/ })).toBeInTheDocument();
+  expect(table.getByRole("row", { name: /Walk-in freezer Freezer PRODUCTION Active/ })).toBeInTheDocument();
+  expect(table.getByRole("row", { name: /Storage room Cold room PRODUCTION Inactive/ })).toBeInTheDocument();
   expect(table.queryByText("Retired fridge")).toBeNull();
 });
 

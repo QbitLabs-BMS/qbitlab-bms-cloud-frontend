@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -22,6 +23,7 @@ vi.mock("@/keycloak", () => ({
   },
 }));
 vi.mock("@/api/http", () => ({ api: request }));
+vi.mock("./RefrigerationMonitoring", () => ({ RefrigerationMonitoring: () => <div>Monitoring fixture</div> }));
 
 const tenantId = "11111111-1111-1111-1111-111111111111";
 const siteId = "22222222-2222-2222-2222-222222222222";
@@ -40,7 +42,7 @@ const shelfPath = `${shelvesPath}/${shelfId}`;
 const siteRoute = `/refrigeration/tenants/${tenantId}/sites/${siteId}`;
 
 const freezer: RefrigerationEquipment = {
-  equipmentId, tenantId, siteId, displayName: "Walk-in freezer", category: "FREEZER", lifecycleStatus: "INACTIVE",
+  equipmentId, tenantId, siteId, displayName: "Walk-in freezer", category: "FREEZER", lifecycleStatus: "INACTIVE", operatingMode: "PRODUCTION",
 };
 const shelf: RefrigerationShelf = { shelfId, equipmentId, displayName: "Top shelf", lifecycleStatus: "INACTIVE" };
 
@@ -70,10 +72,27 @@ function SwitchSite() {
   );
 }
 
+function AutoOpenEquipment() {
+  useEffect(() => {
+    const open = () => {
+      const button = [...document.querySelectorAll("button")].find((item) => item.textContent === "Equipment");
+      if (!button) return false;
+      if (button.getAttribute("aria-pressed") !== "true") button.click();
+      return true;
+    };
+    open();
+    const observer = new MutationObserver(open);
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, []);
+  return null;
+}
+
 function view() {
   return (
     <MemoryRouter initialEntries={[siteRoute]}>
       <SwitchSite />
+      <AutoOpenEquipment />
       <AppRoutes />
     </MemoryRouter>
   );

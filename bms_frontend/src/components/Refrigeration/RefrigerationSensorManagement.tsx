@@ -13,6 +13,7 @@ import {
   sensorCapabilities,
   type SensorChannel,
   type SensorMapping,
+  type RefrigerationOperatingMode,
   type WirelessSensor,
 } from "@/api/refrigeration";
 import { BmsBadge, BmsButton, BmsCard } from "@/components/UI";
@@ -24,7 +25,7 @@ import { useRefrigerationMutation } from "./useRefrigerationMutation";
 
 type Load<T> = { status: "loading" } | { status: "loaded"; data: T } | { status: "failed"; message: string };
 type Details = { sensor: WirelessSensor; channels: SensorChannel[]; mappings: Load<SensorMapping[]> };
-type SiteScope = { tenantId: string; siteId: string };
+type SiteScope = { tenantId: string; siteId: string; operatingMode: RefrigerationOperatingMode };
 
 function readError(error: unknown, fallback: string): Load<never> {
   return { status: "failed", message: refrigerationErrorMessage(error, fallback) };
@@ -50,7 +51,7 @@ async function readMappings(
   }
 }
 
-export function RefrigerationSensorManagement({ tenantId, siteId }: SiteScope) {
+export function RefrigerationSensorManagement({ tenantId, siteId, operatingMode }: SiteScope) {
   const subject = keycloak.subject;
   const [inventory, setInventory] = useState<Load<WirelessSensor[]> | { status: "denied" | "disabled" }>({ status: "loading" });
   const [showDecommissioned, setShowDecommissioned] = useState(false);
@@ -93,7 +94,8 @@ export function RefrigerationSensorManagement({ tenantId, siteId }: SiteScope) {
     const request = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
     setInventory({ status: "loading" });
     try {
-      const rows = await loadWirelessSensors(tenantId, siteId, request, includeDecommissioned);
+      const rows = (await loadWirelessSensors(tenantId, siteId, request, includeDecommissioned))
+        .filter((row) => row.operatingMode === operatingMode);
       if (!isCurrent(request)) return false;
       setInventory({ status: "loaded", data: rows });
       setShowDecommissioned(includeDecommissioned);
@@ -105,7 +107,7 @@ export function RefrigerationSensorManagement({ tenantId, siteId }: SiteScope) {
       else setInventory(readError(error, "Could not load wireless sensors."));
       return false;
     }
-  }, [isCurrent, siteId, tenantId]);
+  }, [isCurrent, operatingMode, siteId, tenantId]);
 
   useEffect(() => {
     // Reconciliation can start before this mount effect runs.
@@ -125,6 +127,7 @@ export function RefrigerationSensorManagement({ tenantId, siteId }: SiteScope) {
         loadWirelessSensor(tenantId, siteId, sensorId, signal),
         loadSensorChannels(tenantId, siteId, sensorId, signal),
       ]);
+      if (sensor.operatingMode !== operatingMode) throw new Error("Sensor operating mode changed.");
       if (!isCurrent(signal)) return false;
       const mappings = await readMappings(tenantId, siteId, sensorId, channels, signal);
       if (!isCurrent(signal)) return false;
@@ -182,7 +185,8 @@ export function RefrigerationSensorManagement({ tenantId, siteId }: SiteScope) {
             }}>
               {showDecommissioned ? "Hide decommissioned sensors" : "Show decommissioned sensors"}
             </BmsButton>
-            {canManage && <BmsButton type="button" disabled={blocked} onClick={() => setDialog({ kind: "register" })}>Register sensor</BmsButton>}
+            {canManage && (operatingMode === "PRODUCTION" || keycloak.hasRealmRole("ROOT_ADMIN"))
+              && <BmsButton type="button" disabled={blocked} onClick={() => setDialog({ kind: "register" })}>Register sensor</BmsButton>}
           </div>}
         </div>
         {inventory.status === "loading" && <p role="status">Loading wireless sensors…</p>}
@@ -208,11 +212,12 @@ export function RefrigerationSensorManagement({ tenantId, siteId }: SiteScope) {
           <div className="bms-table-wrap">
             <div role="region" aria-label="Wireless sensor inventory table" tabIndex={0} className="overflow-x-auto">
               <table className="bms-table min-w-96">
-                <thead><tr><th scope="col">Sensor</th><th scope="col">Protocol</th><th scope="col">Lifecycle status</th><th scope="col">Details</th></tr></thead>
+                <thead><tr><th scope="col">Sensor</th><th scope="col">Mode</th><th scope="col">Protocol</th><th scope="col">Lifecycle status</th><th scope="col">Details</th></tr></thead>
                 <tbody>
                   {inventory.data.map((sensor) => (
                     <tr key={sensor.sensorId}>
                       <td className="font-medium [overflow-wrap:anywhere]">{sensor.displayName}</td>
+                      <td><BmsBadge>{sensor.operatingMode}</BmsBadge></td>
                       <td>{sensor.protocol === "LORAWAN" ? "LoRaWAN" : "MQTT"}</td>
                       <td><BmsBadge>{lifecycleLabels[sensor.lifecycleStatus]}</BmsBadge></td>
                       <td><BmsButton type="button" size="sm" variant="secondary" aria-label={`View ${sensor.displayName}`}
@@ -239,7 +244,7 @@ export function RefrigerationSensorManagement({ tenantId, siteId }: SiteScope) {
             <p role="alert" className="text-rose-300">{selection.record.message}</p>
             {!mutation.state && <BmsButton type="button" variant="secondary" onClick={() => void readDetails(selection.sensorId)}>Reload sensor details</BmsButton>}
           </>}
-          {details && <SensorDetails tenantId={tenantId} siteId={siteId} details={details} history={history}
+          {details && <SensorDetails tenantId={tenantId} siteId={siteId} operatingMode={operatingMode} details={details} history={history}
             canManage={canManage && !blocked && details.sensor.lifecycleStatus !== "DECOMMISSIONED"} openDialog={setDialog}
             retry={() => void readDetails(selection.sensorId)} canRetry={!mutation.state}
             toggleHistory={() => {
@@ -261,6 +266,7 @@ export function RefrigerationSensorManagement({ tenantId, siteId }: SiteScope) {
         </BmsCard>
       )}
       {dialog && <RefrigerationSensorDialog dialog={dialog} tenantId={tenantId} siteId={siteId}
+        operatingMode={operatingMode} allowDemo={keycloak.hasRealmRole("ROOT_ADMIN")}
         blocked={blocked || !canManage} onClose={() => setDialog(undefined)} submit={(change) => {
           if (mutation.submit(change)) setDialog(undefined);
         }} />}

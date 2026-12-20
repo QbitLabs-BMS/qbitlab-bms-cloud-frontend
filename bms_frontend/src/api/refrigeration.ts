@@ -3,6 +3,7 @@ import { api } from "./http";
 export type RefrigerationLifecycle = "ACTIVE" | "INACTIVE" | "DECOMMISSIONED";
 export type RefrigerationCategory = "FREEZER" | "REFRIGERATOR" | "COLD_ROOM";
 export type RefrigerationLifecycleAction = "activate" | "deactivate" | "decommission";
+export type RefrigerationOperatingMode = "PRODUCTION" | "DEMO";
 
 export type RefrigerationEquipment = {
   equipmentId: string;
@@ -11,6 +12,7 @@ export type RefrigerationEquipment = {
   displayName: string;
   category: RefrigerationCategory;
   lifecycleStatus: RefrigerationLifecycle;
+  operatingMode: RefrigerationOperatingMode;
 };
 
 export type RefrigerationShelf = {
@@ -22,9 +24,10 @@ export type RefrigerationShelf = {
 
 type ShelfDetails = Pick<RefrigerationShelf, "displayName">;
 type EquipmentDetails = Pick<RefrigerationEquipment, "displayName" | "category">;
+type EquipmentRegistration = EquipmentDetails & { operatingMode?: RefrigerationOperatingMode };
 
 export type RefrigerationMutation =
-  | { kind: "registerEquipment"; details: EquipmentDetails }
+  | { kind: "registerEquipment"; details: EquipmentRegistration }
   | { kind: "editEquipment"; equipmentId: string; details: EquipmentDetails }
   | { kind: "equipmentLifecycle"; equipmentId: string; action: RefrigerationLifecycleAction }
   | { kind: "registerShelf"; equipmentId: string; details: ShelfDetails }
@@ -34,6 +37,7 @@ export type RefrigerationMutation =
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const categories = new Set(["FREEZER", "REFRIGERATOR", "COLD_ROOM"]);
 const lifecycles = new Set(["ACTIVE", "INACTIVE", "DECOMMISSIONED"]);
+const operatingModes = new Set<RefrigerationOperatingMode>(["PRODUCTION", "DEMO"]);
 const lifecycleResults: Record<RefrigerationLifecycleAction, RefrigerationLifecycle> = {
   activate: "ACTIVE",
   deactivate: "INACTIVE",
@@ -52,7 +56,7 @@ function validEquipment(value: RefrigerationEquipment, tenantId: string, siteId:
   return validLifecycleRecord(value) && typeof value.equipmentId === "string" && uuid.test(value.equipmentId)
     && sameId(value.tenantId, tenantId) && sameId(value.siteId, siteId)
     && (equipmentId === undefined || sameId(value.equipmentId, equipmentId))
-    && categories.has(value.category);
+    && categories.has(value.category) && operatingModes.has(value.operatingMode);
 }
 
 function validShelf(value: RefrigerationShelf, equipmentId: string, shelfId?: string) {
@@ -218,6 +222,7 @@ export type RefrigerationEdge = {
   createdAt: string;
   lastSeenAt: string | null;
   softwareVersion: string | null;
+  operatingMode: RefrigerationOperatingMode;
 };
 
 export type RefrigerationEdgeCredential = {
@@ -229,7 +234,7 @@ export type RefrigerationEdgeCredential = {
 };
 
 export type RefrigerationEdgeMutation =
-  | { kind: "register"; displayName: string }
+  | { kind: "register"; displayName: string; operatingMode?: RefrigerationOperatingMode }
   | { kind: "edit"; edge: RefrigerationEdge; displayName: string }
   | { kind: Exclude<EdgeAction, "edit">; edge: RefrigerationEdge };
 
@@ -287,18 +292,19 @@ function edgeInstant(value: unknown): value is string {
 function parseRefrigerationEdge(value: unknown, tenantId: string, siteId: string): RefrigerationEdge {
   if (typeof value !== "object" || value === null) throw new RefrigerationEdgeError("unconfirmed");
   const { edgeId, edgeKey, tenantId: rowTenant, siteId: rowSite, displayName, lifecycleStatus, credentialState,
-    permittedActions, createdAt, lastSeenAt = null, softwareVersion = null } = value as Partial<RefrigerationEdge>;
+    permittedActions, createdAt, lastSeenAt = null, softwareVersion = null, operatingMode } = value as Partial<RefrigerationEdge>;
   if (!isUuid(edgeId) || !isUuid(rowTenant) || !isUuid(rowSite) || !sameId(rowTenant, tenantId)
     || !sameId(rowSite, siteId) || typeof edgeKey !== "string" || !edgeKey.trim()
     || typeof displayName !== "string" || !displayName.trim() || displayName.length > 255
     || !lifecycleStatus || !lifecycles.has(lifecycleStatus)
     || (credentialState !== "UNISSUED" && credentialState !== "ACTIVE" && credentialState !== "REVOKED")
     || !edgeInstant(createdAt) || (lastSeenAt !== null && !edgeInstant(lastSeenAt))
-    || (softwareVersion !== null && (typeof softwareVersion !== "string" || softwareVersion.length > 100))) {
+    || (softwareVersion !== null && (typeof softwareVersion !== "string" || softwareVersion.length > 100))
+    || !operatingMode || !operatingModes.has(operatingMode)) {
     throw new RefrigerationEdgeError("unconfirmed");
   }
   return { edgeId, edgeKey, tenantId: rowTenant, siteId: rowSite, displayName, lifecycleStatus, credentialState,
-    permittedActions: parseEdgePermissions(permittedActions), createdAt, lastSeenAt, softwareVersion };
+    permittedActions: parseEdgePermissions(permittedActions), createdAt, lastSeenAt, softwareVersion, operatingMode };
 }
 
 export async function loadRefrigerationEdges(tenantId: string, siteId: string, signal: AbortSignal) {
@@ -343,7 +349,8 @@ export async function submitRefrigerationEdgeMutation(
       ...options(signal, action === "delete" ? 204 : action === "register" ? 201 : 200),
       method: action === "delete" ? "DELETE" : action === "edit" ? "PUT" : "POST",
       ...(credentialAction ? { requireHttps: true } : {}),
-      ...(name !== undefined ? { body: JSON.stringify({ displayName: name }) } : {}),
+      ...(name !== undefined ? { body: JSON.stringify({ displayName: name,
+        ...(action === "register" && mutation.operatingMode ? { operatingMode: mutation.operatingMode } : {}) }) } : {}),
     });
   } catch (error) {
     signal.throwIfAborted();
@@ -394,6 +401,7 @@ export type WirelessSensor = SensorMetadata & SensorIdentity & {
   tenantId: string;
   siteId: string;
   lifecycleStatus: RefrigerationLifecycle;
+  operatingMode: RefrigerationOperatingMode;
 };
 
 export type SensorChannelRequest = {
@@ -417,7 +425,7 @@ export type SensorMapping = SensorMappingTarget & {
 };
 
 export type SensorMutation =
-  | { kind: "registerSensor"; details: SensorMetadata & SensorIdentity & { channels: SensorChannelRequest[] } }
+  | { kind: "registerSensor"; details: SensorMetadata & SensorIdentity & { channels: SensorChannelRequest[]; operatingMode?: RefrigerationOperatingMode } }
   | { kind: "editSensor"; sensorId: string; details: SensorMetadata & { newChannels?: SensorChannelRequest[] } }
   | { kind: "sensorLifecycle"; sensorId: string; action: RefrigerationLifecycleAction }
   | { kind: "mapChannel" | "reassignChannel"; sensorId: string; channelId: string; details: SensorMappingTarget }
@@ -442,7 +450,8 @@ function validSensor(value: WirelessSensor, tenantId: string, siteId: string, se
     && typeof value.displayName === "string" && lifecycles.has(value.lifecycleStatus)
     && nullableString(value.manufacturer) && nullableString(value.model)
     && typeof value.identityNamespace === "string" && typeof value.physicalDeviceId === "string"
-    && (value.protocol === "LORAWAN" || value.protocol === "MQTT");
+    && (value.protocol === "LORAWAN" || value.protocol === "MQTT")
+    && operatingModes.has(value.operatingMode);
 }
 
 function validChannel(value: SensorChannel, sensorId: string) {
@@ -551,4 +560,199 @@ export async function submitSensorMutation(tenantId: string, siteId: string, mut
     && (!("details" in mutation) || row.displayName === mutation.details.displayName)
     && (!creating || matchesRegisteredIdentity(row, mutation.details))) return;
   throw new Error("Invalid sensor mutation response.");
+}
+
+export type RefrigerationMeasurement = {
+  measurementId: string;
+  edgeId: string;
+  tenantId: string;
+  siteId: string;
+  sensorId: string;
+  channelId: string;
+  eventId: string;
+  observedAt: string;
+  receivedAt: string;
+  numericValue: number | null;
+  booleanValue: boolean | null;
+  unit: string | null;
+  quality: "VALID" | "INVALID";
+  mappingId: string | null;
+  equipmentId: string | null;
+  shelfId: string | null;
+  operatingMode: RefrigerationOperatingMode;
+};
+
+export type ChannelMonitoring = {
+  channelId: string;
+  capabilityCode: SensorCapability;
+  unit: string | null;
+  lastReceivedAt: string | null;
+  latestValidMeasurement: RefrigerationMeasurement | null;
+};
+
+export type SensorMonitoring = {
+  sensorId: string;
+  lifecycleStatus: RefrigerationLifecycle;
+  channels: ChannelMonitoring[];
+  operatingMode: RefrigerationOperatingMode;
+};
+
+export type RefrigerationHistoryPage = {
+  items: RefrigerationMeasurement[];
+  page: number;
+  size: number;
+  hasNext: boolean;
+};
+
+function nullableUuid(value: unknown): value is string | null {
+  return value === null || isUuid(value);
+}
+
+export function parseRefrigerationMeasurement(
+  value: unknown, tenantId: string, siteId: string, operatingMode: RefrigerationOperatingMode,
+): RefrigerationMeasurement {
+  if (typeof value !== "object" || value === null) throw new Error("Invalid refrigeration measurement response.");
+  const row = value as Partial<RefrigerationMeasurement>;
+  const numeric = row.numericValue === null || (typeof row.numericValue === "number" && Number.isFinite(row.numericValue));
+  const boolean = row.booleanValue === null || typeof row.booleanValue === "boolean";
+  const exactlyOneValue = (row.numericValue === null) !== (row.booleanValue === null);
+  if (!isUuid(row.measurementId) || !isUuid(row.edgeId) || !isUuid(row.sensorId) || !isUuid(row.channelId)
+    || !isUuid(row.tenantId) || !sameId(row.tenantId, tenantId) || !isUuid(row.siteId) || !sameId(row.siteId, siteId)
+    || typeof row.eventId !== "string" || !row.eventId || !validInstant(row.observedAt) || !validInstant(row.receivedAt)
+    || !numeric || !boolean || !exactlyOneValue || !nullableString(row.unit)
+    || (row.quality !== "VALID" && row.quality !== "INVALID") || !nullableUuid(row.mappingId)
+    || !nullableUuid(row.equipmentId) || !nullableUuid(row.shelfId)
+    || row.operatingMode !== operatingMode || (row.shelfId !== null && row.equipmentId === null)) {
+    throw new Error("Invalid refrigeration measurement response.");
+  }
+  return row as RefrigerationMeasurement;
+}
+
+function parsePage(value: unknown, expectedPage: number, expectedSize: number) {
+  if (typeof value !== "object" || value === null) throw new Error("Invalid refrigeration page response.");
+  const page = value as { items?: unknown; page?: unknown; size?: unknown; hasNext?: unknown };
+  if (!Array.isArray(page.items) || page.page !== expectedPage || page.size !== expectedSize || typeof page.hasNext !== "boolean") {
+    throw new Error("Invalid refrigeration page response.");
+  }
+  return page as { items: unknown[]; page: number; size: number; hasNext: boolean };
+}
+
+function parseMonitoringChannel(
+  value: unknown, tenantId: string, siteId: string, mode: RefrigerationOperatingMode, sensorId: string,
+): ChannelMonitoring {
+  if (typeof value !== "object" || value === null) throw new Error("Invalid refrigeration monitoring response.");
+  const row = value as Partial<ChannelMonitoring>;
+  if (!isUuid(row.channelId) || !Object.hasOwn(sensorCapabilities, row.capabilityCode ?? "")
+    || !nullableString(row.unit) || (row.lastReceivedAt !== null && !validInstant(row.lastReceivedAt))) {
+    throw new Error("Invalid refrigeration monitoring response.");
+  }
+  const latest = row.latestValidMeasurement === null ? null
+    : parseRefrigerationMeasurement(row.latestValidMeasurement, tenantId, siteId, mode);
+  if (latest && (!sameId(latest.sensorId, sensorId) || !sameId(latest.channelId, row.channelId) || latest.quality !== "VALID")) {
+    throw new Error("Invalid refrigeration monitoring response.");
+  }
+  return { channelId: row.channelId, capabilityCode: row.capabilityCode!, unit: row.unit ?? null,
+    lastReceivedAt: row.lastReceivedAt ?? null, latestValidMeasurement: latest };
+}
+
+export async function loadRefrigerationMonitoring(
+  tenantId: string, siteId: string, operatingMode: RefrigerationOperatingMode, signal: AbortSignal,
+) {
+  const rows: SensorMonitoring[] = [];
+  const size = 100;
+  for (let page = 0; ; page += 1) {
+    signal.throwIfAborted();
+    const response = await api<unknown>(`${refrigerationPath(tenantId, siteId)}/monitoring/sensors?includeDecommissioned=false&operatingMode=${operatingMode}&page=${page}&size=${size}`, options(signal));
+    const parsed = parsePage(response, page, size);
+    for (const value of parsed.items) {
+      if (typeof value !== "object" || value === null) throw new Error("Invalid refrigeration monitoring response.");
+      const item = value as Partial<SensorMonitoring>;
+      if (!isUuid(item.sensorId) || !item.lifecycleStatus || !lifecycles.has(item.lifecycleStatus)
+        || item.operatingMode !== operatingMode || !Array.isArray(item.channels)) {
+        throw new Error("Invalid refrigeration monitoring response.");
+      }
+      const channels = item.channels.map((channel) => parseMonitoringChannel(channel, tenantId, siteId, operatingMode, item.sensorId!));
+      if (new Set(channels.map((channel) => channel.channelId.toLowerCase())).size !== channels.length) {
+        throw new Error("Invalid refrigeration monitoring response.");
+      }
+      rows.push({ sensorId: item.sensorId, lifecycleStatus: item.lifecycleStatus, operatingMode, channels });
+    }
+    if (!parsed.hasNext) break;
+    if (page >= 10000) throw new Error("Invalid refrigeration monitoring pagination.");
+  }
+  signal.throwIfAborted();
+  return rows;
+}
+
+type HistoryQuery = {
+  from: string;
+  to: string;
+  operatingMode: RefrigerationOperatingMode;
+  page?: number;
+  size?: number;
+  channelId?: string;
+  shelfId?: string;
+};
+
+async function loadHistoryPage(path: string, tenantId: string, siteId: string, query: HistoryQuery, signal: AbortSignal) {
+  const page = query.page ?? 0;
+  const size = query.size ?? 100;
+  const fromTime = Date.parse(query.from);
+  const toTime = Date.parse(query.to);
+  if (!Number.isInteger(page) || page < 0 || page > 10000 || !Number.isInteger(size) || size < 1 || size > 500
+    || !validInstant(query.from) || !validInstant(query.to) || fromTime >= toTime || toTime > Date.now()
+    || toTime - fromTime > 31 * 24 * 60 * 60 * 1000 || !operatingModes.has(query.operatingMode)
+    || (query.channelId !== undefined && !isUuid(query.channelId)) || (query.shelfId !== undefined && !isUuid(query.shelfId))) {
+    throw new Error("Invalid refrigeration history request.");
+  }
+  const params = new URLSearchParams({ from: query.from, to: query.to, operatingMode: query.operatingMode,
+    page: String(page), size: String(size) });
+  if (query.channelId) params.set("channelId", query.channelId);
+  if (query.shelfId) params.set("shelfId", query.shelfId);
+  const response = parsePage(await api<unknown>(`${path}?${params}`, options(signal)), page, size);
+  const items = response.items.map((item) => parseRefrigerationMeasurement(item, tenantId, siteId, query.operatingMode));
+  return { items, page, size, hasNext: response.hasNext } satisfies RefrigerationHistoryPage;
+}
+
+export function loadSensorMeasurementHistory(
+  tenantId: string, siteId: string, sensorId: string, query: Omit<HistoryQuery, "shelfId">, signal: AbortSignal,
+) {
+  return loadHistoryPage(`${sensorPath(tenantId, siteId, sensorId)}/measurements`, tenantId, siteId, query, signal);
+}
+
+export function loadEquipmentMeasurementHistory(
+  tenantId: string, siteId: string, equipmentId: string, query: Omit<HistoryQuery, "channelId">, signal: AbortSignal,
+) {
+  return loadHistoryPage(`${equipmentPath(tenantId, siteId, equipmentId)}/measurements`, tenantId, siteId, query, signal);
+}
+
+export async function loadDemoSensorAssignments(
+  tenantId: string, siteId: string, edgeId: string, signal: AbortSignal,
+) {
+  const response = await api<unknown>(`${refrigerationPath(tenantId, siteId)}/edge-controllers/${encodeURIComponent(edgeId)}/demo-sensors`, options(signal));
+  if (!Array.isArray(response) || !response.every(isUuid)
+    || new Set(response.map((id) => id.toLowerCase())).size !== response.length
+    || response.some((id, index) => index > 0 && response[index - 1].localeCompare(id) > 0)) {
+    throw new RefrigerationEdgeError("unconfirmed");
+  }
+  return response as string[];
+}
+
+export async function setDemoSensorAssignment(
+  tenantId: string, siteId: string, edge: RefrigerationEdge, sensorId: string, assigned: boolean, signal: AbortSignal,
+) {
+  if (edge.operatingMode !== "DEMO" || !isUuid(sensorId)) throw new RefrigerationEdgeError("invalid");
+  const base = `${refrigerationPath(tenantId, siteId)}/edge-controllers/${encodeURIComponent(edge.edgeId)}/demo-sensors`;
+  let response: unknown;
+  try {
+    response = await api<unknown>(assigned ? base : `${base}/${encodeURIComponent(sensorId)}`, {
+      ...options(signal), method: assigned ? "POST" : "DELETE",
+      ...(assigned ? { body: JSON.stringify({ sensorId }) } : {}),
+    });
+  } catch (error) {
+    signal.throwIfAborted();
+    throw safeEdgeError(error);
+  }
+  const saved = parseRefrigerationEdge(response, tenantId, siteId);
+  if (!sameId(saved.edgeId, edge.edgeId) || saved.operatingMode !== "DEMO") throw new RefrigerationEdgeError("unconfirmed");
 }

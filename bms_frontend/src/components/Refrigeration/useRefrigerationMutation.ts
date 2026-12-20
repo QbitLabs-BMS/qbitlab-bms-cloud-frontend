@@ -141,6 +141,7 @@ export function useRefrigerationMutation(
       }
       return;
     }
+    window.dispatchEvent(new Event("qbitlabs:refrigeration-refresh"));
     if (previous.uncertain) {
       setState(scope, { ...previous, phase: "review" });
       return;

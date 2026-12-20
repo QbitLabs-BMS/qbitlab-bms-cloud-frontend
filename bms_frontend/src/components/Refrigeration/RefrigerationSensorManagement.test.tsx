@@ -14,6 +14,7 @@ const { request, session, sessionListeners } = vi.hoisted(() => {
   return { request: vi.fn(), session, sessionListeners: new Set<() => void>() };
 });
 vi.mock("@/api/http", () => ({ api: request }));
+vi.mock("./RefrigerationMonitoring", () => ({ RefrigerationMonitoring: () => <div>Monitoring fixture</div> }));
 vi.mock("@/keycloak", () => ({
   keycloak: session,
   onSessionLoss: (listener: () => void) => {
@@ -49,6 +50,7 @@ const shelfPath = `${equipmentPath}/${equipmentId}/shelves`;
 const sensor: WirelessSensor = {
   tenantId, siteId, sensorId, displayName: "Cold sensor", manufacturer: null, model: null,
   protocol: "LORAWAN", identityNamespace: "LORAWAN", physicalDeviceId: "ABCDEF0123456789", lifecycleStatus: "ACTIVE",
+  operatingMode: "PRODUCTION",
 };
 const temperature: SensorChannel = {
   sensorId, channelId: temperatureId, channelKey: "temp", capabilityCode: "TEMPERATURE", kind: "MEASUREMENT", valueType: "NUMERIC", unit: "°C",
@@ -59,7 +61,7 @@ const door: SensorChannel = {
 const battery: SensorChannel = {
   sensorId, channelId: batteryId, channelKey: "battery", capabilityCode: "BATTERY_LEVEL", kind: "DEVICE_DIAGNOSTIC", valueType: "NUMERIC", unit: "%",
 };
-const freezer: RefrigerationEquipment = { tenantId, siteId, equipmentId, displayName: "Freezer", lifecycleStatus: "ACTIVE", category: "FREEZER" };
+const freezer: RefrigerationEquipment = { tenantId, siteId, equipmentId, displayName: "Freezer", lifecycleStatus: "ACTIVE", category: "FREEZER", operatingMode: "PRODUCTION" };
 const shelf: RefrigerationShelf = { equipmentId, shelfId, displayName: "Top shelf", lifecycleStatus: "ACTIVE" };
 const mapping: SensorMapping = {
   mappingId, tenantId, siteId, sensorId, channelId: temperatureId, equipmentId, shelfId,
@@ -142,6 +144,10 @@ async function openSensors() {
   fireEvent.click(await screen.findByRole("button", { name: "Wireless sensors" }));
   await screen.findByRole("heading", { name: "Wireless sensor inventory" });
 }
+async function openEquipment() {
+  fireEvent.click(await screen.findByRole("button", { name: "Equipment" }));
+  await screen.findByRole("region", { name: "Equipment summary" });
+}
 async function openSensor() {
   await openSensors();
   fireEvent.click(await screen.findByRole("button", { name: "View Cold sensor" }));
@@ -184,7 +190,7 @@ it.each(["LORAWAN", "MQTT"] as const)("registers a %s sensor with derived channe
   };
   overrides.set(`POST ${sensorsPath}`, () => { sensors = [created]; return created; });
   render(view());
-  await screen.findByRole("region", { name: "Equipment summary" });
+  await openEquipment();
   expect(request.mock.calls.some(([path]) => path.includes("/sensors"))).toBe(false);
   await openSensors();
   await screen.findByRole("button", { name: "View Cold sensor" });
@@ -410,6 +416,7 @@ it("preserves a previously saved equipment guard across a sensor inventory load"
   const key = `refrigeration:mutation:${JSON.stringify([session.subject, tenantId, siteId])}`;
   sessionStorage.setItem(key, JSON.stringify({ registration: true, uncertain: true }));
   render(view());
+  await openEquipment();
   expect(await screen.findByRole("button", { name: "Refresh affected records" })).toBeEnabled();
   await openSensors();
   expect(await screen.findByRole("button", { name: "Register sensor" })).toBeDisabled();

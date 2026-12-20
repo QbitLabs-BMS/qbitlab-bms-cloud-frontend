@@ -11,6 +11,7 @@ import {
   refrigerationError,
   refrigerationErrorMessage,
   type RefrigerationEquipment,
+  type RefrigerationOperatingMode,
   type RefrigerationShelf,
 } from "@/api/refrigeration";
 import { keycloak, onSessionLoss } from "@/keycloak";
@@ -30,6 +31,7 @@ import {
 } from "./RefrigerationManagement";
 import { RefrigerationSensorManagement } from "./RefrigerationSensorManagement";
 import { RefrigerationEdgeControllers } from "./RefrigerationEdgeControllers";
+import { RefrigerationMonitoring } from "./RefrigerationMonitoring";
 import { useRefrigerationMutation } from "./useRefrigerationMutation";
 
 export default function RefrigerationSitePage() {
@@ -49,7 +51,8 @@ function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteI
   const navigate = useNavigate();
   const [site, setSite] = useState<SiteDto>();
   const [failed, setFailed] = useState(false);
-  const [view, setView] = useState<"equipment" | "sensors" | "edges">("equipment");
+  const [view, setView] = useState<"monitoring" | "equipment" | "sensors" | "edges">("monitoring");
+  const [operatingMode, setOperatingMode] = useState<RefrigerationOperatingMode>("PRODUCTION");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -90,6 +93,8 @@ function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteI
             <p className="mt-2 text-slate-300">{site.siteName}</p>
           </BmsCard>
           <div role="group" aria-label="Refrigeration views" className="flex flex-wrap gap-2">
+            <BmsButton type="button" variant={view === "monitoring" ? "primary" : "secondary"}
+              aria-pressed={view === "monitoring"} onClick={() => setView("monitoring")}>Monitoring</BmsButton>
             <BmsButton type="button" variant={view === "equipment" ? "primary" : "secondary"}
               aria-pressed={view === "equipment"} onClick={() => setView("equipment")}>Equipment</BmsButton>
             <BmsButton type="button" variant={view === "sensors" ? "primary" : "secondary"}
@@ -97,9 +102,20 @@ function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteI
             <BmsButton type="button" variant={view === "edges" ? "primary" : "secondary"}
               aria-pressed={view === "edges"} onClick={() => setView("edges")}>Edge Controllers</BmsButton>
           </div>
-          {view === "equipment" ? <RefrigerationInventory tenantId={tenantId} siteId={site.siteId} />
-            : view === "sensors" ? <RefrigerationSensorManagement tenantId={tenantId} siteId={site.siteId} />
-              : <RefrigerationEdgeControllers tenantId={tenantId} siteId={site.siteId} />}
+          <BmsCard variant="section" className={operatingMode === "DEMO" ? "border-amber-400/40 bg-amber-500/10 p-4" : "p-4"}>
+            <fieldset className="flex flex-wrap items-center gap-3">
+              <legend className="sr-only">Operating mode</legend>
+              <span className="font-semibold text-white">Operating mode</span>
+              {(["PRODUCTION", "DEMO"] as const).map((mode) => <BmsButton key={mode} type="button" size="sm"
+                variant={operatingMode === mode ? "primary" : "secondary"} aria-pressed={operatingMode === mode}
+                onClick={() => setOperatingMode(mode)}>{mode}</BmsButton>)}
+              {operatingMode === "DEMO" && <BmsBadge variant="warning">DEMO data only</BmsBadge>}
+            </fieldset>
+          </BmsCard>
+          {view === "monitoring" ? <RefrigerationMonitoring tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode} />
+            : view === "equipment" ? <RefrigerationInventory key={operatingMode} tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode} />
+              : view === "sensors" ? <RefrigerationSensorManagement key={operatingMode} tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode} />
+                : <RefrigerationEdgeControllers key={operatingMode} tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode} />}
         </>
       ) : (
         <BmsCard variant="section" className="p-6 text-slate-300">
@@ -163,7 +179,7 @@ type Selection = { equipmentId: string } & (
   | { status: "loaded"; equipment: RefrigerationEquipment; shelves: RefrigerationShelf[] }
 );
 
-function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId: string }) {
+function RefrigerationInventory({ tenantId, siteId, operatingMode }: { tenantId: string; siteId: string; operatingMode: RefrigerationOperatingMode }) {
   const subject = keycloak.subject;
   const [inventory, setInventory] = useState<InventoryState>({ status: "loading" });
   const [loadingInventory, setLoadingInventory] = useState(true);
@@ -175,6 +191,7 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
   const selectionHeading = useRef<HTMLHeadingElement>(null);
   const selectedId = selection?.equipmentId;
   const manage = canManageRefrigeration();
+  const canCreateEquipment = manage && (operatingMode === "PRODUCTION" || keycloak.hasRealmRole("ROOT_ADMIN"));
 
   useLayoutEffect(() => {
     const cancel = () => {
@@ -200,7 +217,8 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
     const current = () => !signal.aborted && keycloak.authenticated && subject === keycloak.subject;
     setLoadingInventory(true);
     try {
-      const equipment = await loadRefrigerationEquipment(tenantId, siteId, signal, includeHistory);
+      const equipment = (await loadRefrigerationEquipment(tenantId, siteId, signal, includeHistory))
+        .filter((row) => row.operatingMode === operatingMode);
       if (!current()) return false;
       setInventory({ status: "loaded", equipment });
       setShowHistory(includeHistory);
@@ -214,7 +232,7 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
     } finally {
       if (current()) setLoadingInventory(false);
     }
-  }, [siteId, subject, tenantId]);
+  }, [operatingMode, siteId, subject, tenantId]);
 
   useEffect(() => {
     // Reconciliation can start before this mount effect runs.
@@ -236,6 +254,7 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
         loadRefrigerationShelves(tenantId, siteId, equipmentId, signal),
         parentConflict ? loadEquipmentSensorMappings(tenantId, siteId, equipmentId, signal, shelfId).catch(() => undefined) : undefined,
       ]);
+      if (equipment.operatingMode !== operatingMode) throw new Error("Equipment operating mode changed.");
       if (!current()) return false;
       setSelection({ status: "loaded", equipmentId, equipment, shelves });
       if (!parentConflict) return true;
@@ -299,7 +318,7 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
                 {showHistory ? "Hide decommissioned equipment" : "Show decommissioned equipment"}
               </BmsButton>
             )}
-            {manage && inventory.status === "loaded" && (
+            {canCreateEquipment && inventory.status === "loaded" && (
               <BmsButton type="button" disabled={blocked} onClick={() => setDialog({ kind: "registerEquipment" })}>
                 Register equipment
               </BmsButton>
@@ -348,6 +367,7 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
                   <tr>
                     <th scope="col">Equipment</th>
                     <th scope="col">Category</th>
+                    <th scope="col">Mode</th>
                     <th scope="col">Lifecycle status</th>
                     <th scope="col">Details</th>
                   </tr>
@@ -357,6 +377,7 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
                     <tr key={item.equipmentId}>
                       <td className="font-medium [overflow-wrap:anywhere]">{item.displayName}</td>
                       <td>{categoryLabels[item.category]}</td>
+                      <td><BmsBadge>{item.operatingMode}</BmsBadge></td>
                       <td><BmsBadge>{lifecycleLabels[item.lifecycleStatus]}</BmsBadge></td>
                       <td>
                         <BmsButton type="button" size="sm" variant="secondary" disabled={Boolean(mutation.state)}
@@ -388,7 +409,7 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
             </div>
           )}
           {selection.status === "loaded" && (
-            <RefrigerationManagement key={selection.equipmentId} equipment={selection.equipment} shelves={selection.shelves}
+              <RefrigerationManagement key={selection.equipmentId} equipment={selection.equipment} shelves={selection.shelves}
               canManage={manage && !blocked} forceHistory={reviewing && mutation.state?.registration === true && Boolean(mutation.state.equipmentId)}
               openDialog={setDialog} />
           )}
@@ -403,6 +424,7 @@ function RefrigerationInventory({ tenantId, siteId }: { tenantId: string; siteId
         </BmsCard>
       )}
       {dialog && <RefrigerationManagementDialog dialog={dialog} blocked={blocked || !manage}
+        operatingMode={operatingMode} allowDemo={keycloak.hasRealmRole("ROOT_ADMIN")}
         onClose={() => setDialog(undefined)} submit={mutation.submit} />}
     </>
   );

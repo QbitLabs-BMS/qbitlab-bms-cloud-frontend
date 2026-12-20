@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import {
   canManageRefrigerationEdge,
+  loadDemoSensorAssignments,
   loadRefrigerationEdges,
+  loadWirelessSensors,
   RefrigerationEdgeError,
+  setDemoSensorAssignment,
   submitRefrigerationEdgeMutation,
 } from "@/api/refrigeration";
 import type {
@@ -11,13 +14,16 @@ import type {
   RefrigerationEdge,
   RefrigerationEdgeCredential,
   RefrigerationEdgeMutation,
+  RefrigerationOperatingMode,
+  WirelessSensor,
 } from "@/api/refrigeration";
-import { BmsBadge, BmsButton, BmsCard, BmsFormModal, BmsFormModalFooter, BmsInput } from "@/components/UI";
+import { BmsBadge, BmsButton, BmsCard, BmsFormModal, BmsFormModalFooter, BmsInput, BmsSelect } from "@/components/UI";
+import { REFRIGERATION_REFRESH_EVENT } from "@/hooks/useSiteRefrigerationTelemetry";
 import { BmsManageMenu } from "@/components/UI/BmsManageMenu";
 import { keycloak, onSessionLoss } from "@/keycloak";
 import { lifecycleLabels } from "./RefrigerationManagement";
 
-type SiteScope = { tenantId: string; siteId: string };
+type SiteScope = { tenantId: string; siteId: string; operatingMode: RefrigerationOperatingMode };
 type Inventory = { status: "loading" | "disabled" | "denied" | "failed" }
   | { status: "loaded"; edges: RefrigerationEdge[]; authorization: number };
 type Dialog = { kind: "register" }
@@ -80,14 +86,14 @@ function currentRoles() {
   return { root, register: root || keycloak.hasRealmRole("BMS_ADMIN") || keycloak.hasRealmRole("ADMIN") };
 }
 
-export function RefrigerationEdgeControllers({ tenantId, siteId }: SiteScope) {
+export function RefrigerationEdgeControllers({ tenantId, siteId, operatingMode }: SiteScope) {
   const subject = keycloak.subject;
   if (!keycloak.authenticated || !subject) return <p role="alert">Sign in to view Edge Controllers.</p>;
   return <EdgeInventory key={JSON.stringify([subject, tenantId, siteId])}
-    subject={subject} tenantId={tenantId} siteId={siteId} />;
+    subject={subject} tenantId={tenantId} siteId={siteId} operatingMode={operatingMode} />;
 }
 
-function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: string }) {
+function EdgeInventory({ subject, tenantId, siteId, operatingMode }: SiteScope & { subject: string }) {
   const scope = `refrigeration:edge-write:${JSON.stringify([subject, tenantId.toLowerCase(), siteId.toLowerCase()])}`;
   const [inventory, setInventory] = useState<Inventory>({ status: "loading" });
   const [recovery, setRecovery] = useState<"refresh" | "review" | undefined>(
@@ -115,7 +121,7 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
     setInventory({ status: "loading" });
     if (hasInterruptedWrite(scope)) setRecovery("refresh");
     try {
-      const edges = await loadRefrigerationEdges(tenantId, siteId, signal);
+      const edges = (await loadRefrigerationEdges(tenantId, siteId, signal)).filter((edge) => edge.operatingMode === operatingMode);
       if (!isCurrent(signal) || permission !== authorization.current) return;
       setInventory({ status: "loaded", edges, authorization: permission });
       if (hasInterruptedWrite(scope)) setRecovery("review");
@@ -134,7 +140,7 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
         if (permission !== authorization.current) await refresh();
       }
     }
-  }, [isCurrent, scope, siteId, tenantId]);
+  }, [isCurrent, operatingMode, scope, siteId, tenantId]);
 
   useLayoutEffect(() => {
     const controller = new AbortController();
@@ -179,7 +185,8 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
     if (!signal || !isCurrent(signal) || writing.current || reading.current || writeDenied
       || hasInterruptedWrite(scope) || inventory.status !== "loaded"
       || inventory.authorization !== authorization.current
-      || (mutation.kind === "register" && !currentRoles().register)) return;
+      || (mutation.kind === "register" && (!currentRoles().register || (mutation.operatingMode ?? "PRODUCTION") !== operatingMode
+        || (operatingMode === "DEMO" && !currentRoles().root)))) return;
     if (mutation.kind !== "register") {
       const targetId = mutation.edge.edgeId;
       const target = inventory.edges.find((edge) => edge.edgeId === targetId);
@@ -241,7 +248,7 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
         <div className="flex flex-wrap gap-2">
           <BmsButton type="button" variant="secondary" disabled={inventory.status === "loading" || saving || Boolean(dialog)}
             onClick={() => { if (!writing.current) void refresh(); }}>Refresh inventory</BmsButton>
-          {roles.register && <BmsButton type="button" disabled={!canWrite}
+          {roles.register && (operatingMode === "PRODUCTION" || roles.root) && <BmsButton type="button" disabled={!canWrite}
             onClick={() => setDialog({ kind: "register" })}>Register controller</BmsButton>}
         </div>
       </div>
@@ -266,17 +273,18 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
           <div className="overflow-x-auto" role="region" tabIndex={0} aria-label="Edge Controllers table">
             <table className="bms-table">
               <thead><tr>
-                <th scope="col">Controller</th><th scope="col">Lifecycle status</th><th scope="col">Credential state</th>
+                <th scope="col">Controller</th><th scope="col">Mode</th><th scope="col">Lifecycle status</th><th scope="col">Credential state</th>
                 <th scope="col">Reported software version</th><th scope="col">Last reported heartbeat</th>
                 <th scope="col">Actions</th>
               </tr></thead>
               <tbody>{inventory.edges.map((edge) => {
                 const actions = edgeActions.filter((action) => canManageRefrigerationEdge(edge, action));
                 return (
-                  <tr key={edge.edgeId}>
+                  <Fragment key={edge.edgeId}><tr>
                     <th scope="row" className="[overflow-wrap:anywhere]">{edge.displayName}
                       <span className="block font-normal text-slate-300">{edge.edgeKey}</span>
                     </th>
+                    <td><BmsBadge variant={edge.operatingMode === "DEMO" ? "warning" : "neutral"}>{edge.operatingMode}</BmsBadge></td>
                     <td><BmsBadge variant={lifecycleBadges[edge.lifecycleStatus]}>{lifecycleLabels[edge.lifecycleStatus]}</BmsBadge></td>
                     <td><BmsBadge variant={credentialBadges[edge.credentialState]}>{credentialLabels[edge.credentialState]}</BmsBadge></td>
                     <td>{edge.softwareVersion?.trim() || "Not reported"}</td>
@@ -290,6 +298,10 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
                       onClick: () => setDialog(action === "edit" ? { kind: "edit", edge } : { kind: "confirm", action, edge }),
                     }))} /> : "None"}</td>
                   </tr>
+                  {edge.operatingMode === "DEMO" && <tr><td colSpan={7}>
+                    <DemoAssignments tenantId={tenantId} siteId={siteId} edge={edge} root={roles.root} />
+                  </td></tr>}
+                  </Fragment>
                 );
               })}</tbody>
             </table>
@@ -298,7 +310,8 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
       ))}
       {dialog?.kind === "register" && roles.register && <DisplayNameDialog onClose={() => setDialog(undefined)}
         title="Register Edge Controller" submitLabel="Register"
-        onSubmit={(displayName) => void submit({ kind: "register", displayName })} />}
+        onSubmit={(displayName) => void submit({ kind: "register", displayName,
+          ...(operatingMode === "DEMO" ? { operatingMode } : {}) })} />}
       {dialog?.kind === "edit" && <DisplayNameDialog onClose={() => setDialog(undefined)}
         title="Edit Edge Controller" submitLabel="Save" initialName={dialog.edge.displayName}
         onSubmit={(displayName) => void submit({ kind: "edit", edge: dialog.edge, displayName })} />}
@@ -318,6 +331,78 @@ function EdgeInventory({ subject, tenantId, siteId }: SiteScope & { subject: str
         onClose={() => setDialog(undefined)} />}
     </BmsCard>
   );
+}
+
+function DemoAssignments({ tenantId, siteId, edge, root }: {
+  tenantId: string; siteId: string; edge: RefrigerationEdge; root: boolean;
+}) {
+  const subject = keycloak.subject;
+  const [assignments, setAssignments] = useState<string[]>();
+  const [sensors, setSensors] = useState<WirelessSensor[]>([]);
+  const [selected, setSelected] = useState("");
+  const [error, setError] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const refresh = useCallback(async (signal: AbortSignal) => {
+    setError(false);
+    try {
+      const [ids, rows] = await Promise.all([
+        loadDemoSensorAssignments(tenantId, siteId, edge.edgeId, signal),
+        loadWirelessSensors(tenantId, siteId, signal),
+      ]);
+      if (signal.aborted || keycloak.subject !== subject) return;
+      setAssignments(ids);
+      setSensors(rows.filter((sensor) => sensor.operatingMode === "DEMO" && sensor.lifecycleStatus === "ACTIVE"));
+    } catch {
+      if (!signal.aborted && keycloak.subject === subject) setError(true);
+    }
+  }, [edge.edgeId, siteId, subject, tenantId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const unsubscribe = onSessionLoss(() => controller.abort());
+    void refresh(controller.signal);
+    return () => { unsubscribe(); controller.abort(); };
+  }, [refresh]);
+
+  async function change(sensorId: string, assigned: boolean) {
+    if (!root || saving) return;
+    const controller = new AbortController();
+    setSaving(true);
+    setError(false);
+    try {
+      await setDemoSensorAssignment(tenantId, siteId, edge, sensorId, assigned, controller.signal);
+      await refresh(controller.signal);
+      window.dispatchEvent(new Event(REFRIGERATION_REFRESH_EVENT));
+      setSelected("");
+    } catch { setError(true); }
+    finally { setSaving(false); }
+  }
+
+  const names = new Map(sensors.map((sensor) => [sensor.sensorId.toLowerCase(), sensor.displayName]));
+  const available = sensors.filter((sensor) => !assignments?.some((id) => lowerEqual(id, sensor.sensorId)));
+  return <div className="space-y-2 rounded-lg border border-amber-400/20 bg-amber-500/5 p-3">
+    <h3 className="font-semibold">DEMO sensor assignments</h3>
+    {assignments === undefined && !error && <p role="status">Loading assignments…</p>}
+    {error && <p role="alert" className="text-rose-300">Could not confirm DEMO sensor assignments.</p>}
+    {assignments && (assignments.length ? <ul className="space-y-1">{assignments.map((id) => <li key={id} className="flex flex-wrap items-center gap-2">
+      <span className="[overflow-wrap:anywhere]">{names.get(id.toLowerCase()) ?? id}</span>
+      {root && <BmsButton type="button" size="sm" variant="ghost" disabled={saving}
+        onClick={() => void change(id, false)}>Remove assignment</BmsButton>}
+    </li>)}</ul> : <p>No DEMO sensors assigned.</p>)}
+    {root && assignments && <div className="flex flex-wrap items-end gap-2">
+      <BmsSelect label="Assign DEMO sensor" value={selected} onChange={(event) => setSelected(event.target.value)}>
+        <option value="">Select sensor</option>
+        {available.map((sensor) => <option key={sensor.sensorId} value={sensor.sensorId}>{sensor.displayName}</option>)}
+      </BmsSelect>
+      <BmsButton type="button" size="sm" disabled={!selected || saving || edge.lifecycleStatus !== "ACTIVE"}
+        onClick={() => void change(selected, true)}>Assign sensor</BmsButton>
+    </div>}
+  </div>;
+}
+
+function lowerEqual(left: string, right: string) {
+  return left.toLowerCase() === right.toLowerCase();
 }
 
 function EdgeDialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {

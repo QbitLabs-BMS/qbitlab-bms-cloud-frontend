@@ -16,6 +16,7 @@ const { request, session, listeners } = vi.hoisted(() => {
   return { request: vi.fn(), session, listeners: new Set<() => void>() };
 });
 vi.mock("@/api/http", () => ({ api: request }));
+vi.mock("./RefrigerationMonitoring", () => ({ RefrigerationMonitoring: () => <div>Monitoring fixture</div> }));
 vi.mock("@/keycloak", () => ({
   keycloak: session,
   onSessionLoss: (listener: () => void) => {
@@ -34,6 +35,7 @@ const stamp = "2026-12-14T01:02:03.123456Z";
 const edge: RefrigerationEdge = {
   edgeId, tenantId, siteId, edgeKey: "fixture-key", displayName: "Cold room",
   lifecycleStatus: "ACTIVE", credentialState: "UNISSUED",
+  operatingMode: "PRODUCTION",
   permittedActions: ["UPDATE_DISPLAY_NAME", "INACTIVATE", "DECOMMISSION", "ISSUE_CREDENTIAL", "DELETE"],
   createdAt: stamp, lastSeenAt: null, softwareVersion: null,
 };
@@ -54,8 +56,8 @@ function failure(status: number, code: string) {
   return { status, body: { code, secret }, message: secret };
 }
 
-function renderView(selectedSite = siteId) {
-  return render(<RefrigerationEdgeControllers tenantId={tenantId} siteId={selectedSite} />);
+function renderView(selectedSite = siteId, operatingMode: "PRODUCTION" | "DEMO" = "PRODUCTION") {
+  return render(<RefrigerationEdgeControllers tenantId={tenantId} siteId={selectedSite} operatingMode={operatingMode} />);
 }
 
 function button(name: string | RegExp) { return screen.getByRole("button", { name }); }
@@ -97,6 +99,8 @@ beforeEach(() => {
   request.mockImplementation(async (path: string, options?: { method?: string }) => {
     if (path === `/api/refrigeration/tenants/${tenantId}/sites`) return [{ siteId, siteName: "Fixture site" }];
     if (path.includes("/equipment?")) return [];
+    if (path.endsWith("/demo-sensors")) return [];
+    if (path.includes("/sensors?includeDecommissioned=false")) return [];
     if (options?.method !== "POST") {
       if (path === base) return rows;
       if (path.includes(otherSite)) return [];
@@ -116,9 +120,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("keeps Equipment as the default and loads controllers only when the Edge Controllers view opens", async () => {
+it("keeps Monitoring as the default and loads controllers only when the Edge Controllers view opens", async () => {
   mountedSitePage();
-  expect(await screen.findByRole("button", { name: "Equipment" })).toHaveAttribute("aria-pressed", "true");
+  expect(await screen.findByRole("button", { name: "Monitoring" })).toHaveAttribute("aria-pressed", "true");
   expect(request.mock.calls.some(([path]) => path === base)).toBe(false);
   fireEvent.click(button("Edge Controllers"));
   expect(await screen.findByText(edge.displayName)).toBeVisible();
@@ -143,6 +147,19 @@ it.each([
   } else {
     expect(screen.queryByRole("button", { name: "Manage Cold room" })).toBeNull();
   }
+});
+
+it("shows DEMO registration and assignment controls only to ROOT_ADMIN", async () => {
+  rows = [{ ...edge, operatingMode: "DEMO" }];
+  const rootView = renderView(siteId, "DEMO");
+  expect(await screen.findByRole("button", { name: "Register controller" })).toBeInTheDocument();
+  expect(await screen.findByRole("combobox", { name: "Assign DEMO sensor" })).toBeInTheDocument();
+  rootView.unmount();
+  session.role = "ADMIN";
+  renderView(siteId, "DEMO");
+  await screen.findByText(edge.displayName);
+  expect(screen.queryByRole("button", { name: "Register controller" })).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "Assign DEMO sensor" })).toBeNull();
 });
 
 it("renders all lifecycle and credential states separately from heartbeat and version", async () => {
@@ -401,7 +418,7 @@ it("reissues a revoked credential through the one-time dialog and clears it when
   }));
   const scoped: RefrigerationEdge = { ...edge, tenantId: otherTenant, displayName: "Other tenant controller" };
   request.mockResolvedValueOnce([scoped]);
-  view.rerender(<RefrigerationEdgeControllers tenantId={otherTenant} siteId={siteId} />);
+  view.rerender(<RefrigerationEdgeControllers tenantId={otherTenant} siteId={siteId} operatingMode="PRODUCTION" />);
   expect(screen.queryByText(secret)).toBeNull();
   expect(await screen.findByText(scoped.displayName)).toBeVisible();
   expect(JSON.stringify(store.mock.calls)).not.toContain(secret);
@@ -460,7 +477,7 @@ it("rejects a mismatched scope and discards inventory from an abandoned site", a
   const view = renderView();
   const oldRead = request.mock.calls[0][1].signal as AbortSignal;
   request.mockResolvedValueOnce(rows);
-  view.rerender(<RefrigerationEdgeControllers tenantId={tenantId} siteId={otherSite} />);
+  view.rerender(<RefrigerationEdgeControllers tenantId={tenantId} siteId={otherSite} operatingMode="PRODUCTION" />);
   expect(oldRead.aborted).toBe(true);
   expect(await screen.findByText(/Failed to refresh Edge Controller inventory/)).toBeVisible();
   await act(async () => late.resolve(rows));
@@ -476,7 +493,7 @@ it("ignores a late deletion response and keeps the new tenant inventory intact",
   chooseAction("Permanently delete");
   fireEvent.click(button("Confirm delete"));
   const writeSignal = request.mock.lastCall?.[1].signal as AbortSignal;
-  view.rerender(<RefrigerationEdgeControllers tenantId={otherTenant} siteId={siteId} />);
+  view.rerender(<RefrigerationEdgeControllers tenantId={otherTenant} siteId={siteId} operatingMode="PRODUCTION" />);
   expect(writeSignal.aborted).toBe(true);
   expect(await screen.findByText(newScope.displayName)).toBeVisible();
   await act(async () => late.resolve());

@@ -22,6 +22,7 @@ vi.mock("@/keycloak", () => ({
   },
 }));
 vi.mock("@/api/http", () => ({ api: request }));
+vi.mock("./RefrigerationMonitoring", () => ({ RefrigerationMonitoring: () => <div>Monitoring fixture</div> }));
 
 const tenants = "/refrigeration/tenants";
 const sites = `${tenants}/tenant-a/sites`;
@@ -98,6 +99,7 @@ it("searches across tenant pages and follows the scoped site route and return li
   fireEvent.click(await screen.findByRole("button", { name: "Open Refrigeration" }));
   expect(await screen.findByRole("heading", { name: "Refrigeration" })).toBeInTheDocument();
   expect(screen.getByText("Main Site")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Equipment" }));
   expect(await screen.findByText("No refrigeration equipment found.")).toBeInTheDocument();
   expect(request.mock.calls.slice(2).map(([path]) => path)).toEqual([
     apiSites("tenant-a"),

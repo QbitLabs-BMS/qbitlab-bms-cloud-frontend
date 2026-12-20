@@ -6,6 +6,7 @@ import {
   sensorCapabilities,
   type RefrigerationEquipment,
   type RefrigerationLifecycleAction,
+  type RefrigerationOperatingMode,
   type RefrigerationShelf,
   type SensorCapability,
   type SensorChannel,
@@ -28,6 +29,8 @@ type DialogProps = {
   blocked: boolean;
   onClose: () => void;
   submit: (mutation: SensorMutation) => void;
+  operatingMode: RefrigerationOperatingMode;
+  allowDemo: boolean;
 };
 
 function SensorModal({ title, submitLabel, disabled, onClose, onSubmit, children }: {
@@ -85,7 +88,7 @@ function SensorModal({ title, submitLabel, disabled, onClose, onSubmit, children
 
 type ChannelDraft = { id: number; key: string; capability: SensorCapability | "" };
 
-function SensorMetadataForm({ dialog, blocked, onClose, submit }: DialogProps & { dialog: MetadataDialog }) {
+function SensorMetadataForm({ dialog, blocked, onClose, submit, operatingMode, allowDemo }: DialogProps & { dialog: MetadataDialog }) {
   const sensor = dialog.kind === "edit" ? dialog.sensor : undefined;
   const [displayName, setDisplayName] = useState(sensor?.displayName ?? "");
   const [manufacturer, setManufacturer] = useState(sensor?.manufacturer ?? "");
@@ -101,7 +104,8 @@ function SensorMetadataForm({ dialog, blocked, onClose, submit }: DialogProps & 
   const validIdentity = sensor || (protocol === "LORAWAN"
     ? /^[0-9a-f]{16}$/i.test(physicalId.trim().replace(/[-:]/g, ""))
     : namespace.trim() && physicalId.trim());
-  const valid = Boolean(displayName.trim() && validIdentity && !duplicateKeys
+  const valid = Boolean((dialog.kind === "edit" || operatingMode === "PRODUCTION" || allowDemo)
+    && displayName.trim() && validIdentity && !duplicateKeys
     && (sensor || drafts.length) && drafts.every((row) => row.key.trim() && row.capability));
 
   function save() {
@@ -118,7 +122,7 @@ function SensorMetadataForm({ dialog, blocked, onClose, submit }: DialogProps & 
         kind: "registerSensor",
         details: {
           ...metadata, protocol, identityNamespace: protocol === "LORAWAN" ? "LORAWAN" : namespace.trim(),
-          physicalDeviceId: physicalId.trim(), channels,
+          physicalDeviceId: physicalId.trim(), channels, ...(operatingMode === "DEMO" ? { operatingMode } : {}),
         },
       });
     }
@@ -221,12 +225,13 @@ function useActiveTargets<T extends { lifecycleStatus: string }>(
 
 type SiteScope = { tenantId: string; siteId: string };
 
-function MappingForm({ dialog, tenantId, siteId, blocked, onClose, submit }:
+function MappingForm({ dialog, tenantId, siteId, blocked, onClose, submit, operatingMode }:
   DialogProps & SiteScope & { dialog: MappingDialog }) {
   const { channel, current } = dialog;
   const [equipmentId, setEquipmentId] = useState("");
   const [shelfId, setShelfId] = useState<string | null>(null);
-  const load = useCallback((signal: AbortSignal) => loadRefrigerationEquipment(tenantId, siteId, signal), [tenantId, siteId]);
+  const load = useCallback(async (signal: AbortSignal) => (await loadRefrigerationEquipment(tenantId, siteId, signal))
+    .filter((row) => row.operatingMode === operatingMode), [operatingMode, tenantId, siteId]);
   const equipment = useActiveTargets<RefrigerationEquipment>(load, "Could not load mapping equipment.");
   const selected = equipment.state.status === "loaded" && equipment.state.rows.some((row) => row.equipmentId === equipmentId);
   const title = current ? "Reassign mapping" : "Map channel";

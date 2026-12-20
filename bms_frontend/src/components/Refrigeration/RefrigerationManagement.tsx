@@ -5,6 +5,7 @@ import type {
   RefrigerationLifecycle,
   RefrigerationLifecycleAction,
   RefrigerationMutation,
+  RefrigerationOperatingMode,
   RefrigerationShelf,
 } from "@/api/refrigeration";
 import { BmsBadge, BmsButton, BmsCard, BmsFormModal, BmsFormModalFooter, BmsInput, BmsSelect } from "@/components/UI";
@@ -42,12 +43,14 @@ type LifecycleDialog = {
 export type ManagementDialog = FormDialog | LifecycleDialog;
 
 export function RefrigerationManagementDialog({
-  dialog, blocked, onClose, submit,
+  dialog, blocked, onClose, submit, operatingMode, allowDemo,
 }: {
   dialog: ManagementDialog;
   blocked: boolean;
   onClose: () => void;
   submit: (mutation: RefrigerationMutation) => boolean;
+  operatingMode: RefrigerationOperatingMode;
+  allowDemo: boolean;
 }) {
   const titleId = useId();
   const dialogBody = useRef<HTMLDivElement>(null);
@@ -63,7 +66,8 @@ export function RefrigerationManagementDialog({
   const registration = dialog.kind === "registerEquipment" || dialog.kind === "registerShelf";
   const title = lifecycle ? `${actionLabels[dialog.action]} ${dialog.kind === "equipmentLifecycle" ? "equipment" : "shelf"}`
     : `${registration ? "Register" : "Edit"} ${equipmentForm ? "equipment" : "shelf"}`;
-  const canSubmit = !blocked && (lifecycle || (name.trim().length > 0 && name.length <= 255 && (!equipmentForm || Boolean(category))));
+  const canSubmit = !blocked && (dialog.kind !== "registerEquipment" || operatingMode === "PRODUCTION" || allowDemo)
+    && (lifecycle || (name.trim().length > 0 && name.length <= 255 && (!equipmentForm || Boolean(category))));
 
   useLayoutEffect(() => {
     const opener = document.activeElement;
@@ -99,7 +103,10 @@ export function RefrigerationManagementDialog({
     let sent = false;
     switch (dialog.kind) {
       case "registerEquipment":
-        if (category) sent = submit({ kind: dialog.kind, details: { ...details, category } });
+        if (category && (operatingMode === "PRODUCTION" || allowDemo)) {
+          sent = submit({ kind: dialog.kind, details: { ...details, category,
+            ...(operatingMode === "DEMO" ? { operatingMode } : {}) } });
+        }
         break;
       case "editEquipment":
         if (category) sent = submit({ kind: dialog.kind, equipmentId: dialog.equipment.equipmentId, details: { ...details, category } });
@@ -221,7 +228,8 @@ export function RefrigerationManagement({
       )}
       <BmsCard variant="section" className="space-y-4 p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-lg font-semibold text-white">Shelves</h3>
+          <div><h3 className="text-lg font-semibold text-white">Shelves</h3>
+            <p className="text-sm text-slate-300">Operating mode: {equipment.operatingMode}</p></div>
           <div className="flex flex-wrap gap-2">
             <BmsButton type="button" size="sm" variant="secondary" disabled={forceHistory}
               onClick={() => setShowHistory(!showHistory)}>

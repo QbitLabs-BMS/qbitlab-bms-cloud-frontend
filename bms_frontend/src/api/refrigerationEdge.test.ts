@@ -17,6 +17,7 @@ const path = `/api/tenants/${tenantId}/sites/${siteId}/refrigeration/edge-contro
 const edge: RefrigerationEdge = {
   edgeId, tenantId, siteId, edgeKey: "fixture-key", displayName: "Cold room",
   lifecycleStatus: "ACTIVE", credentialState: "UNISSUED",
+  operatingMode: "PRODUCTION",
   permittedActions: ["UPDATE_DISPLAY_NAME", "INACTIVATE", "DECOMMISSION", "ISSUE_CREDENTIAL", "DELETE"],
   createdAt: "2026-12-14T01:02:03.123456Z", lastSeenAt: null, softwareVersion: null,
 };
