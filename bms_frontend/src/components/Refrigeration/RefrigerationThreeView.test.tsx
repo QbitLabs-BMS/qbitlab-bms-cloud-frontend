@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRoot, extend } from "@react-three/fiber";
 import { BoxGeometry, CylinderGeometry, Group, Mesh, MeshStandardMaterial } from "three";
@@ -13,7 +13,7 @@ vi.mock("@react-three/fiber", async (importOriginal) => {
   const canvas = document.createElement("canvas");
   return {
     ...original,
-    Canvas: () => <div data-testid="three-canvas" />,
+    Canvas: ({ fallback }: { fallback?: ReactNode }) => <div data-testid="three-canvas">{fallback}</div>,
     useThree: (selector: (state: unknown) => unknown) => selector({
       camera: {}, invalidate: vi.fn(), gl: { domElement: canvas },
     }),
@@ -51,6 +51,7 @@ function snapshot(shelves: RefrigerationShelf[] = [firstShelf]): RefrigerationTe
 
 beforeEach(() => {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({ getExtension: () => null } as never));
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -147,4 +148,13 @@ it("reports unavailable WebGL so the monitoring owner can return to Table View",
   render(<RefrigerationThreeView tenantId="tenant" siteId="site" operatingMode="PRODUCTION"
     telemetry={snapshot()} onGraphicsFailure={onFailure} />);
   await waitFor(() => expect(onFailure).toHaveBeenCalledTimes(1));
+  expect(console.error).toHaveBeenCalledWith("[Refrigeration 3D] WebGL2 initialization is unavailable.");
+});
+
+it("does not report failure when supported Canvas mounts its passive fallback content", async () => {
+  const onFailure = vi.fn();
+  render(<RefrigerationThreeView tenantId="tenant" siteId="site" operatingMode="PRODUCTION"
+    telemetry={snapshot()} onGraphicsFailure={onFailure} />);
+  expect(screen.getByText("3D graphics require WebGL2 support.")).toBeInTheDocument();
+  await waitFor(() => expect(onFailure).not.toHaveBeenCalled());
 });

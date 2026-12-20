@@ -18,6 +18,7 @@ type Props = {
 
 type Selection = { equipmentId: string; shelfId?: string };
 type Position = [number, number, number];
+type GraphicsFailure = "initialization" | "scene" | "context";
 
 const categoryLabel = {
   FREEZER: "Freezer",
@@ -222,25 +223,38 @@ function CameraRig({ equipment, positions, selectedEquipmentId, resetToken }: {
     minPolarAngle={0.05} maxPolarAngle={Math.PI / 2 - 0.025} screenSpacePanning />;
 }
 
-function ContextGuard({ onFailure }: { onFailure: () => void }) {
+function ContextGuard({ onFailure }: { onFailure: (reason: GraphicsFailure) => void }) {
   const canvas = useThree((state) => state.gl.domElement);
   useEffect(() => {
-    const lost = (event: Event) => { event.preventDefault(); onFailure(); };
+    const lost = (event: Event) => {
+      event.preventDefault();
+      console.error("[Refrigeration 3D] WebGL context lost.");
+      onFailure("context");
+    };
     canvas.addEventListener("webglcontextlost", lost);
     return () => canvas.removeEventListener("webglcontextlost", lost);
   }, [canvas, onFailure]);
   return null;
 }
 
-class GraphicsBoundary extends Component<{ children: ReactNode; onFailure: () => void }, { failed: boolean }> {
+class GraphicsBoundary extends Component<{
+  children: ReactNode;
+  onFailure: (reason: GraphicsFailure) => void;
+}, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
-  componentDidCatch() { this.props.onFailure(); }
+  componentDidCatch(error: unknown) {
+    console.error("[Refrigeration 3D] Scene rendering failed.", error);
+    this.props.onFailure("scene");
+  }
   render() { return this.state.failed ? null : this.props.children; }
 }
 
-function FailureSignal({ onFailure }: { onFailure: () => void }) {
-  useEffect(onFailure, [onFailure]);
+function FailureSignal({ onFailure }: { onFailure: (reason: GraphicsFailure) => void }) {
+  useEffect(() => {
+    console.error("[Refrigeration 3D] WebGL2 initialization is unavailable.");
+    onFailure("initialization");
+  }, [onFailure]);
   return <div className="grid h-full place-content-center text-sm text-slate-300" role="status">Checking 3D graphics…</div>;
 }
 
@@ -251,7 +265,8 @@ export function hasRefrigerationWebGLSupport() {
     if (!context) return false;
     context.getExtension("WEBGL_lose_context")?.loseContext();
     return true;
-  } catch {
+  } catch (error) {
+    console.error("[Refrigeration 3D] WebGL2 capability check failed.", error);
     return false;
   }
 }
@@ -290,7 +305,7 @@ export function RefrigerationThreeView({ tenantId, siteId, operatingMode, teleme
     return () => window.removeEventListener("keydown", close);
   }, [expanded]);
 
-  const fail = useCallback(() => onGraphicsFailure(), [onGraphicsFailure]);
+  const fail = useCallback((_reason: GraphicsFailure) => onGraphicsFailure(), [onGraphicsFailure]);
 
   async function toggleFullscreen() {
     if (expanded) { setExpanded(false); return; }
@@ -333,7 +348,7 @@ export function RefrigerationThreeView({ tenantId, siteId, operatingMode, teleme
         aria-label="Interactive 3D refrigeration equipment">
         {!graphicsAvailable ? <FailureSignal onFailure={fail} /> : <GraphicsBoundary onFailure={fail}>
           <Canvas shadows dpr={[1, 1.5]} frameloop="demand" camera={{ fov: 42, position: [7, 5, 8] }}
-            fallback={<FailureSignal onFailure={fail} />} onPointerMissed={() => setSelection(undefined)}>
+            fallback={<span>3D graphics require WebGL2 support.</span>} onPointerMissed={() => setSelection(undefined)}>
             <color attach="background" args={["#07111d"]} />
             <fog attach="fog" args={["#07111d", 14, 38]} />
             <ambientLight intensity={0.65} color="#c7dcf2" />
