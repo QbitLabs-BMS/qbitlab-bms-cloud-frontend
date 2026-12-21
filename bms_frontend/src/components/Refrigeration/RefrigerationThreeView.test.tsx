@@ -29,7 +29,9 @@ vi.mock("@react-three/fiber", async (importOriginal) => {
 vi.mock("@react-three/drei", async () => {
   const { forwardRef } = await import("react");
   return {
-    Html: function MockHtml() { return null; },
+    Html: function MockHtml({ distanceFactor, position }: { distanceFactor?: number; position?: [number, number, number] }) {
+      return <group name="floating-label" position={position} userData={{ distanceFactor }} />;
+    },
     OrbitControls: forwardRef(function MockOrbitControls() { return null; }),
   };
 });
@@ -139,6 +141,34 @@ it("lays out every eligible storage identity deterministically with kinds, posit
   expect(new Set(first.map((row) => row.kind))).toEqual(new Set(["SHELF", "BASKET", "COMPARTMENT", "RACK"]));
   expect(first.find((row) => row.shelf.shelfId === "rack-a")).toMatchObject({ rackGroup: "A", label: "1" });
   expect(first.every((row) => row.size.every((value) => Number.isFinite(value) && value > 0))).toBe(true);
+  const chest = resolveStorageLayout(equipmentRows[0], shelves);
+  expect(chest).toHaveLength(5);
+  expect(new Set(chest.map((row) => row.position[1])).size).toBe(1);
+  expect(chest.every((row) => !row.fullWidthShelf)).toBe(true);
+});
+
+it("renders dynamic ungrouped upright shelves as full-width vertical tiers while preserving special storage", () => {
+  const upright: RefrigerationEquipment = {
+    ...equipmentRows[1], physicalConfiguration: {
+      physicalModel: "UPRIGHT_CABINET", doorType: "GLASS", doorCount: 1, widthMm: 900, heightMm: 2000, depthMm: 800,
+    },
+  };
+  const shelves: RefrigerationShelf[] = Array.from({ length: 5 }, (_, index) => ({
+    ...firstShelf, shelfId: `shelf-${index}`, displayName: `Shelf ${index}`,
+    storageConfiguration: index === 1 ? undefined : { storageKind: "SHELF", storagePosition: `${index + 1}` },
+  }));
+  const tiers = resolveStorageLayout(upright, shelves);
+  expect(tiers).toHaveLength(5);
+  expect(tiers.every((row) => row.fullWidthShelf)).toBe(true);
+  expect(tiers.every((row) => row.position[0] === 0 && row.size[0] === 0.9 * 0.82 && row.size[2] === 0.8 * 0.72)).toBe(true);
+  expect(tiers.every((row) => row.size[1] >= 0.012 && row.size[1] <= 0.04)).toBe(true);
+  expect(new Set(tiers.map((row) => row.position[1])).size).toBe(5);
+
+  const mixed = resolveStorageLayout(upright, [...shelves, {
+    ...firstShelf, shelfId: "basket-special", storageConfiguration: { storageKind: "BASKET", storagePosition: "B1" },
+  }]);
+  expect(mixed.find((row) => row.shelf.shelfId === "basket-special")?.size[0]).toBeLessThan(0.9 * 0.82);
+  expect(mixed.filter((row) => row.kind === "SHELF").every((row) => row.size[0] === 0.9 * 0.82)).toBe(true);
 });
 
 it("spaces equipment from resolved extreme footprints without overlap", () => {
@@ -176,7 +206,7 @@ it("uses stable storage IDs while records change without remounting retained geo
   });
   try {
     await renderShelves([firstShelf], "exterior");
-    expect(rendered.getState().scene.getObjectByName("shelf:shelf-one")).toBeUndefined();
+    expect(rendered.getState().scene.getObjectByName("shelf:shelf-one")).toBeDefined();
     await renderShelves([firstShelf]);
     const firstObject = rendered.getState().scene.getObjectByName("shelf:shelf-one");
     expect(firstObject?.userData.stableKey).toBe("shelf-one");
@@ -193,6 +223,43 @@ it("uses stable storage IDs while records change without remounting retained geo
     await renderShelves([secondShelf]);
     expect(rendered.getState().scene.getObjectByName("shelf:shelf-one")).toBeUndefined();
     expect(rendered.getState().scene.getObjectByName("shelf:shelf-two")).toBeDefined();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("shows compact unlabeled storage behind exterior glass, hides it behind solid doors, and outlines the selected slab", async () => {
+  extend({ BoxGeometry, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial });
+  const canvas = document.createElement("canvas");
+  const root = createRoot(canvas);
+  await root.configure({
+    gl: { render: vi.fn(), setSize: vi.fn(), setPixelRatio: vi.fn() } as never,
+    frameloop: "never", size: { width: 600, height: 400, top: 0, left: 0 },
+  });
+  let rendered!: ReturnType<typeof root.render>;
+  const renderModel = async (doorType: "GLASS" | "SOLID", mode: "exterior" | "cutaway", selected = false) => act(async () => {
+    rendered = root.render(<RefrigerationEquipmentModel equipment={{ ...equipmentRows[1], physicalConfiguration: {
+      ...equipmentRows[1].physicalConfiguration, doorType, doorCount: 1, widthMm: 900, heightMm: 2000, depthMm: 800,
+    } }} shelves={[firstShelf, secondShelf]} position={[0, 0, 0]} mode={mode}
+    selection={selected ? { equipmentId: "fridge", shelfId: firstShelf.shelfId } : undefined} onSelect={() => undefined} />);
+  });
+  try {
+    await renderModel("GLASS", "exterior");
+    expect(rendered.getState().scene.getObjectByName("shelf:shelf-one")).toBeDefined();
+    expect(rendered.getState().scene.getObjectsByProperty("name", "floating-label")).toHaveLength(0);
+
+    await renderModel("SOLID", "exterior");
+    expect(rendered.getState().scene.getObjectByName("shelf:shelf-one")).toBeUndefined();
+
+    await renderModel("GLASS", "cutaway", true);
+    const shelf = rendered.getState().scene.getObjectByName("shelf:shelf-one") as Group;
+    const outline = shelf.children.find((node) => node instanceof Mesh
+      && node.material instanceof MeshBasicMaterial && node.material.wireframe) as Mesh;
+    expect(outline).toBeDefined();
+    expect(outline.scale.y).toBeLessThan(outline.scale.x * 0.1);
+    const labels = rendered.getState().scene.getObjectsByProperty("name", "floating-label");
+    expect(labels).toHaveLength(2);
+    expect(labels.every((label) => label.userData.distanceFactor === 2.25)).toBe(true);
   } finally {
     await act(async () => root.unmount());
   }

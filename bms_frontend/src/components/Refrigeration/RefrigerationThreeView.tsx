@@ -20,7 +20,7 @@ export type ResolvedEquipmentGeometry = {
 };
 export type StoragePlacement = {
   shelf: RefrigerationShelf; kind: RefrigerationStorageKind; position: Position; size: Position; label: string;
-  rackGroup?: string; representativeKind: boolean;
+  rackGroup?: string; representativeKind: boolean; fullWidthShelf?: boolean;
 };
 
 const categoryLabel = { FREEZER: "Freezer", REFRIGERATOR: "Refrigerator", COLD_ROOM: "Cold room" } as const;
@@ -75,11 +75,12 @@ export function resolveStorageLayout(equipment: RefrigerationEquipment, shelves:
   const sorted = [...eligibleShelves(shelves)].sort(storageSort);
   const count = sorted.length;
   if (!count) return [];
-  const make = (shelf: RefrigerationShelf, position: Position, size: Position): StoragePlacement => ({
+  const make = (shelf: RefrigerationShelf, position: Position, size: Position, fullWidthShelf = false): StoragePlacement => ({
     shelf, kind: shelf.storageConfiguration?.storageKind ?? "SHELF", position, size,
     label: shelf.storageConfiguration?.storagePosition ?? shelf.displayName,
     rackGroup: shelf.storageConfiguration?.rackGroup ?? undefined,
     representativeKind: shelf.storageConfiguration?.storageKind == null,
+    fullWidthShelf,
   });
   if (geometry.physicalModel === "CHEST") {
     const columns = Math.max(1, Math.ceil(Math.sqrt(count * Math.max(width / Math.max(depth, 0.001), 0.25))));
@@ -126,13 +127,31 @@ export function resolveStorageLayout(equipment: RefrigerationEquipment, shelves:
     });
     return result;
   }
-  const columns = Math.max(1, Math.ceil(Math.sqrt(count * Math.max(width / Math.max(height, 0.001), 0.2))));
-  const rows = Math.ceil(count / columns);
-  const cellWidth = width * 0.76 / columns;
-  const cellHeight = height * 0.78 / rows;
-  return sorted.map((shelf, index) => make(shelf, [
-    -width * 0.38 + cellWidth * (index % columns + 0.5), height * 0.11 + cellHeight * (Math.floor(index / columns) + 0.5), depth * 0.02,
-  ], [cellWidth * 0.88, cellHeight * 0.74, depth * 0.68]));
+  const standardShelves = sorted.filter((shelf) => !shelf.storageConfiguration?.rackGroup
+    && (shelf.storageConfiguration?.storageKind == null || shelf.storageConfiguration.storageKind === "SHELF"));
+  const specialStorage = sorted.filter((shelf) => !standardShelves.includes(shelf));
+  const result: StoragePlacement[] = [];
+  if (standardShelves.length) {
+    const lower = specialStorage.length ? height * 0.43 : height * 0.13;
+    const upper = height * 0.88;
+    const step = (upper - lower) / Math.max(standardShelves.length, 1);
+    const shelfThickness = clamp(Math.min(width, depth) * 0.035, 0.012, 0.04);
+    standardShelves.forEach((shelf, index) => result.push(make(shelf, [0, lower + step * (index + 0.5), depth * 0.01],
+      [width * 0.82, shelfThickness, depth * 0.72], true)));
+  }
+  if (specialStorage.length) {
+    const zoneBottom = height * 0.1;
+    const zoneTop = standardShelves.length ? height * 0.36 : height * 0.89;
+    const zoneHeight = zoneTop - zoneBottom;
+    const columns = Math.max(1, Math.ceil(Math.sqrt(specialStorage.length * Math.max(width / Math.max(zoneHeight, 0.001), 0.2))));
+    const rows = Math.ceil(specialStorage.length / columns);
+    const cellWidth = width * 0.76 / columns;
+    const cellHeight = zoneHeight / rows;
+    specialStorage.forEach((shelf, index) => result.push(make(shelf, [
+      -width * 0.38 + cellWidth * (index % columns + 0.5), zoneBottom + cellHeight * (Math.floor(index / columns) + 0.5), depth * 0.02,
+    ], [cellWidth * 0.88, cellHeight * 0.72, depth * 0.68])));
+  }
+  return result;
 }
 
 export function refrigerationEquipmentPositions(equipmentOrCount: readonly RefrigerationEquipment[] | number): Position[] {
@@ -159,10 +178,10 @@ export function refrigerationEquipmentPositions(equipmentOrCount: readonly Refri
   ]);
 }
 
-function Panel({ position, scale, color = shell, transparent = false, opacity = 1, emissive }: {
-  position: Position; scale: Position; color?: string; transparent?: boolean; opacity?: number; emissive?: string;
+function Panel({ position, scale, color = shell, transparent = false, opacity = 1, emissive, renderOrder = 0 }: {
+  position: Position; scale: Position; color?: string; transparent?: boolean; opacity?: number; emissive?: string; renderOrder?: number;
 }) {
-  return <mesh position={position} scale={scale} castShadow receiveShadow><boxGeometry />
+  return <mesh position={position} scale={scale} castShadow receiveShadow renderOrder={renderOrder}><boxGeometry />
     <meshStandardMaterial color={color} roughness={transparent ? 0.16 : 0.52} metalness={transparent ? 0.08 : 0.28}
       transparent={transparent} opacity={opacity} depthWrite={!transparent} emissive={emissive} emissiveIntensity={emissive ? 0.4 : 0} />
   </mesh>;
@@ -199,7 +218,8 @@ function Doors({ geometry, mode, thickness }: { geometry: ResolvedEquipmentGeome
   return <>{Array.from({ length: geometry.doorCount }, (_, index) => <group key={index}>
     <Panel position={[-width * 0.45 + panelStep * (index + 0.5), height * 0.52,
       depth * 0.5 + thickness * (geometry.doorType === "SLIDING" ? index % 2 + 1 : 1) + (exploded ? depth * 0.3 : 0)]}
-      scale={[panelWidth * 0.97, height * 0.88, thickness]} color={color} transparent={transparent} opacity={opacity} />
+      scale={[panelWidth * 0.97, height * 0.88, thickness]} color={color} transparent={transparent} opacity={opacity}
+      renderOrder={geometry.doorType === "GLASS" ? 2 : 0} />
     <Panel position={[-width * 0.45 + panelStep * (index + 0.78), height * 0.52, depth * 0.5 + thickness * 2.4 + (exploded ? depth * 0.3 : 0)]}
       scale={[Math.min(thickness * 0.45, panelWidth * 0.08), height * 0.28, thickness * 0.7]} color={trim} />
   </group>)}</>;
@@ -247,7 +267,7 @@ function EquipmentHousing({ geometry, mode }: { geometry: ResolvedEquipmentGeome
 function StorageShape({ placement, selected }: { placement: StoragePlacement; selected: boolean }) {
   const [width, height, depth] = placement.size;
   const color = selected ? selectedSurface : placement.shelf.lifecycleStatus === "ACTIVE" ? storageColor : inactiveStorageColor;
-  const thin = Math.max(Math.min(width, height, depth) * 0.06, 0.00005);
+  const thin = placement.fullWidthShelf ? height : Math.max(Math.min(width, height, depth) * 0.06, 0.00005);
   return <>
     {placement.kind === "SHELF" && <><Panel position={[0, 0, 0]} scale={[width, thin, depth]} color={color} emissive={selected ? selectedSurface : undefined} />
       <Panel position={[0, thin * 1.2, depth / 2]} scale={[width, thin * 1.8, thin]} color={selected ? selectedOutline : trim} /></>}
@@ -267,20 +287,22 @@ function StorageMeshes({ equipment, shelves, selected, mode, onSelect }: {
   equipment: RefrigerationEquipment; shelves: readonly RefrigerationShelf[]; selected?: string; mode: RefrigerationInspectionMode; onSelect: (shelfId: string) => void;
 }) {
   const placements = useMemo(() => resolveStorageLayout(equipment, shelves), [equipment, shelves]);
-  if (mode === "exterior") return null;
   const geometry = resolveEquipmentGeometry(equipment);
+  if (mode === "exterior" && geometry.doorType !== "GLASS") return null;
   return <>{placements.map((placement, index) => {
     const isSelected = selected === placement.shelf.shelfId;
     const offset: Position = mode === "exploded" ? [placement.position[0] * 0.22,
       (index - (placements.length - 1) / 2) * Math.max(geometry.size[1] * 0.035, 0.015), geometry.size[2] * (0.48 + index % 3 * 0.09)] : [0, 0, 0];
-    const showLabel = isSelected || placements.length <= LABEL_BUDGET || index % Math.ceil(placements.length / LABEL_BUDGET) === 0;
+    const showLabel = mode !== "exterior" && (isSelected || placements.length <= LABEL_BUDGET
+      || index % Math.ceil(placements.length / LABEL_BUDGET) === 0);
     return <group key={placement.shelf.shelfId} name={`shelf:${placement.shelf.shelfId}`}
       position={[placement.position[0] + offset[0], placement.position[1] + offset[1], placement.position[2] + offset[2]]}
       userData={{ shelfId: placement.shelf.shelfId, stableKey: placement.shelf.shelfId, storageKind: placement.kind, rackGroup: placement.rackGroup, storagePosition: placement.label }}
       onClick={(event: ThreeEvent<MouseEvent>) => { event.stopPropagation(); if (event.delta < 5) onSelect(placement.shelf.shelfId); }}>
       <StorageShape placement={placement} selected={isSelected} />
-      {showLabel && <Html center position={[0, placement.size[1] * 0.64, placement.size[2] * 0.58]} distanceFactor={7} style={{ pointerEvents: "none" }}>
-        <div className={`whitespace-nowrap rounded-md border px-2 py-1 text-[11px] font-semibold shadow-lg backdrop-blur-sm ${isSelected
+      {showLabel && <Html center position={[0, Math.max(placement.size[1] * 0.62, 0.035), placement.size[2] * 0.54]}
+        distanceFactor={2.25} style={{ pointerEvents: "none" }}>
+        <div className={`max-w-28 truncate whitespace-nowrap rounded border px-1.5 py-0.5 text-[9px] font-semibold leading-none shadow-md backdrop-blur-sm ${isSelected
           ? "border-fuchsia-200 bg-indigo-950/95 text-fuchsia-100" : "border-white/20 bg-slate-950/80 text-slate-100"}`}>
           {placement.label}{placement.rackGroup ? ` · Rack ${placement.rackGroup}` : ""}
         </div></Html>}
