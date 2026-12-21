@@ -1,12 +1,18 @@
 import { act, type ReactNode } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRoot, extend } from "@react-three/fiber";
-import { BoxGeometry, CylinderGeometry, Group, Mesh, MeshStandardMaterial } from "three";
+import { BoxGeometry, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial } from "three";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import type { RefrigerationEquipment, RefrigerationShelf } from "@/api/refrigeration";
 import type { RefrigerationTelemetrySnapshot } from "@/hooks/useSiteRefrigerationTelemetry";
-import { RefrigerationEquipmentModel, RefrigerationThreeView } from "./RefrigerationThreeView";
+import {
+  RefrigerationEquipmentModel,
+  RefrigerationThreeView,
+  refrigerationEquipmentPositions,
+  resolveEquipmentGeometry,
+  resolveStorageLayout,
+} from "./RefrigerationThreeView";
 
 vi.mock("@react-three/fiber", async (importOriginal) => {
   const original = await importOriginal<typeof import("@react-three/fiber")>();
@@ -22,23 +28,34 @@ vi.mock("@react-three/fiber", async (importOriginal) => {
 
 vi.mock("@react-three/drei", async () => {
   const { forwardRef } = await import("react");
-  return { OrbitControls: forwardRef(function MockOrbitControls() { return null; }) };
+  return {
+    Html: function MockHtml() { return null; },
+    OrbitControls: forwardRef(function MockOrbitControls() { return null; }),
+  };
 });
 
 const equipmentRows: RefrigerationEquipment[] = [
   { equipmentId: "freezer", tenantId: "tenant", siteId: "site", displayName: "Display freezer",
-    category: "FREEZER", lifecycleStatus: "ACTIVE", operatingMode: "PRODUCTION" },
+    category: "FREEZER", lifecycleStatus: "ACTIVE", operatingMode: "PRODUCTION",
+    physicalConfiguration: { physicalModel: "CHEST", doorType: "TOP_LID", doorCount: 2,
+      widthMm: 2200, heightMm: 950, depthMm: 1000 } },
   { equipmentId: "fridge", tenantId: "tenant", siteId: "site", displayName: "Display refrigerator",
-    category: "REFRIGERATOR", lifecycleStatus: "ACTIVE", operatingMode: "PRODUCTION" },
+    category: "REFRIGERATOR", lifecycleStatus: "ACTIVE", operatingMode: "PRODUCTION",
+    physicalConfiguration: { physicalModel: "UPRIGHT_CABINET", doorType: "GLASS", doorCount: 3,
+      widthMm: 1500, heightMm: 2400, depthMm: 850 } },
   { equipmentId: "room", tenantId: "tenant", siteId: "site", displayName: "Display cold room",
-    category: "COLD_ROOM", lifecycleStatus: "ACTIVE", operatingMode: "PRODUCTION" },
+    category: "COLD_ROOM", lifecycleStatus: "ACTIVE", operatingMode: "PRODUCTION",
+    physicalConfiguration: { physicalModel: "WALK_IN_ROOM", doorType: "SLIDING", doorCount: 1,
+      widthMm: 4200, heightMm: 2800, depthMm: 3600 } },
 ];
 
 const firstShelf: RefrigerationShelf = {
   shelfId: "shelf-one", equipmentId: "fridge", displayName: "Top shelf", lifecycleStatus: "ACTIVE",
+  storageConfiguration: { storageKind: "SHELF", storagePosition: "A1" },
 };
 const secondShelf: RefrigerationShelf = {
   shelfId: "shelf-two", equipmentId: "fridge", displayName: "Lower shelf", lifecycleStatus: "INACTIVE",
+  storageConfiguration: { storageKind: "RACK", rackGroup: "B", storagePosition: "B2" },
 };
 
 function snapshot(shelves: RefrigerationShelf[] = [firstShelf]): RefrigerationTelemetrySnapshot {
@@ -55,8 +72,8 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-it("renders distinct procedural geometry for every refrigeration category", async () => {
-  extend({ BoxGeometry, CylinderGeometry, Group, Mesh, MeshStandardMaterial });
+it("renders distinct recorded physical models independently of refrigeration category", async () => {
+  extend({ BoxGeometry, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial });
   const canvas = document.createElement("canvas");
   const root = createRoot(canvas);
   await root.configure({
@@ -74,6 +91,7 @@ it("renders distinct procedural geometry for every refrigeration category", asyn
     const signatures = equipmentRows.map((equipment) => {
       const model = rendered.getState().scene.getObjectByName(`equipment:${equipment.equipmentId}`) as Group;
       expect(model.userData.category).toBe(equipment.category);
+      expect(model.userData.physicalModel).toBe(equipment.physicalConfiguration?.physicalModel);
       const parts: string[] = [];
       model.traverse((node) => {
         if (node instanceof Mesh) parts.push(JSON.stringify([
@@ -91,8 +109,59 @@ it("renders distinct procedural geometry for every refrigeration category", asyn
   }
 });
 
-it("uses stable shelf IDs while shelves are added and removed without remounting the model", async () => {
-  extend({ BoxGeometry, CylinderGeometry, Group, Mesh, MeshStandardMaterial });
+it("uses recorded dimensions exactly and identifies every renderer-only representative value", () => {
+  expect(resolveEquipmentGeometry(equipmentRows[0])).toMatchObject({
+    physicalModel: "CHEST", doorType: "TOP_LID", doorCount: 2, size: [2.2, 0.95, 1],
+    representativeConstruction: false, representativeDimensions: false, representativeDoors: false,
+  });
+  const representative = resolveEquipmentGeometry({
+    ...equipmentRows[0], category: "COLD_ROOM", physicalConfiguration: { physicalModel: null, widthMm: 1, heightMm: 50_000 },
+  });
+  expect(representative.physicalModel).toBe("UPRIGHT_CABINET");
+  expect(representative.size).toEqual([0.001, 50, 0.82]);
+  expect(representative).toMatchObject({ representativeConstruction: true, representativeDimensions: true, representativeDoors: true });
+});
+
+it("lays out every eligible storage identity deterministically with kinds, positions, and rack grouping", () => {
+  const shelves: RefrigerationShelf[] = [
+    firstShelf,
+    secondShelf,
+    { ...firstShelf, shelfId: "basket", displayName: "Basket", storageConfiguration: { storageKind: "BASKET", storagePosition: "A2" } },
+    { ...firstShelf, shelfId: "compartment", displayName: "Compartment", storageConfiguration: { storageKind: "COMPARTMENT", storagePosition: "A3" } },
+    { ...firstShelf, shelfId: "rack-a", displayName: "Rack A", storageConfiguration: { storageKind: "RACK", rackGroup: "A", storagePosition: "1" } },
+    { ...firstShelf, shelfId: "removed", lifecycleStatus: "DECOMMISSIONED" },
+  ];
+  const room = { ...equipmentRows[2], category: "FREEZER" as const };
+  const first = resolveStorageLayout(room, shelves);
+  const second = resolveStorageLayout(room, [...shelves].reverse());
+  expect(first.map((row) => row.shelf.shelfId)).toEqual(second.map((row) => row.shelf.shelfId));
+  expect(first).toHaveLength(5);
+  expect(new Set(first.map((row) => row.kind))).toEqual(new Set(["SHELF", "BASKET", "COMPARTMENT", "RACK"]));
+  expect(first.find((row) => row.shelf.shelfId === "rack-a")).toMatchObject({ rackGroup: "A", label: "1" });
+  expect(first.every((row) => row.size.every((value) => Number.isFinite(value) && value > 0))).toBe(true);
+});
+
+it("spaces equipment from resolved extreme footprints without overlap", () => {
+  expect(resolveEquipmentGeometry({ ...equipmentRows[0], physicalConfiguration: {
+    physicalModel: "CHEST", doorType: "TOP_LID", doorCount: 100, widthMm: 1, heightMm: 50_000, depthMm: 1,
+  } })).toMatchObject({ doorCount: 100, size: [0.001, 50, 0.001] });
+  const manyShelves = Array.from({ length: 250 }, (_, index): RefrigerationShelf => ({
+    ...firstShelf, shelfId: `storage-${index}`, displayName: `Storage ${index}`,
+  }));
+  const largeLayout = resolveStorageLayout(equipmentRows[1], manyShelves);
+  expect(largeLayout).toHaveLength(250);
+  expect(largeLayout.every((row) => row.position.every(Number.isFinite) && row.size.every((value) => value > 0))).toBe(true);
+  const positions = refrigerationEquipmentPositions([
+    { ...equipmentRows[0], physicalConfiguration: { ...equipmentRows[0].physicalConfiguration, widthMm: 50_000 } },
+    equipmentRows[1], equipmentRows[2],
+  ]);
+  expect(positions).toHaveLength(3);
+  expect(positions[1][0]).toBeGreaterThanOrEqual(54);
+  expect(positions.flat().every(Number.isFinite)).toBe(true);
+});
+
+it("uses stable storage IDs while records change without remounting retained geometry", async () => {
+  extend({ BoxGeometry, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial });
   const canvas = document.createElement("canvas");
   const root = createRoot(canvas);
   await root.configure({
@@ -101,14 +170,21 @@ it("uses stable shelf IDs while shelves are added and removed without remounting
     size: { width: 600, height: 400, top: 0, left: 0 },
   });
   let rendered!: ReturnType<typeof root.render>;
-  const renderShelves = async (shelves: RefrigerationShelf[]) => act(async () => {
+  const renderShelves = async (shelves: RefrigerationShelf[], mode: "exterior" | "cutaway" | "exploded" = "cutaway") => act(async () => {
     rendered = root.render(<RefrigerationEquipmentModel equipment={equipmentRows[1]} shelves={shelves}
-      position={[0, 0, 0]} onSelect={() => undefined} />);
+      position={[0, 0, 0]} mode={mode} onSelect={() => undefined} />);
   });
   try {
+    await renderShelves([firstShelf], "exterior");
+    expect(rendered.getState().scene.getObjectByName("shelf:shelf-one")).toBeUndefined();
     await renderShelves([firstShelf]);
     const firstObject = rendered.getState().scene.getObjectByName("shelf:shelf-one");
     expect(firstObject?.userData.stableKey).toBe("shelf-one");
+    const cutawayPosition = firstObject?.position.clone();
+
+    await renderShelves([firstShelf], "exploded");
+    expect(rendered.getState().scene.getObjectByName("shelf:shelf-one")).toBe(firstObject);
+    expect(firstObject?.position.equals(cutawayPosition!)).toBe(false);
 
     await renderShelves([firstShelf, secondShelf]);
     expect(rendered.getState().scene.getObjectByName("shelf:shelf-one")).toBe(firstObject);
@@ -122,24 +198,49 @@ it("uses stable shelf IDs while shelves are added and removed without remounting
   }
 });
 
-it("selects equipment and shelves and clears obsolete selection on inventory and scope changes", async () => {
+it("keeps valid storage selected across configuration refresh and safely clears ineligible storage", async () => {
   const view = render(<RefrigerationThreeView tenantId="tenant" siteId="site" operatingMode="PRODUCTION"
     telemetry={snapshot()} onGraphicsFailure={vi.fn()} />);
 
   fireEvent.change(screen.getByRole("combobox", { name: "Select refrigeration equipment" }), { target: { value: "fridge" } });
   expect(screen.getByRole("heading", { name: "Display refrigerator" })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: /Top shelf/ }));
-  expect(screen.getByText(/Selected shelf:/)).toHaveTextContent("Top shelf");
+  fireEvent.click(screen.getByRole("button", { name: /A1/ }));
+  expect(screen.getByText(/Selected storage:/)).toHaveTextContent("A1");
+  expect(screen.getByRole("button", { name: "Cutaway" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("button", { name: "Focus selected" })).toBeEnabled();
+
+  const refreshedEquipment = equipmentRows.map((row) => row.equipmentId === "fridge" ? {
+    ...row, physicalConfiguration: { ...row.physicalConfiguration, widthMm: 1700 },
+  } : row);
+  view.rerender(<RefrigerationThreeView tenantId="tenant" siteId="site" operatingMode="PRODUCTION"
+    telemetry={{ ...snapshot(), equipment: refreshedEquipment }} onGraphicsFailure={vi.fn()} />);
+  expect(screen.getByText(/Selected storage:/)).toHaveTextContent("A1");
+  expect(screen.getByText("1700 mm × 2400 mm × 850 mm", { exact: false })).toBeInTheDocument();
 
   view.rerender(<RefrigerationThreeView tenantId="tenant" siteId="site" operatingMode="PRODUCTION"
     telemetry={snapshot([secondShelf])} onGraphicsFailure={vi.fn()} />);
-  await waitFor(() => expect(screen.queryByText(/Selected shelf:/)).toBeNull());
-  expect(screen.getByRole("combobox", { name: "Select refrigeration equipment" })).toHaveValue("");
+  await waitFor(() => expect(screen.queryByText(/Selected storage:/)).toBeNull());
+  expect(screen.getByRole("combobox", { name: "Select refrigeration equipment" })).toHaveValue("fridge");
+  expect(screen.getByRole("button", { name: "Focus selected" })).toBeDisabled();
 
   fireEvent.change(screen.getByRole("combobox", { name: "Select refrigeration equipment" }), { target: { value: "fridge" } });
   view.rerender(<RefrigerationThreeView tenantId="tenant" siteId="other" operatingMode="DEMO"
     telemetry={snapshot([secondShelf])} onGraphicsFailure={vi.fn()} />);
   await waitFor(() => expect(screen.getByRole("combobox", { name: "Select refrigeration equipment" })).toHaveValue(""));
+});
+
+it("provides exterior, cutaway, exploded, preset, reset, and focus controls", () => {
+  render(<RefrigerationThreeView tenantId="tenant" siteId="site" operatingMode="PRODUCTION"
+    telemetry={snapshot([firstShelf, secondShelf])} onGraphicsFailure={vi.fn()} />);
+  for (const mode of ["Exterior", "Cutaway", "Exploded"]) expect(screen.getByRole("button", { name: mode })).toBeInTheDocument();
+  for (const preset of ["Front", "Top", "Side", "Perspective"]) expect(screen.getByRole("button", { name: preset })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Reset camera" })).toBeInTheDocument();
+  fireEvent.change(screen.getByRole("combobox", { name: "Select refrigeration equipment" }), { target: { value: "fridge" } });
+  fireEvent.click(screen.getByRole("button", { name: /A1/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Exploded" }));
+  expect(screen.getByRole("button", { name: "Exploded" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(screen.getByRole("button", { name: "Top" }));
+  fireEvent.click(screen.getByRole("button", { name: "Focus selected" }));
 });
 
 it("reports unavailable WebGL so the monitoring owner can return to Table View", async () => {

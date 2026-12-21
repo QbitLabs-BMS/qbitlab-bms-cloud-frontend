@@ -1,406 +1,513 @@
 import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from "react";
 import { Canvas, useThree, type ThreeEvent } from "@react-three/fiber";
-import { OrbitControls } from "@react-three/drei";
+import { Html, OrbitControls } from "@react-three/drei";
 import { Box3, PerspectiveCamera, Sphere, Vector3 } from "three";
-import { Maximize, Minimize, RotateCcw } from "lucide-react";
+import { Box, Crosshair, Maximize, Minimize, RotateCcw } from "lucide-react";
 
-import type { RefrigerationEquipment, RefrigerationShelf } from "@/api/refrigeration";
+import type { RefrigerationDoorType, RefrigerationEquipment, RefrigerationPhysicalModel, RefrigerationShelf, RefrigerationStorageKind } from "@/api/refrigeration";
 import type { RefrigerationTelemetrySnapshot } from "@/hooks/useSiteRefrigerationTelemetry";
 import { BmsBadge, BmsButton } from "@/components/UI";
 
-type Props = {
-  tenantId: string;
-  siteId: string;
-  operatingMode: "PRODUCTION" | "DEMO";
-  telemetry: RefrigerationTelemetrySnapshot;
-  onGraphicsFailure: () => void;
-};
-
+type Props = { tenantId: string; siteId: string; operatingMode: "PRODUCTION" | "DEMO"; telemetry: RefrigerationTelemetrySnapshot; onGraphicsFailure: () => void };
 type Selection = { equipmentId: string; shelfId?: string };
 type Position = [number, number, number];
 type GraphicsFailure = "initialization" | "scene" | "context";
+export type RefrigerationInspectionMode = "exterior" | "cutaway" | "exploded";
+export type RefrigerationCameraPreset = "perspective" | "front" | "top" | "side";
+export type ResolvedEquipmentGeometry = {
+  physicalModel: RefrigerationPhysicalModel; doorType: RefrigerationDoorType; doorCount: number; size: Position;
+  representativeConstruction: boolean; representativeDimensions: boolean; representativeDoors: boolean;
+};
+export type StoragePlacement = {
+  shelf: RefrigerationShelf; kind: RefrigerationStorageKind; position: Position; size: Position; label: string;
+  rackGroup?: string; representativeKind: boolean;
+};
 
-const categoryLabel = {
-  FREEZER: "Freezer",
-  REFRIGERATOR: "Refrigerator",
-  COLD_ROOM: "Cold room",
-} as const;
+const categoryLabel = { FREEZER: "Freezer", REFRIGERATOR: "Refrigerator", COLD_ROOM: "Cold room" } as const;
+const modelLabel: Record<RefrigerationPhysicalModel, string> = {
+  UPRIGHT_CABINET: "Upright cabinet", CHEST: "Chest", WALK_IN_ROOM: "Walk-in room",
+};
+const storageLabel: Record<RefrigerationStorageKind, string> = {
+  SHELF: "Shelf", BASKET: "Basket", COMPARTMENT: "Compartment", RACK: "Rack",
+};
+const representativeSize: Record<RefrigerationPhysicalModel, Position> = {
+  UPRIGHT_CABINET: [1.35, 2.25, 0.82], CHEST: [1.85, 0.95, 0.9], WALK_IN_ROOM: [3.8, 2.7, 3.2],
+};
+const shell = "#718492";
+const shellDark = "#20313f";
+const trim = "#c2d0d6";
+const interior = "#dbe5e9";
+const storageColor = "#8ea8b4";
+const inactiveStorageColor = "#5b6d78";
+const selectedSurface = "#4f46e5";
+const selectedOutline = "#f0abfc";
+const LABEL_BUDGET = 24;
+const clamp = (value: number, minimum: number, maximum: number) => Math.min(maximum, Math.max(minimum, value));
+const eligibleShelves = (shelves: readonly RefrigerationShelf[]) => shelves.filter((row) => row.lifecycleStatus !== "DECOMMISSIONED");
 
-const categorySize = {
-  FREEZER: [2.8, 1.45, 1.55],
-  REFRIGERATOR: [1.75, 2.7, 1.35],
-  COLD_ROOM: [3.6, 2.9, 2.8],
-} satisfies Record<RefrigerationEquipment["category"], Position>;
+export function resolveEquipmentGeometry(equipment: RefrigerationEquipment): ResolvedEquipmentGeometry {
+  const configuration = equipment.physicalConfiguration;
+  const physicalModel = configuration?.physicalModel ?? "UPRIGHT_CABINET";
+  const fallback = representativeSize[physicalModel];
+  const defaultDoor: RefrigerationDoorType = physicalModel === "CHEST" ? "TOP_LID" : "SOLID";
+  return {
+    physicalModel,
+    doorType: configuration?.doorType ?? defaultDoor,
+    doorCount: configuration?.doorCount ?? 1,
+    size: [configuration?.widthMm == null ? fallback[0] : configuration.widthMm / 1000,
+      configuration?.heightMm == null ? fallback[1] : configuration.heightMm / 1000,
+      configuration?.depthMm == null ? fallback[2] : configuration.depthMm / 1000],
+    representativeConstruction: configuration?.physicalModel == null,
+    representativeDimensions: configuration?.widthMm == null || configuration?.heightMm == null || configuration?.depthMm == null,
+    representativeDoors: configuration?.doorType == null || configuration?.doorCount == null,
+  };
+}
 
-const shell = "#7f919d";
-const shellDark = "#263746";
-const trim = "#b9c8d0";
-const interior = "#d9e3e8";
-const shelfColor = "#9fb8c4";
-const selectedColor = "#22d3ee";
+function storageSort(left: RefrigerationShelf, right: RefrigerationShelf) {
+  return (left.storageConfiguration?.rackGroup ?? "").localeCompare(right.storageConfiguration?.rackGroup ?? "", undefined, { numeric: true })
+    || (left.storageConfiguration?.storagePosition ?? "").localeCompare(right.storageConfiguration?.storagePosition ?? "", undefined, { numeric: true })
+    || left.displayName.localeCompare(right.displayName, undefined, { numeric: true }) || left.shelfId.localeCompare(right.shelfId);
+}
 
-export function refrigerationEquipmentPositions(count: number): Position[] {
-  const columns = Math.max(1, Math.ceil(Math.sqrt(count)));
-  return Array.from({ length: count }, (_, index) => [
-    (index % columns) * 5.2,
-    0,
-    Math.floor(index / columns) * 4.6,
+export function resolveStorageLayout(equipment: RefrigerationEquipment, shelves: readonly RefrigerationShelf[]): StoragePlacement[] {
+  const geometry = resolveEquipmentGeometry(equipment);
+  const [width, height, depth] = geometry.size;
+  const sorted = [...eligibleShelves(shelves)].sort(storageSort);
+  const count = sorted.length;
+  if (!count) return [];
+  const make = (shelf: RefrigerationShelf, position: Position, size: Position): StoragePlacement => ({
+    shelf, kind: shelf.storageConfiguration?.storageKind ?? "SHELF", position, size,
+    label: shelf.storageConfiguration?.storagePosition ?? shelf.displayName,
+    rackGroup: shelf.storageConfiguration?.rackGroup ?? undefined,
+    representativeKind: shelf.storageConfiguration?.storageKind == null,
+  });
+  if (geometry.physicalModel === "CHEST") {
+    const columns = Math.max(1, Math.ceil(Math.sqrt(count * Math.max(width / Math.max(depth, 0.001), 0.25))));
+    const rows = Math.ceil(count / columns);
+    const cellWidth = width * 0.82 / columns;
+    const cellDepth = depth * 0.72 / rows;
+    return sorted.map((shelf, index) => make(shelf, [
+      -width * 0.41 + cellWidth * (index % columns + 0.5), height * 0.48,
+      -depth * 0.36 + cellDepth * (Math.floor(index / columns) + 0.5),
+    ], [cellWidth * 0.88, height * 0.48, cellDepth * 0.86]));
+  }
+  if (geometry.physicalModel === "WALK_IN_ROOM") {
+    const groups: RefrigerationShelf[][] = [];
+    for (const shelf of sorted) {
+      const key = shelf.storageConfiguration?.rackGroup ?? `__${shelf.shelfId}`;
+      const previous = groups.at(-1);
+      const previousKey = previous?.[0]?.storageConfiguration?.rackGroup ?? (previous ? `__${previous[0].shelfId}` : undefined);
+      if (!previous || key !== previousKey) groups.push([shelf]); else previous.push(shelf);
+    }
+    const result: StoragePlacement[] = [];
+    groups.forEach((group, groupIndex) => {
+      const wall = groupIndex % 3;
+      const bay = Math.floor(groupIndex / 3);
+      const tiers = Math.max(1, Math.ceil(Math.sqrt(group.length)));
+      const columns = Math.ceil(group.length / tiers);
+      group.forEach((shelf, index) => {
+        const tier = index % tiers;
+        const column = Math.floor(index / tiers);
+        const storageHeight = height * 0.72 / tiers;
+        const alongWidth = width * 0.72 / columns;
+        const alongDepth = depth * 0.62 / columns;
+        if (wall === 0) result.push(make(shelf, [
+          -width * 0.36 + alongWidth * (column + 0.5), storageHeight * (tier + 0.5) + height * 0.08,
+          -depth * 0.39 + Math.min(bay, 2) * depth * 0.04,
+        ], [alongWidth * 0.82, storageHeight * 0.76, depth * 0.18]));
+        else {
+          const side = wall === 1 ? -1 : 1;
+          result.push(make(shelf, [
+            side * (width * 0.39 - Math.min(bay, 2) * width * 0.035), storageHeight * (tier + 0.5) + height * 0.08,
+            -depth * 0.31 + alongDepth * (column + 0.5),
+          ], [width * 0.18, storageHeight * 0.76, alongDepth * 0.82]));
+        }
+      });
+    });
+    return result;
+  }
+  const columns = Math.max(1, Math.ceil(Math.sqrt(count * Math.max(width / Math.max(height, 0.001), 0.2))));
+  const rows = Math.ceil(count / columns);
+  const cellWidth = width * 0.76 / columns;
+  const cellHeight = height * 0.78 / rows;
+  return sorted.map((shelf, index) => make(shelf, [
+    -width * 0.38 + cellWidth * (index % columns + 0.5), height * 0.11 + cellHeight * (Math.floor(index / columns) + 0.5), depth * 0.02,
+  ], [cellWidth * 0.88, cellHeight * 0.74, depth * 0.68]));
+}
+
+export function refrigerationEquipmentPositions(equipmentOrCount: readonly RefrigerationEquipment[] | number): Position[] {
+  if (typeof equipmentOrCount === "number") {
+    const columns = Math.max(1, Math.ceil(Math.sqrt(equipmentOrCount)));
+    return Array.from({ length: equipmentOrCount }, (_, index) => [(index % columns) * 5.2, 0, Math.floor(index / columns) * 4.6]);
+  }
+  const equipment = equipmentOrCount;
+  if (!equipment.length) return [];
+  const columns = Math.max(1, Math.ceil(Math.sqrt(equipment.length)));
+  const rows = Math.ceil(equipment.length / columns);
+  const columnWidths = Array.from({ length: columns }, () => 0);
+  const rowDepths = Array.from({ length: rows }, () => 0);
+  equipment.forEach((row, index) => {
+    const size = resolveEquipmentGeometry(row).size;
+    columnWidths[index % columns] = Math.max(columnWidths[index % columns], size[0]);
+    rowDepths[Math.floor(index / columns)] = Math.max(rowDepths[Math.floor(index / columns)], size[2]);
+  });
+  const gapX = clamp(Math.max(...columnWidths) * 0.25, 0.8, 4);
+  const gapZ = clamp(Math.max(...rowDepths) * 0.25, 0.8, 4);
+  return equipment.map((_, index) => [
+    columnWidths.slice(0, index % columns).reduce((sum, value) => sum + value, 0) + index % columns * gapX, 0,
+    rowDepths.slice(0, Math.floor(index / columns)).reduce((sum, value) => sum + value, 0) + Math.floor(index / columns) * gapZ,
   ]);
 }
 
-export function refrigerationShelfHeights(category: RefrigerationEquipment["category"], count: number) {
-  if (count <= 0) return [];
-  const [bottom, top] = category === "FREEZER" ? [0.28, 1.05]
-    : category === "COLD_ROOM" ? [0.38, 2.3] : [0.32, 2.22];
-  const step = (top - bottom) / Math.max(count, 1);
-  return Array.from({ length: count }, (_, index) => bottom + step * (index + 0.5));
-}
-
-function Panel({ position, scale, color = shell, transparent = false, opacity = 1 }: {
-  position: Position;
-  scale: Position;
-  color?: string;
-  transparent?: boolean;
-  opacity?: number;
+function Panel({ position, scale, color = shell, transparent = false, opacity = 1, emissive }: {
+  position: Position; scale: Position; color?: string; transparent?: boolean; opacity?: number; emissive?: string;
 }) {
-  return <mesh position={position} scale={scale} castShadow receiveShadow>
-    <boxGeometry />
+  return <mesh position={position} scale={scale} castShadow receiveShadow><boxGeometry />
     <meshStandardMaterial color={color} roughness={transparent ? 0.16 : 0.52} metalness={transparent ? 0.08 : 0.28}
-      transparent={transparent} opacity={opacity} depthWrite={!transparent} />
+      transparent={transparent} opacity={opacity} depthWrite={!transparent} emissive={emissive} emissiveIntensity={emissive ? 0.4 : 0} />
   </mesh>;
 }
 
-function Fan({ position }: { position: Position }) {
-  return <group position={position} rotation-x={Math.PI / 2}>
-    <mesh castShadow>
-      <cylinderGeometry args={[0.24, 0.24, 0.055, 28]} />
-      <meshStandardMaterial color="#17232d" roughness={0.72} metalness={0.38} />
-    </mesh>
-    {[0, 1, 2, 3, 4].map((blade) => <group key={blade} rotation-y={blade * Math.PI * 2 / 5}>
-      <Panel position={[0.12, 0.04, 0]} scale={[0.2, 0.025, 0.07]} color="#738996" />
-    </group>)}
-  </group>;
+function SelectionOutline({ size }: { size: Position }) {
+  return <mesh scale={[size[0] * 1.045, size[1] * 1.08, size[2] * 1.045]}><boxGeometry />
+    <meshBasicMaterial color={selectedOutline} wireframe toneMapped={false} /></mesh>;
 }
 
-function ShelfMeshes({ equipment, shelves, selected, onSelect }: {
-  equipment: RefrigerationEquipment;
-  shelves: readonly RefrigerationShelf[];
-  selected?: string;
-  onSelect: (shelfId: string) => void;
+function Fan({ position, radius }: { position: Position; radius: number }) {
+  return <group position={position} rotation-x={Math.PI / 2}><mesh castShadow>
+    <cylinderGeometry args={[radius, radius, radius * 0.2, 20]} /><meshStandardMaterial color="#17232d" roughness={0.72} metalness={0.38} />
+  </mesh>{[0, 1, 2, 3, 4].map((blade) => <group key={blade} rotation-y={blade * Math.PI * 2 / 5}>
+    <Panel position={[radius * 0.5, radius * 0.16, 0]} scale={[radius * 0.8, radius * 0.1, radius * 0.28]} color="#738996" />
+  </group>)}</group>;
+}
+
+function Doors({ geometry, mode, thickness }: { geometry: ResolvedEquipmentGeometry; mode: RefrigerationInspectionMode; thickness: number }) {
+  const [width, height, depth] = geometry.size;
+  if (mode === "cutaway") return null;
+  const exploded = mode === "exploded";
+  const transparent = geometry.doorType === "GLASS" || exploded;
+  const opacity = exploded ? 0.2 : geometry.doorType === "GLASS" ? 0.3 : 1;
+  const color = geometry.doorType === "GLASS" ? "#7bc4da" : geometry.doorType === "SOLID" ? shell : "#91b8c4";
+  if (geometry.doorType === "TOP_LID") {
+    const panelWidth = width * 0.94 / geometry.doorCount;
+    return <>{Array.from({ length: geometry.doorCount }, (_, index) => <Panel key={index}
+      position={[-width * 0.47 + panelWidth * (index + 0.5), height + (exploded ? height * 0.18 : thickness), 0]}
+      scale={[panelWidth * 0.96, thickness, depth * 0.94]} color={color} transparent={transparent} opacity={opacity} />)}</>;
+  }
+  const panelStep = width * 0.9 / geometry.doorCount;
+  const panelWidth = panelStep * (geometry.doorType === "SLIDING" ? 1.08 : 1);
+  return <>{Array.from({ length: geometry.doorCount }, (_, index) => <group key={index}>
+    <Panel position={[-width * 0.45 + panelStep * (index + 0.5), height * 0.52,
+      depth * 0.5 + thickness * (geometry.doorType === "SLIDING" ? index % 2 + 1 : 1) + (exploded ? depth * 0.3 : 0)]}
+      scale={[panelWidth * 0.97, height * 0.88, thickness]} color={color} transparent={transparent} opacity={opacity} />
+    <Panel position={[-width * 0.45 + panelStep * (index + 0.78), height * 0.52, depth * 0.5 + thickness * 2.4 + (exploded ? depth * 0.3 : 0)]}
+      scale={[Math.min(thickness * 0.45, panelWidth * 0.08), height * 0.28, thickness * 0.7]} color={trim} />
+  </group>)}</>;
+}
+
+function EquipmentHousing({ geometry, mode }: { geometry: ResolvedEquipmentGeometry; mode: RefrigerationInspectionMode }) {
+  const [width, height, depth] = geometry.size;
+  const minimum = Math.min(width, height, depth);
+  const thickness = clamp(minimum * 0.045, minimum * 0.008, Math.max(minimum * 0.12, 0.0001));
+  const faded = mode === "exploded";
+  const panel = (position: Position, scale: Position, color = shell) => <Panel position={position} scale={scale} color={color} transparent={faded} opacity={faded ? 0.28 : 1} />;
+  if (geometry.physicalModel === "CHEST") return <>
+    {panel([-width / 2 + thickness / 2, height / 2, 0], [thickness, height, depth])}
+    {panel([width / 2 - thickness / 2, height / 2, 0], [thickness, height, depth])}
+    {panel([0, height / 2, -depth / 2 + thickness / 2], [width, height, thickness])}
+    {panel([0, thickness / 2, 0], [width, thickness, depth], shellDark)}
+    {panel([0, height * 0.44, depth / 2 - thickness / 2], [width * 0.96, height * 0.76, thickness], "#526978")}
+    {panel([0, height * 0.88, 0], [width, thickness * 1.6, depth], trim)}
+    <Doors geometry={geometry} mode={mode} thickness={thickness} />
+  </>;
+  if (geometry.physicalModel === "WALK_IN_ROOM") {
+    const fanRadius = Math.max(Math.min(width, height) * 0.085, thickness * 2);
+    return <>
+      {panel([-width / 2 + thickness / 2, height / 2, 0], [thickness, height, depth], "#899aa4")}
+      {mode === "exterior" && panel([width / 2 - thickness / 2, height / 2, 0], [thickness, height, depth], "#899aa4")}
+      {panel([0, height - thickness / 2, 0], [width, thickness, depth], trim)}
+      {panel([0, thickness / 2, 0], [width, thickness, depth], shellDark)}
+      {panel([0, height / 2, -depth / 2 + thickness / 2], [width, height, thickness], interior)}
+      <group position={[width * 0.27, height * 0.82, -depth * 0.43]}><Panel position={[0, 0, 0]} scale={[fanRadius * 3.8, fanRadius * 2.5, thickness * 3]} color="#607784" />
+        <Fan position={[0, 0, thickness * 2]} radius={fanRadius} /></group>
+      <Doors geometry={geometry} mode={mode} thickness={thickness} />
+    </>;
+  }
+  return <>
+    {panel([-width / 2 + thickness / 2, height / 2, 0], [thickness, height, depth])}
+    {panel([width / 2 - thickness / 2, height / 2, 0], [thickness, height, depth])}
+    {panel([0, height - thickness / 2, 0], [width, thickness, depth], trim)}
+    {panel([0, thickness / 2, 0], [width, thickness, depth], shellDark)}
+    {panel([0, height / 2, -depth / 2 + thickness / 2], [width, height, thickness], interior)}
+    {panel([0, height * 0.08, depth / 2 + thickness], [width * 0.84, height * 0.1, thickness * 1.5], shellDark)}
+    <Doors geometry={geometry} mode={mode} thickness={thickness} />
+  </>;
+}
+
+function StorageShape({ placement, selected }: { placement: StoragePlacement; selected: boolean }) {
+  const [width, height, depth] = placement.size;
+  const color = selected ? selectedSurface : placement.shelf.lifecycleStatus === "ACTIVE" ? storageColor : inactiveStorageColor;
+  const thin = Math.max(Math.min(width, height, depth) * 0.06, 0.00005);
+  return <>
+    {placement.kind === "SHELF" && <><Panel position={[0, 0, 0]} scale={[width, thin, depth]} color={color} emissive={selected ? selectedSurface : undefined} />
+      <Panel position={[0, thin * 1.2, depth / 2]} scale={[width, thin * 1.8, thin]} color={selected ? selectedOutline : trim} /></>}
+    {placement.kind === "BASKET" && <><Panel position={[0, -height * 0.34, 0]} scale={[width, thin, depth]} color={color} emissive={selected ? selectedSurface : undefined} />
+      <Panel position={[-width / 2, 0, 0]} scale={[thin, height * 0.68, depth]} color={color} /><Panel position={[width / 2, 0, 0]} scale={[thin, height * 0.68, depth]} color={color} />
+      <Panel position={[0, 0, -depth / 2]} scale={[width, height * 0.68, thin]} color={color} /></>}
+    {placement.kind === "COMPARTMENT" && <><Panel position={[0, 0, 0]} scale={[width, height * 0.82, depth]} color={color} transparent opacity={selected ? 0.82 : 0.62} emissive={selected ? selectedSurface : undefined} />
+      <Panel position={[0, 0, depth / 2]} scale={[thin, height * 0.72, thin]} color={selected ? selectedOutline : trim} /></>}
+    {placement.kind === "RACK" && <><Panel position={[0, -height * 0.34, 0]} scale={[width, thin, depth]} color={color} emissive={selected ? selectedSurface : undefined} />
+      {([-1, 1] as const).flatMap((x) => ([-1, 1] as const).map((z) => <Panel key={`${x}:${z}`} position={[x * width / 2, 0, z * depth / 2]} scale={[thin, height, thin]} color={color} />))}
+      <Panel position={[0, height * 0.05, 0]} scale={[width, thin, depth]} color={color} /></>}
+    {selected && <SelectionOutline size={placement.size} />}
+  </>;
+}
+
+function StorageMeshes({ equipment, shelves, selected, mode, onSelect }: {
+  equipment: RefrigerationEquipment; shelves: readonly RefrigerationShelf[]; selected?: string; mode: RefrigerationInspectionMode; onSelect: (shelfId: string) => void;
 }) {
-  const heights = refrigerationShelfHeights(equipment.category, shelves.length);
-  const width = equipment.category === "FREEZER" ? 2.25 : equipment.category === "COLD_ROOM" ? 2.85 : 1.28;
-  const depth = equipment.category === "FREEZER" ? 1.05 : equipment.category === "COLD_ROOM" ? 2.05 : 0.86;
-  const front = equipment.category === "FREEZER" ? 0 : equipment.category === "COLD_ROOM" ? 0.12 : 0.06;
-  return <>{shelves.map((shelf, index) => {
-    const active = shelf.lifecycleStatus === "ACTIVE";
-    return <group key={shelf.shelfId} name={`shelf:${shelf.shelfId}`} position={[0, heights[index], front]}
-      userData={{ shelfId: shelf.shelfId, stableKey: shelf.shelfId }}
-      onClick={(event: ThreeEvent<MouseEvent>) => {
-        event.stopPropagation();
-        if (event.delta < 5) onSelect(shelf.shelfId);
-      }}>
-      <Panel position={[0, 0, 0]} scale={[width, 0.055, depth]}
-        color={selected === shelf.shelfId ? selectedColor : active ? shelfColor : "#657985"} />
-      <Panel position={[0, 0.075, depth / 2]} scale={[width, 0.12, 0.035]}
-        color={selected === shelf.shelfId ? "#67e8f9" : trim} />
-      {equipment.category === "FREEZER" && <>
-        <Panel position={[-width / 2, 0.16, 0]} scale={[0.035, 0.3, depth]} color={trim} />
-        <Panel position={[width / 2, 0.16, 0]} scale={[0.035, 0.3, depth]} color={trim} />
-      </>}
+  const placements = useMemo(() => resolveStorageLayout(equipment, shelves), [equipment, shelves]);
+  if (mode === "exterior") return null;
+  const geometry = resolveEquipmentGeometry(equipment);
+  return <>{placements.map((placement, index) => {
+    const isSelected = selected === placement.shelf.shelfId;
+    const offset: Position = mode === "exploded" ? [placement.position[0] * 0.22,
+      (index - (placements.length - 1) / 2) * Math.max(geometry.size[1] * 0.035, 0.015), geometry.size[2] * (0.48 + index % 3 * 0.09)] : [0, 0, 0];
+    const showLabel = isSelected || placements.length <= LABEL_BUDGET || index % Math.ceil(placements.length / LABEL_BUDGET) === 0;
+    return <group key={placement.shelf.shelfId} name={`shelf:${placement.shelf.shelfId}`}
+      position={[placement.position[0] + offset[0], placement.position[1] + offset[1], placement.position[2] + offset[2]]}
+      userData={{ shelfId: placement.shelf.shelfId, stableKey: placement.shelf.shelfId, storageKind: placement.kind, rackGroup: placement.rackGroup, storagePosition: placement.label }}
+      onClick={(event: ThreeEvent<MouseEvent>) => { event.stopPropagation(); if (event.delta < 5) onSelect(placement.shelf.shelfId); }}>
+      <StorageShape placement={placement} selected={isSelected} />
+      {showLabel && <Html center position={[0, placement.size[1] * 0.64, placement.size[2] * 0.58]} distanceFactor={7} style={{ pointerEvents: "none" }}>
+        <div className={`whitespace-nowrap rounded-md border px-2 py-1 text-[11px] font-semibold shadow-lg backdrop-blur-sm ${isSelected
+          ? "border-fuchsia-200 bg-indigo-950/95 text-fuchsia-100" : "border-white/20 bg-slate-950/80 text-slate-100"}`}>
+          {placement.label}{placement.rackGroup ? ` · Rack ${placement.rackGroup}` : ""}
+        </div></Html>}
     </group>;
   })}</>;
 }
 
-function RefrigeratorHousing() {
-  return <>
-    <Panel position={[-0.82, 1.35, 0]} scale={[0.11, 2.7, 1.35]} />
-    <Panel position={[0.82, 1.35, 0]} scale={[0.11, 2.7, 1.35]} />
-    <Panel position={[0, 2.65, 0]} scale={[1.75, 0.1, 1.35]} color={trim} />
-    <Panel position={[0, 0.08, 0]} scale={[1.75, 0.16, 1.35]} color={shellDark} />
-    <Panel position={[0, 1.35, -0.64]} scale={[1.55, 2.45, 0.07]} color={interior} />
-    <Panel position={[0, 1.47, 0.69]} scale={[1.5, 2.25, 0.055]} color="#89c9dc" transparent opacity={0.26} />
-    <Panel position={[0.66, 1.48, 0.74]} scale={[0.055, 1.42, 0.06]} color="#dce8eb" />
-    <Panel position={[0, 0.2, 0.7]} scale={[1.5, 0.16, 0.08]} color={shellDark} />
-  </>;
-}
-
-function FreezerHousing() {
-  return <>
-    <Panel position={[0, 0.68, -0.72]} scale={[2.8, 1.35, 0.1]} />
-    <Panel position={[-1.35, 0.68, 0]} scale={[0.1, 1.35, 1.55]} />
-    <Panel position={[1.35, 0.68, 0]} scale={[0.1, 1.35, 1.55]} />
-    <Panel position={[0, 0.08, 0]} scale={[2.8, 0.16, 1.55]} color={shellDark} />
-    <Panel position={[-0.69, 1.39, 0]} scale={[1.3, 0.06, 1.44]} color="#8bc7d7" transparent opacity={0.3} />
-    <Panel position={[0.69, 1.39, 0]} scale={[1.3, 0.06, 1.44]} color="#8bc7d7" transparent opacity={0.3} />
-    <Panel position={[0, 0.58, 0.75]} scale={[2.55, 0.94, 0.07]} color="#526978" />
-    <Panel position={[0, 0.12, 0.8]} scale={[1.25, 0.12, 0.08]} color="#111c25" />
-  </>;
-}
-
-function ColdRoomHousing() {
-  return <>
-    <Panel position={[-1.76, 1.45, 0]} scale={[0.1, 2.9, 2.8]} color="#8b9ba5" />
-    <Panel position={[1.76, 1.45, 0]} scale={[0.1, 2.9, 2.8]} color="#8b9ba5" />
-    <Panel position={[0, 2.85, 0]} scale={[3.6, 0.1, 2.8]} color={trim} />
-    <Panel position={[0, 0.08, 0]} scale={[3.6, 0.16, 2.8]} color={shellDark} />
-    <Panel position={[0, 1.45, -1.36]} scale={[3.42, 2.7, 0.08]} color={interior} />
-    <Panel position={[-1.1, 1.45, 1.4]} scale={[1.3, 2.55, 0.08]} color="#93a5af" />
-    <Panel position={[1.1, 1.45, 1.4]} scale={[1.3, 2.55, 0.08]} color="#93a5af" />
-    <Panel position={[0, 2.68, 1.4]} scale={[0.92, 0.1, 0.08]} color="#93a5af" />
-    <Panel position={[0, 1.38, 1.43]} scale={[0.88, 2.42, 0.055]} color="#8bc7d7" transparent opacity={0.22} />
-    <Panel position={[0.35, 1.42, 1.5]} scale={[0.055, 1.5, 0.06]} color="#dce8eb" />
-    <group position={[0.95, 2.32, 1.5]}>
-      <Panel position={[0, 0, 0]} scale={[0.9, 0.62, 0.22]} color="#637987" />
-      <Fan position={[0, 0, 0.14]} />
-    </group>
-  </>;
-}
-
-export function RefrigerationEquipmentModel({ equipment, shelves, position, selection, onSelect }: {
-  equipment: RefrigerationEquipment;
-  shelves: readonly RefrigerationShelf[];
-  position: Position;
-  selection?: Selection;
-  onSelect: (selection: Selection) => void;
+export function RefrigerationEquipmentModel({ equipment, shelves, position, selection, mode = "exterior", onSelect }: {
+  equipment: RefrigerationEquipment; shelves: readonly RefrigerationShelf[]; position: Position; selection?: Selection; mode?: RefrigerationInspectionMode; onSelect: (selection: Selection) => void;
 }) {
   const selected = selection?.equipmentId === equipment.equipmentId;
+  const geometry = resolveEquipmentGeometry(equipment);
   return <group name={`equipment:${equipment.equipmentId}`} position={position}
-    userData={{ category: equipment.category, equipmentId: equipment.equipmentId }}
-    onClick={(event: ThreeEvent<MouseEvent>) => {
-      event.stopPropagation();
-      if (event.delta < 5) onSelect({ equipmentId: equipment.equipmentId });
-    }}>
-    {equipment.category === "FREEZER" ? <FreezerHousing />
-      : equipment.category === "REFRIGERATOR" ? <RefrigeratorHousing /> : <ColdRoomHousing />}
-    <ShelfMeshes equipment={equipment} shelves={shelves}
-      selected={selected ? selection?.shelfId : undefined}
+    userData={{ category: equipment.category, physicalModel: geometry.physicalModel, equipmentId: equipment.equipmentId,
+      representativeConstruction: geometry.representativeConstruction, representativeDimensions: geometry.representativeDimensions }}
+    onClick={(event: ThreeEvent<MouseEvent>) => { event.stopPropagation(); if (event.delta < 5) onSelect({ equipmentId: equipment.equipmentId }); }}>
+    <EquipmentHousing geometry={geometry} mode={mode} />
+    <StorageMeshes equipment={equipment} shelves={shelves} mode={mode} selected={selected ? selection?.shelfId : undefined}
       onSelect={(shelfId) => onSelect({ equipmentId: equipment.equipmentId, shelfId })} />
-    {selected && <Panel position={[0, 0.025, 0]} scale={[categorySize[equipment.category][0] + 0.2, 0.035,
-      categorySize[equipment.category][2] + 0.2]} color={selectedColor} />}
+    {selected && !selection?.shelfId && <Panel position={[0, Math.max(geometry.size[1] * 0.006, 0.0001), 0]}
+      scale={[geometry.size[0] * 1.04, Math.max(geometry.size[1] * 0.012, 0.0002), geometry.size[2] * 1.04]} color={selectedOutline} emissive={selectedOutline} />}
   </group>;
 }
 
-function CameraRig({ equipment, positions, selectedEquipmentId, resetToken }: {
-  equipment: readonly RefrigerationEquipment[];
-  positions: readonly Position[];
-  selectedEquipmentId?: string;
-  resetToken: number;
+type CameraCommand = { revision: number; preset: RefrigerationCameraPreset; scope: "all" | "selection" | "storage" };
+function CameraRig({ equipment, shelves, positions, selection, command, mode }: {
+  equipment: readonly RefrigerationEquipment[]; shelves: Readonly<Record<string, RefrigerationShelf[]>>; positions: readonly Position[];
+  selection?: Selection; command: CameraCommand; mode: RefrigerationInspectionMode;
 }) {
   const controls = useRef<ComponentRef<typeof OrbitControls>>(null);
   const camera = useThree((state) => state.camera);
   const invalidate = useThree((state) => state.invalidate);
-
   useLayoutEffect(() => {
     if (!(camera instanceof PerspectiveCamera) || !controls.current || !equipment.length) return;
-    const selectedIndex = equipment.findIndex((row) => row.equipmentId === selectedEquipmentId);
+    const selectedIndex = equipment.findIndex((row) => row.equipmentId === selection?.equipmentId);
+    const selectedEquipment = selectedIndex >= 0 ? equipment[selectedIndex] : undefined;
+    const selectedPosition = selectedIndex >= 0 ? positions[selectedIndex] : undefined;
     const bounds = new Box3();
     const start = new Vector3();
     const end = new Vector3();
-    equipment.forEach((row, index) => {
-      if (selectedIndex >= 0 && index !== selectedIndex) return;
+    if (command.scope === "storage" && selectedEquipment && selectedPosition && selection?.shelfId) {
+      const placements = resolveStorageLayout(selectedEquipment, shelves[selectedEquipment.equipmentId.toLowerCase()] ?? []);
+      const placementIndex = placements.findIndex((row) => row.shelf.shelfId === selection.shelfId);
+      const placement = placements[placementIndex];
+      if (placement) {
+        const geometry = resolveEquipmentGeometry(selectedEquipment);
+        const explodedOffset = mode === "exploded" ? new Vector3(
+          placement.position[0] * 0.22,
+          (placementIndex - (placements.length - 1) / 2) * Math.max(geometry.size[1] * 0.035, 0.015),
+          geometry.size[2] * (0.48 + placementIndex % 3 * 0.09),
+        ) : new Vector3();
+        const center = new Vector3(selectedPosition[0] + placement.position[0], placement.position[1], selectedPosition[2] + placement.position[2]).add(explodedOffset);
+        start.copy(center).sub(new Vector3(...placement.size).multiplyScalar(0.65));
+        end.copy(center).add(new Vector3(...placement.size).multiplyScalar(0.65));
+        bounds.expandByPoint(start).expandByPoint(end);
+      }
+    }
+    if (bounds.isEmpty()) equipment.forEach((row, index) => {
+      if (command.scope !== "all" && selectedIndex >= 0 && index !== selectedIndex) return;
       const position = positions[index];
       if (!position) return;
-      const size = categorySize[row.category];
+      const size = resolveEquipmentGeometry(row).size;
       start.set(position[0] - size[0] / 2, 0, position[2] - size[2] / 2);
       end.set(position[0] + size[0] / 2, size[1], position[2] + size[2] / 2);
       bounds.expandByPoint(start).expandByPoint(end);
     });
     const sphere = bounds.getBoundingSphere(new Sphere());
-    const radius = Math.max(1.3, sphere.radius);
+    const radius = Math.max(0.08, sphere.radius);
+    const direction = command.preset === "front" ? new Vector3(0, 0.08, 1) : command.preset === "side" ? new Vector3(1, 0.08, 0)
+      : command.preset === "top" ? new Vector3(0.001, 1, 0.001) : new Vector3(1.5, 1.05, 1.75);
     controls.current.target.copy(sphere.center);
-    camera.position.copy(sphere.center).add(new Vector3(1.5, 1.05, 1.75).normalize().multiplyScalar(radius * 2.65));
-    camera.near = Math.max(0.02, radius / 100);
-    camera.far = Math.max(100, radius * 20);
+    camera.position.copy(sphere.center).add(direction.normalize().multiplyScalar(radius * (command.scope === "storage" ? 3.1 : 2.65)));
+    camera.near = Math.max(0.0001, radius / 150);
+    camera.far = Math.max(100, radius * 25);
     camera.updateProjectionMatrix();
-    controls.current.minDistance = radius * 0.55;
-    controls.current.maxDistance = radius * 8;
+    controls.current.minDistance = radius * 0.35;
+    controls.current.maxDistance = Math.max(radius * 10, 2);
     controls.current.update();
     invalidate();
-  }, [camera, equipment, invalidate, positions, resetToken, selectedEquipmentId]);
-
-  return <OrbitControls ref={controls} makeDefault enableDamping dampingFactor={0.16}
-    minPolarAngle={0.05} maxPolarAngle={Math.PI / 2 - 0.025} screenSpacePanning />;
+  }, [camera, command, equipment, invalidate, mode, positions, selection, shelves]);
+  return <OrbitControls ref={controls} makeDefault enableDamping dampingFactor={0.16} minPolarAngle={0.01} maxPolarAngle={Math.PI / 2} screenSpacePanning />;
 }
 
 function ContextGuard({ onFailure }: { onFailure: (reason: GraphicsFailure) => void }) {
   const canvas = useThree((state) => state.gl.domElement);
   useEffect(() => {
-    const lost = (event: Event) => {
-      event.preventDefault();
-      console.error("[Refrigeration 3D] WebGL context lost.");
-      onFailure("context");
-    };
+    const lost = (event: Event) => { event.preventDefault(); console.error("[Refrigeration 3D] WebGL context lost."); onFailure("context"); };
     canvas.addEventListener("webglcontextlost", lost);
     return () => canvas.removeEventListener("webglcontextlost", lost);
   }, [canvas, onFailure]);
   return null;
 }
-
-class GraphicsBoundary extends Component<{
-  children: ReactNode;
-  onFailure: (reason: GraphicsFailure) => void;
-}, { failed: boolean }> {
+class GraphicsBoundary extends Component<{ children: ReactNode; onFailure: (reason: GraphicsFailure) => void }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
-  componentDidCatch(error: unknown) {
-    console.error("[Refrigeration 3D] Scene rendering failed.", error);
-    this.props.onFailure("scene");
-  }
+  componentDidCatch(error: unknown) { console.error("[Refrigeration 3D] Scene rendering failed.", error); this.props.onFailure("scene"); }
   render() { return this.state.failed ? null : this.props.children; }
 }
-
 function FailureSignal({ onFailure }: { onFailure: (reason: GraphicsFailure) => void }) {
-  useEffect(() => {
-    console.error("[Refrigeration 3D] WebGL2 initialization is unavailable.");
-    onFailure("initialization");
-  }, [onFailure]);
+  useEffect(() => { console.error("[Refrigeration 3D] WebGL2 initialization is unavailable."); onFailure("initialization"); }, [onFailure]);
   return <div className="grid h-full place-content-center text-sm text-slate-300" role="status">Checking 3D graphics…</div>;
 }
-
 export function hasRefrigerationWebGLSupport() {
   try {
-    const canvas = document.createElement("canvas");
-    const context = canvas.getContext("webgl2");
+    const context = document.createElement("canvas").getContext("webgl2");
     if (!context) return false;
     context.getExtension("WEBGL_lose_context")?.loseContext();
     return true;
-  } catch (error) {
-    console.error("[Refrigeration 3D] WebGL2 capability check failed.", error);
-    return false;
-  }
+  } catch (error) { console.error("[Refrigeration 3D] WebGL2 capability check failed.", error); return false; }
 }
 
 export function RefrigerationThreeView({ tenantId, siteId, operatingMode, telemetry, onGraphicsFailure }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<Selection>();
-  const [resetToken, setResetToken] = useState(0);
+  const [mode, setMode] = useState<RefrigerationInspectionMode>("exterior");
+  const [cameraCommand, setCameraCommand] = useState<CameraCommand>({ revision: 0, preset: "perspective", scope: "all" });
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [graphicsAvailable] = useState(hasRefrigerationWebGLSupport);
-  const positions = useMemo(() => refrigerationEquipmentPositions(telemetry.equipment.length), [telemetry.equipment.length]);
-
+  const positions = useMemo(() => refrigerationEquipmentPositions(telemetry.equipment), [telemetry.equipment]);
   const selectedEquipment = telemetry.equipment.find((row) => row.equipmentId === selection?.equipmentId);
-  const selectedShelves = selectedEquipment ? telemetry.shelves[selectedEquipment.equipmentId.toLowerCase()] ?? [] : [];
+  const selectedShelves = selectedEquipment ? eligibleShelves(telemetry.shelves[selectedEquipment.equipmentId.toLowerCase()] ?? []) : [];
   const selectedShelf = selectedShelves.find((row) => row.shelfId === selection?.shelfId);
+  const selectedGeometry = selectedEquipment ? resolveEquipmentGeometry(selectedEquipment) : undefined;
+  const reducedLabels = mode !== "exterior" && selectedShelves.length > LABEL_BUDGET;
 
-  useEffect(() => setSelection(undefined), [tenantId, siteId, operatingMode]);
+  useEffect(() => {
+    setSelection(undefined); setMode("exterior");
+    setCameraCommand((current) => ({ revision: current.revision + 1, preset: "perspective", scope: "all" }));
+  }, [tenantId, siteId, operatingMode]);
   useEffect(() => {
     if (!selection) return;
     const equipment = telemetry.equipment.find((row) => row.equipmentId === selection.equipmentId);
-    const shelves = equipment ? telemetry.shelves[equipment.equipmentId.toLowerCase()] ?? [] : [];
-    if (!equipment || selection.shelfId && !shelves.some((row) => row.shelfId === selection.shelfId)) setSelection(undefined);
+    if (!equipment) { setSelection(undefined); return; }
+    const shelves = eligibleShelves(telemetry.shelves[equipment.equipmentId.toLowerCase()] ?? []);
+    if (selection.shelfId && !shelves.some((row) => row.shelfId === selection.shelfId)) setSelection({ equipmentId: equipment.equipmentId });
   }, [selection, telemetry.equipment, telemetry.shelves]);
-
   useEffect(() => {
     const update = () => setNativeFullscreen(document.fullscreenElement === container.current);
-    document.addEventListener("fullscreenchange", update);
-    return () => document.removeEventListener("fullscreenchange", update);
+    document.addEventListener("fullscreenchange", update); return () => document.removeEventListener("fullscreenchange", update);
   }, []);
-
   useEffect(() => {
     if (!expanded) return;
     const close = (event: KeyboardEvent) => { if (event.key === "Escape") setExpanded(false); };
-    window.addEventListener("keydown", close);
-    return () => window.removeEventListener("keydown", close);
+    window.addEventListener("keydown", close); return () => window.removeEventListener("keydown", close);
   }, [expanded]);
 
   const fail = useCallback((_reason: GraphicsFailure) => onGraphicsFailure(), [onGraphicsFailure]);
-
+  const selectStorage = (equipmentId: string, shelfId: string) => { setSelection({ equipmentId, shelfId }); if (mode === "exterior") setMode("cutaway"); };
+  const commandCamera = (preset: RefrigerationCameraPreset, scope: CameraCommand["scope"] = "selection") => {
+    setCameraCommand((current) => ({ revision: current.revision + 1, preset, scope }));
+  };
   async function toggleFullscreen() {
     if (expanded) { setExpanded(false); return; }
     if (nativeFullscreen) { await document.exitFullscreen().catch(() => undefined); return; }
-    try {
-      if (document.fullscreenEnabled && container.current?.requestFullscreen) {
-        await container.current.requestFullscreen();
-        return;
-      }
-    } catch {
-      // Use an in-page viewport when native fullscreen is unavailable.
-    }
+    try { if (document.fullscreenEnabled && container.current?.requestFullscreen) { await container.current.requestFullscreen(); return; } } catch { /* Use in-page fullscreen. */ }
     setExpanded(true);
   }
-
   const fullscreen = nativeFullscreen || expanded;
-  return <div ref={container}
-    className={`overflow-hidden border border-white/10 bg-slate-950 shadow-[0_18px_60px_rgba(0,0,0,0.35)] ${expanded ? "fixed inset-0 z-[100]" : "rounded-2xl"}`}>
+  return <div ref={container} className={`overflow-hidden border border-white/10 bg-slate-950 shadow-[0_18px_60px_rgba(0,0,0,0.35)] ${expanded ? "fixed inset-0 z-[100]" : "rounded-2xl"}`}>
     <div className="flex flex-wrap items-center gap-2 border-b border-white/10 bg-slate-900/95 p-3">
-      <div className="mr-auto min-w-0">
-        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-cyan-300">Refrigeration digital twin</p>
-        <p className="truncate text-sm text-slate-300">Representative industrial equipment · configured shelves</p>
-      </div>
+      <div className="mr-auto min-w-0"><p className="text-xs font-semibold uppercase tracking-[0.18em] text-cyan-300">Refrigeration digital twin</p>
+        <p className="truncate text-sm text-slate-300">Recorded construction where available · representative storage placement</p></div>
       <select aria-label="Select refrigeration equipment" value={selection?.equipmentId ?? ""}
         onChange={(event) => setSelection(event.target.value ? { equipmentId: event.target.value } : undefined)}
         className="max-w-60 rounded-lg border border-white/20 bg-slate-950 px-2 py-1.5 text-sm text-slate-100">
-        <option value="">All equipment</option>
-        {telemetry.equipment.map((row) => <option key={row.equipmentId} value={row.equipmentId}>{row.displayName}</option>)}
+        <option value="">All equipment</option>{telemetry.equipment.map((row) => <option key={row.equipmentId} value={row.equipmentId}>{row.displayName}</option>)}
       </select>
-      <BmsButton type="button" size="sm" variant="secondary" onClick={() => setResetToken((value) => value + 1)}>
-        <RotateCcw className="h-4 w-4" /> Reset camera
-      </BmsButton>
+      <div role="group" aria-label="3D inspection mode" className="flex rounded-lg border border-white/10 bg-slate-950 p-0.5">
+        {(["exterior", "cutaway", "exploded"] as const).map((value) => <BmsButton key={value} type="button" size="sm" variant={mode === value ? "primary" : "ghost"}
+          aria-pressed={mode === value} onClick={() => setMode(value)}>{value[0].toUpperCase() + value.slice(1)}</BmsButton>)}
+      </div>
+      <BmsButton type="button" size="sm" variant="secondary" onClick={() => commandCamera("perspective", "all")}><RotateCcw className="h-4 w-4" /> Reset camera</BmsButton>
       <BmsButton type="button" size="sm" variant="secondary" onClick={() => void toggleFullscreen()}>
-        {fullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
-        {fullscreen ? "Exit full screen" : "Full screen"}
+        {fullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}{fullscreen ? "Exit full screen" : "Full screen"}
       </BmsButton>
     </div>
-    <div className={fullscreen ? "flex h-[calc(100dvh-4.5rem)] min-h-0 flex-col lg:flex-row" : "flex min-h-0 flex-col lg:flex-row"}>
-      <div className={fullscreen ? "relative min-h-80 flex-1" : "relative h-[clamp(24rem,62dvh,48rem)] min-w-0 flex-1"}
-        aria-label="Interactive 3D refrigeration equipment">
+    <div className="flex flex-wrap gap-2 border-b border-white/10 bg-slate-900/80 px-3 py-2" role="group" aria-label="3D camera presets">
+      {(["front", "top", "side", "perspective"] as const).map((preset) => <BmsButton key={preset} type="button" size="sm"
+        variant={cameraCommand.preset === preset && cameraCommand.scope !== "storage" ? "primary" : "ghost"} onClick={() => commandCamera(preset)}>
+        {preset[0].toUpperCase() + preset.slice(1)}</BmsButton>)}
+      <BmsButton type="button" size="sm" variant="secondary" disabled={!selectedShelf} onClick={() => commandCamera("perspective", "storage")}>
+        <Crosshair className="h-4 w-4" /> Focus selected</BmsButton>
+    </div>
+    <div className={fullscreen ? "flex h-[calc(100dvh-7.5rem)] min-h-0 flex-col lg:flex-row" : "flex min-h-0 flex-col lg:flex-row"}>
+      <div className={fullscreen ? "relative min-h-80 flex-1" : "relative h-[clamp(24rem,62dvh,48rem)] min-w-0 flex-1"} aria-label="Interactive 3D refrigeration equipment">
         {!graphicsAvailable ? <FailureSignal onFailure={fail} /> : <GraphicsBoundary onFailure={fail}>
-          <Canvas shadows dpr={[1, 1.5]} frameloop="demand" camera={{ fov: 42, position: [7, 5, 8] }}
-            fallback={<span>3D graphics require WebGL2 support.</span>} onPointerMissed={() => setSelection(undefined)}>
-            <color attach="background" args={["#07111d"]} />
-            <fog attach="fog" args={["#07111d", 14, 38]} />
-            <ambientLight intensity={0.65} color="#c7dcf2" />
-            <hemisphereLight args={["#dff5ff", "#263a49", 1.35]} />
-            <directionalLight position={[7, 11, 8]} intensity={2.7} color="#fff4df" castShadow
-              shadow-mapSize={[1024, 1024]} shadow-camera-near={0.1} shadow-camera-far={45} />
+          <Canvas shadows dpr={[1, 1.5]} frameloop="demand" camera={{ fov: 42, position: [7, 5, 8] }} fallback={<span>3D graphics require WebGL2 support.</span>}
+            onPointerMissed={() => setSelection(undefined)}>
+            <color attach="background" args={["#07111d"]} /><fog attach="fog" args={["#07111d", 14, 80]} />
+            <ambientLight intensity={0.65} color="#c7dcf2" /><hemisphereLight args={["#dff5ff", "#263a49", 1.35]} />
+            <directionalLight position={[7, 11, 8]} intensity={2.7} color="#fff4df" castShadow shadow-mapSize={[1024, 1024]} shadow-camera-near={0.1} shadow-camera-far={100} />
             <directionalLight position={[-8, 5, -6]} intensity={1.1} color="#78bfee" />
-            <mesh rotation-x={-Math.PI / 2} position={[0, -0.02, 0]} receiveShadow>
-              <planeGeometry args={[80, 80]} />
-              <meshStandardMaterial color="#101f2b" roughness={0.92} metalness={0.08} />
-            </mesh>
-            {telemetry.equipment.map((equipment, index) => <RefrigerationEquipmentModel key={equipment.equipmentId}
-              equipment={equipment} shelves={telemetry.shelves[equipment.equipmentId.toLowerCase()] ?? []}
-              position={positions[index] ?? [0, 0, 0]} selection={selection} onSelect={setSelection} />)}
-            <CameraRig equipment={telemetry.equipment} positions={positions}
-              selectedEquipmentId={selection?.equipmentId} resetToken={resetToken} />
+            <mesh rotation-x={-Math.PI / 2} position={[0, -0.02, 0]} receiveShadow><planeGeometry args={[200, 200]} />
+              <meshStandardMaterial color="#101f2b" roughness={0.92} metalness={0.08} /></mesh>
+            {telemetry.equipment.map((equipment, index) => <RefrigerationEquipmentModel key={equipment.equipmentId} equipment={equipment}
+              shelves={telemetry.shelves[equipment.equipmentId.toLowerCase()] ?? []} position={positions[index] ?? [0, 0, 0]} selection={selection} mode={mode}
+              onSelect={(next) => next.shelfId ? selectStorage(next.equipmentId, next.shelfId) : setSelection(next)} />)}
+            <CameraRig equipment={telemetry.equipment} shelves={telemetry.shelves} positions={positions} selection={selection} command={cameraCommand} mode={mode} />
             <ContextGuard onFailure={fail} />
           </Canvas>
         </GraphicsBoundary>}
       </div>
-      <aside className="max-h-72 overflow-y-auto border-t border-white/10 bg-slate-900/95 p-4 lg:max-h-none lg:w-80 lg:border-l lg:border-t-0"
-        aria-label="3D selection details">
-        {selectedEquipment ? <div className="space-y-4">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-lg font-semibold text-white">{selectedEquipment.displayName}</h3>
-              <BmsBadge>{categoryLabel[selectedEquipment.category]}</BmsBadge>
-            </div>
-            <p className="mt-1 text-xs text-slate-400">Representative model · {selectedEquipment.lifecycleStatus.toLowerCase()}</p>
-          </div>
-          <section aria-label={`${selectedEquipment.displayName} 3D shelves`}>
-            <h4 className="text-sm font-semibold text-slate-200">Configured shelves</h4>
-            {selectedShelves.length ? <div className="mt-2 grid gap-2">{selectedShelves.map((shelf) => <button
-              key={shelf.shelfId} type="button" aria-pressed={selectedShelf?.shelfId === shelf.shelfId}
-              onClick={() => setSelection({ equipmentId: selectedEquipment.equipmentId, shelfId: shelf.shelfId })}
+      <aside className="max-h-72 overflow-y-auto border-t border-white/10 bg-slate-900/95 p-4 lg:max-h-none lg:w-80 lg:border-l lg:border-t-0" aria-label="3D selection details">
+        {selectedEquipment && selectedGeometry ? <div className="space-y-4"><div>
+          <div className="flex flex-wrap items-center gap-2"><h3 className="text-lg font-semibold text-white">{selectedEquipment.displayName}</h3><BmsBadge>{categoryLabel[selectedEquipment.category]}</BmsBadge></div>
+          <p className="mt-1 text-sm text-slate-200">{modelLabel[selectedGeometry.physicalModel]}</p>
+          <div className="mt-2 flex flex-wrap gap-1.5 text-xs"><BmsBadge>{selectedGeometry.representativeConstruction ? "Representative construction" : "Recorded construction"}</BmsBadge>
+            <BmsBadge>{selectedGeometry.representativeDimensions ? "Representative/partial dimensions" : "Recorded dimensions"}</BmsBadge><BmsBadge>Representative storage layout</BmsBadge></div>
+          <p className="mt-2 text-xs text-slate-400">{selectedGeometry.size.map((value) => `${Math.round(value * 1000)} mm`).join(" × ")} · {selectedGeometry.doorCount} × {selectedGeometry.doorType.toLowerCase().replace("_", " ")}
+            {selectedGeometry.representativeDoors ? " (representative door detail)" : ""}</p>
+        </div><section aria-label={`${selectedEquipment.displayName} 3D storage`}><h4 className="text-sm font-semibold text-slate-200">Configured storage</h4>
+          {reducedLabels && <p className="mt-1 text-xs text-amber-200">Floating labels are reduced for readability; every storage position remains rendered and selectable here.</p>}
+          {selectedShelves.length ? <div className="mt-2 grid gap-2">{selectedShelves.map((shelf) => {
+            const configuration = shelf.storageConfiguration; const kind = configuration?.storageKind ?? "SHELF";
+            return <button key={shelf.shelfId} type="button" aria-pressed={selectedShelf?.shelfId === shelf.shelfId} onClick={() => selectStorage(selectedEquipment.equipmentId, shelf.shelfId)}
               className={`rounded-lg border px-3 py-2 text-left text-sm transition ${selectedShelf?.shelfId === shelf.shelfId
-                ? "border-cyan-300/60 bg-cyan-400/15 text-cyan-100" : "border-white/10 bg-white/5 text-slate-200 hover:bg-white/10"}`}>
-              <span className="block font-medium">{shelf.displayName}</span>
-              <span className="text-xs text-slate-400">{shelf.lifecycleStatus.toLowerCase()}</span>
-            </button>)}</div> : <p className="mt-2 text-sm text-slate-400">No configured shelves.</p>}
-          </section>
-          {selectedShelf && <p className="rounded-lg border border-cyan-300/20 bg-cyan-400/10 p-3 text-sm text-cyan-100">
-            Selected shelf: <strong>{selectedShelf.displayName}</strong>
-          </p>}
-        </div> : <div className="grid min-h-40 place-content-center text-center">
-          <p className="font-medium text-slate-200">Select equipment</p>
-          <p className="mt-1 text-sm text-slate-400">Choose a model or use the equipment selector to inspect its configured shelves.</p>
-        </div>}
+                ? "border-fuchsia-300/70 bg-indigo-500/25 text-fuchsia-50" : "border-white/10 bg-white/5 text-slate-200 hover:bg-white/10"}`}>
+              <span className="block font-medium">{configuration?.storagePosition ?? shelf.displayName}</span>
+              <span className="text-xs text-slate-400">{storageLabel[kind]}{configuration?.rackGroup ? ` · Rack ${configuration.rackGroup}` : ""}{configuration?.storageKind == null ? " · representative kind" : ""}</span>
+            </button>;
+          })}</div> : <p className="mt-2 text-sm text-slate-400">No eligible configured storage.</p>}
+        </section>{selectedShelf && <p className="rounded-lg border border-fuchsia-300/30 bg-indigo-500/15 p-3 text-sm text-fuchsia-100">Selected storage: <strong>{selectedShelf.storageConfiguration?.storagePosition ?? selectedShelf.displayName}</strong></p>}
+        </div> : <div className="grid min-h-40 place-content-center text-center"><Box className="mx-auto mb-2 h-6 w-6 text-cyan-300" /><p className="font-medium text-slate-200">Select equipment</p>
+          <p className="mt-1 text-sm text-slate-400">Choose a model to inspect its recorded construction and configured storage.</p></div>}
       </aside>
     </div>
-    <p className="border-t border-white/10 bg-slate-900 px-3 py-2 text-xs text-slate-400">
-      Drag to rotate · scroll or pinch to zoom · right-drag or two-finger drag to pan
-    </p>
+    <p className="border-t border-white/10 bg-slate-900 px-3 py-2 text-xs text-slate-400">Drag to rotate · scroll or pinch to zoom · right-drag or two-finger drag to pan</p>
   </div>;
 }
