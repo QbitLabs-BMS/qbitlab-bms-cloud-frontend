@@ -4,6 +4,24 @@ export type RefrigerationLifecycle = "ACTIVE" | "INACTIVE" | "DECOMMISSIONED";
 export type RefrigerationCategory = "FREEZER" | "REFRIGERATOR" | "COLD_ROOM";
 export type RefrigerationLifecycleAction = "activate" | "deactivate" | "decommission";
 export type RefrigerationOperatingMode = "PRODUCTION" | "DEMO";
+export type RefrigerationPhysicalModel = "UPRIGHT_CABINET" | "CHEST" | "WALK_IN_ROOM";
+export type RefrigerationDoorType = "SOLID" | "GLASS" | "TOP_LID" | "SLIDING";
+export type RefrigerationStorageKind = "SHELF" | "BASKET" | "COMPARTMENT" | "RACK";
+
+export type RefrigerationPhysicalConfiguration = {
+  physicalModel?: RefrigerationPhysicalModel | null;
+  doorType?: RefrigerationDoorType | null;
+  doorCount?: number | null;
+  widthMm?: number | null;
+  heightMm?: number | null;
+  depthMm?: number | null;
+};
+
+export type RefrigerationStorageConfiguration = {
+  storageKind?: RefrigerationStorageKind | null;
+  rackGroup?: string | null;
+  storagePosition?: string | null;
+};
 
 export type RefrigerationEquipment = {
   equipmentId: string;
@@ -13,6 +31,7 @@ export type RefrigerationEquipment = {
   category: RefrigerationCategory;
   lifecycleStatus: RefrigerationLifecycle;
   operatingMode: RefrigerationOperatingMode;
+  physicalConfiguration?: RefrigerationPhysicalConfiguration | null;
 };
 
 export type RefrigerationShelf = {
@@ -20,10 +39,15 @@ export type RefrigerationShelf = {
   equipmentId: string;
   displayName: string;
   lifecycleStatus: RefrigerationLifecycle;
+  storageConfiguration?: RefrigerationStorageConfiguration | null;
 };
 
-type ShelfDetails = Pick<RefrigerationShelf, "displayName">;
-type EquipmentDetails = Pick<RefrigerationEquipment, "displayName" | "category">;
+type ShelfDetails = Pick<RefrigerationShelf, "displayName"> & {
+  storageConfiguration?: RefrigerationStorageConfiguration | null;
+};
+type EquipmentDetails = Pick<RefrigerationEquipment, "displayName" | "category"> & {
+  physicalConfiguration?: RefrigerationPhysicalConfiguration | null;
+};
 type EquipmentRegistration = EquipmentDetails & { operatingMode?: RefrigerationOperatingMode };
 
 export type RefrigerationMutation =
@@ -38,6 +62,9 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const categories = new Set(["FREEZER", "REFRIGERATOR", "COLD_ROOM"]);
 const lifecycles = new Set(["ACTIVE", "INACTIVE", "DECOMMISSIONED"]);
 const operatingModes = new Set<RefrigerationOperatingMode>(["PRODUCTION", "DEMO"]);
+const physicalModels = new Set<RefrigerationPhysicalModel>(["UPRIGHT_CABINET", "CHEST", "WALK_IN_ROOM"]);
+const doorTypes = new Set<RefrigerationDoorType>(["SOLID", "GLASS", "TOP_LID", "SLIDING"]);
+const storageKinds = new Set<RefrigerationStorageKind>(["SHELF", "BASKET", "COMPARTMENT", "RACK"]);
 const lifecycleResults: Record<RefrigerationLifecycleAction, RefrigerationLifecycle> = {
   activate: "ACTIVE",
   deactivate: "INACTIVE",
@@ -52,16 +79,75 @@ function validLifecycleRecord(value: RefrigerationEquipment | RefrigerationShelf
   return value && typeof value.displayName === "string" && lifecycles.has(value.lifecycleStatus);
 }
 
+function optionalEnum<T extends string>(value: unknown, values: Set<T>) {
+  return value === undefined || value === null || (typeof value === "string" && values.has(value as T));
+}
+
+function optionalInteger(value: unknown, minimum: number, maximum: number) {
+  return value === undefined || value === null
+    || (typeof value === "number" && Number.isInteger(value) && value >= minimum && value <= maximum);
+}
+
+function validPhysicalConfiguration(value: unknown): value is RefrigerationPhysicalConfiguration | null | undefined {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== "object" || Array.isArray(value)) return false;
+  const configuration = value as RefrigerationPhysicalConfiguration;
+  return optionalEnum(configuration.physicalModel, physicalModels)
+    && optionalEnum(configuration.doorType, doorTypes)
+    && optionalInteger(configuration.doorCount, 1, 100)
+    && optionalInteger(configuration.widthMm, 1, 50_000)
+    && optionalInteger(configuration.heightMm, 1, 50_000)
+    && optionalInteger(configuration.depthMm, 1, 50_000)
+    && (configuration.doorCount === undefined || configuration.doorCount === null
+      || (configuration.doorType !== undefined && configuration.doorType !== null))
+    && (configuration.doorType !== "TOP_LID"
+      || configuration.physicalModel === undefined || configuration.physicalModel === null
+      || configuration.physicalModel === "CHEST");
+}
+
+function optionalStorageText(value: unknown) {
+  return value === undefined || value === null
+    || (typeof value === "string" && value.length <= 100 && value.length > 0 && value.trim() === value);
+}
+
+function validStorageConfiguration(value: unknown): value is RefrigerationStorageConfiguration | null | undefined {
+  if (value === undefined || value === null) return true;
+  if (typeof value !== "object" || Array.isArray(value)) return false;
+  const configuration = value as RefrigerationStorageConfiguration;
+  return optionalEnum(configuration.storageKind, storageKinds)
+    && optionalStorageText(configuration.rackGroup)
+    && optionalStorageText(configuration.storagePosition);
+}
+
 function validEquipment(value: RefrigerationEquipment, tenantId: string, siteId: string, equipmentId?: string) {
   return validLifecycleRecord(value) && typeof value.equipmentId === "string" && uuid.test(value.equipmentId)
     && sameId(value.tenantId, tenantId) && sameId(value.siteId, siteId)
     && (equipmentId === undefined || sameId(value.equipmentId, equipmentId))
-    && categories.has(value.category) && operatingModes.has(value.operatingMode);
+    && categories.has(value.category) && operatingModes.has(value.operatingMode)
+    && validPhysicalConfiguration(value.physicalConfiguration);
 }
 
 function validShelf(value: RefrigerationShelf, equipmentId: string, shelfId?: string) {
   return validLifecycleRecord(value) && typeof value.shelfId === "string" && uuid.test(value.shelfId)
-    && sameId(value.equipmentId, equipmentId) && (shelfId === undefined || sameId(value.shelfId, shelfId));
+    && sameId(value.equipmentId, equipmentId) && (shelfId === undefined || sameId(value.shelfId, shelfId))
+    && validStorageConfiguration(value.storageConfiguration);
+}
+
+const physicalFields = ["physicalModel", "doorType", "doorCount", "widthMm", "heightMm", "depthMm"] as const;
+const storageFields = ["storageKind", "rackGroup", "storagePosition"] as const;
+
+function configurationMatches(
+  expected: RefrigerationPhysicalConfiguration | RefrigerationStorageConfiguration | null,
+  actual: RefrigerationPhysicalConfiguration | RefrigerationStorageConfiguration | null | undefined,
+  fields: readonly string[],
+) {
+  if (expected === null || fields.every((field) => (expected as Record<string, unknown>)[field] === undefined
+    || (expected as Record<string, unknown>)[field] === null)) {
+    return actual === undefined || actual === null;
+  }
+  if (actual === undefined || actual === null) return false;
+  return fields.every((field) => ((expected as Record<string, unknown>)[field] ?? null)
+    === ((actual as Record<string, unknown>)[field] ?? null));
 }
 
 function refrigerationPath(tenantId: string, siteId: string) {
@@ -117,6 +203,14 @@ export async function loadRefrigerationShelves(tenantId: string, siteId: string,
 export async function submitRefrigerationMutation(
   tenantId: string, siteId: string, mutation: RefrigerationMutation, signal: AbortSignal,
 ) {
+  if ("details" in mutation) {
+    if ("physicalConfiguration" in mutation.details && !validPhysicalConfiguration(mutation.details.physicalConfiguration)) {
+      throw new Error("Invalid refrigeration physical configuration.");
+    }
+    if ("storageConfiguration" in mutation.details && !validStorageConfiguration(mutation.details.storageConfiguration)) {
+      throw new Error("Invalid refrigeration storage configuration.");
+    }
+  }
   const equipmentId = "equipmentId" in mutation ? mutation.equipmentId : undefined;
   const shelfId = "shelfId" in mutation ? mutation.shelfId : undefined;
   const isShelf = mutation.kind === "registerShelf" || shelfId !== undefined;
@@ -137,14 +231,18 @@ export async function submitRefrigerationMutation(
     signal.throwIfAborted();
     if (validShelf(shelf, equipmentId, shelfId)
       && (expectedLifecycle === undefined || shelf.lifecycleStatus === expectedLifecycle)
-      && (!("details" in mutation) || shelf.displayName === mutation.details.displayName)) return;
+      && (!("details" in mutation) || shelf.displayName === mutation.details.displayName)
+      && (!("details" in mutation && "storageConfiguration" in mutation.details)
+        || configurationMatches(mutation.details.storageConfiguration!, shelf.storageConfiguration, storageFields))) return;
   } else {
     const equipment = await api<RefrigerationEquipment>(path, request);
     signal.throwIfAborted();
     if (validEquipment(equipment, tenantId, siteId, equipmentId)
       && (expectedLifecycle === undefined || equipment.lifecycleStatus === expectedLifecycle)
       && (!("details" in mutation) || equipment.displayName === mutation.details.displayName)
-      && (!("details" in mutation && "category" in mutation.details) || equipment.category === mutation.details.category)) return;
+      && (!("details" in mutation && "category" in mutation.details) || equipment.category === mutation.details.category)
+      && (!("details" in mutation && "physicalConfiguration" in mutation.details)
+        || configurationMatches(mutation.details.physicalConfiguration!, equipment.physicalConfiguration, physicalFields))) return;
   }
   throw new Error("Invalid refrigeration mutation response.");
 }

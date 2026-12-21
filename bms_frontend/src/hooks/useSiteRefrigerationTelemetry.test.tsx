@@ -1,5 +1,6 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { RefrigerationEquipment, RefrigerationShelf } from "@/api/refrigeration";
 import { REFRIGERATION_REFRESH_EVENT, useSiteRefrigerationTelemetry } from "./useSiteRefrigerationTelemetry";
 
 const { request, clients, session, sessionListeners } = vi.hoisted(() => ({
@@ -43,7 +44,8 @@ const sensorId = "66666666-6666-6666-6666-666666666666";
 const channelId = "77777777-7777-7777-7777-777777777777";
 const mappingId = "88888888-8888-8888-8888-888888888888";
 const edgeId = "99999999-9999-9999-9999-999999999999";
-let shelfRows: Array<{ shelfId: string; equipmentId: string; displayName: string; lifecycleStatus: "ACTIVE" }>;
+let equipmentRow: RefrigerationEquipment;
+let shelfRows: RefrigerationShelf[];
 
 function measurement(measurementId: string, observedAt: string, value: number) {
   return { measurementId, edgeId, tenantId, siteId, sensorId, channelId, eventId: measurementId, observedAt,
@@ -55,6 +57,8 @@ function Probe() {
   const snapshot = useSiteRefrigerationTelemetry(tenantId, siteId, "PRODUCTION");
   return <div>
     <span>{Object.values(snapshot.shelves).flat().map((shelf) => shelf.displayName).join("|")}</span>
+    <span>{snapshot.equipment[0]?.physicalConfiguration?.physicalModel ?? "No physical model"}</span>
+    <span>{Object.values(snapshot.shelves).flat().map((shelf) => shelf.storageConfiguration?.storageKind ?? "No storage kind").join("|")}</span>
     <span>{snapshot.channels[0]?.measurement?.numericValue ?? "Unavailable"}</span>
     <span>{snapshot.connection}</span>
   </div>;
@@ -64,11 +68,14 @@ beforeEach(() => {
   clients.length = 0;
   session.authenticated = true;
   session.subject = "operator";
-  shelfRows = [{ shelfId: firstShelf, equipmentId, displayName: "Top shelf", lifecycleStatus: "ACTIVE" }];
+  equipmentRow = {
+    equipmentId, tenantId, siteId, displayName: "Fridge", category: "REFRIGERATOR", lifecycleStatus: "ACTIVE",
+    operatingMode: "PRODUCTION", physicalConfiguration: { physicalModel: "UPRIGHT_CABINET" },
+  };
+  shelfRows = [{ shelfId: firstShelf, equipmentId, displayName: "Top shelf", lifecycleStatus: "ACTIVE",
+    storageConfiguration: { storageKind: "SHELF" } }];
   request.mockReset().mockImplementation(async (path: string) => {
-    if (path.endsWith("/equipment?includeDecommissioned=false")) return [{
-      equipmentId, tenantId, siteId, displayName: "Fridge", category: "REFRIGERATOR", lifecycleStatus: "ACTIVE", operatingMode: "PRODUCTION",
-    }];
+    if (path.endsWith("/equipment?includeDecommissioned=false")) return [equipmentRow];
     if (path.endsWith(`/equipment/${equipmentId}/shelves`)) return shelfRows;
     if (path.endsWith(`/equipment/${equipmentId}/sensor-mappings`)) return [{
       mappingId, tenantId, siteId, sensorId, channelId, equipmentId, shelfId: firstShelf,
@@ -88,6 +95,8 @@ afterEach(() => { cleanup(); sessionListeners.clear(); });
 it("authenticates the production topic, orders live readings, and refreshes a newly added shelf without remounting", async () => {
   render(<Probe />);
   expect(await screen.findByText("Top shelf")).toBeInTheDocument();
+  expect(screen.getByText("UPRIGHT_CABINET")).toBeInTheDocument();
+  expect(screen.getByText("SHELF")).toBeInTheDocument();
   await waitFor(() => expect(clients[0].subscriptions).toHaveLength(1));
   expect(clients[0].connectHeaders).toEqual({ Authorization: "Bearer fictional-token" });
   expect(clients[0].subscriptions[0].topic).toBe(`/topic/tenants/${tenantId}/sites/${siteId}/refrigeration/measurements`);
@@ -100,8 +109,12 @@ it("authenticates the production topic, orders live readings, and refreshes a ne
     measurement: measurement("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "2026-12-19T00:01:00Z", 9) }) }));
   expect(screen.queryByText("9")).toBeNull();
 
-  shelfRows = [...shelfRows, { shelfId: secondShelf, equipmentId, displayName: "New lower shelf", lifecycleStatus: "ACTIVE" }];
+  equipmentRow = { ...equipmentRow, physicalConfiguration: { physicalModel: "CHEST", doorType: "TOP_LID" } };
+  shelfRows = [...shelfRows, { shelfId: secondShelf, equipmentId, displayName: "New lower shelf", lifecycleStatus: "ACTIVE",
+    storageConfiguration: { storageKind: "RACK", rackGroup: "B", storagePosition: "2" } }];
   act(() => window.dispatchEvent(new Event(REFRIGERATION_REFRESH_EVENT)));
   expect(await screen.findByText("Top shelf|New lower shelf")).toBeInTheDocument();
+  expect(screen.getByText("CHEST")).toBeInTheDocument();
+  expect(screen.getByText("SHELF|RACK")).toBeInTheDocument();
   expect(clients).toHaveLength(1);
 });

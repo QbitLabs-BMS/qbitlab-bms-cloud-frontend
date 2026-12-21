@@ -167,7 +167,7 @@ it("registers and edits equipment, refreshing inventory and the summary", async 
   fireEvent.click(await screen.findByRole("button", { name: "Register equipment" }));
   const form = dialog("Register equipment");
   const submit = form.getByRole("button", { name: "Register" });
-  fireEvent.change(form.getByRole("combobox", { name: "Category" }), { target: { value: "FREEZER" } });
+  fireEvent.change(form.getByRole("combobox", { name: "Refrigeration category" }), { target: { value: "FREEZER" } });
   changeName(form, "   ");
   expect(submit).toBeDisabled();
   changeName(form, "a".repeat(256));
@@ -183,7 +183,7 @@ it("registers and edits equipment, refreshing inventory and the summary", async 
   await select("New freezer");
   click("Edit equipment");
   const edit = dialog("Edit equipment");
-  fireEvent.change(edit.getByRole("combobox", { name: "Category" }), { target: { value: "COLD_ROOM" } });
+  fireEvent.change(edit.getByRole("combobox", { name: "Refrigeration category" }), { target: { value: "COLD_ROOM" } });
   changeName(edit, "Produce room");
   fireEvent.click(edit.getByRole("button", { name: "Save changes" }));
   expect(await screen.findByRole("heading", { name: "Produce room" })).toBeInTheDocument();
@@ -191,6 +191,49 @@ it("registers and edits equipment, refreshing inventory and the summary", async 
   expectRequest("GET", detail, 200);
   expectRequest("GET", shelvesPath, 200);
   expect(summary()).toEqual(["1", "0", "0", "1", "0", "1"]);
+});
+
+it("registers, replaces, displays, and explicitly clears physical configuration", async () => {
+  equipment = [];
+  const physicalConfiguration = {
+    physicalModel: "CHEST" as const, doorType: "TOP_LID" as const, doorCount: 2,
+    widthMm: 1200, heightMm: 900, depthMm: 800,
+  };
+  const configured = { ...freezer, physicalConfiguration };
+  const cleared = { ...configured, physicalConfiguration: null };
+  overrides.set(`POST ${root}`, () => { equipment = [configured]; return configured; });
+  overrides.set(`PUT ${detail}`, () => { equipment = [cleared]; return cleared; });
+  render(view());
+
+  fireEvent.click(await screen.findByRole("button", { name: "Register equipment" }));
+  const form = dialog("Register equipment");
+  changeName(form, configured.displayName);
+  fireEvent.change(form.getByRole("combobox", { name: "Refrigeration category" }), { target: { value: "FREEZER" } });
+  fireEvent.change(form.getByRole("combobox", { name: "Physical configuration" }), { target: { value: "replace" } });
+  const submit = form.getByRole("button", { name: "Register" });
+  expect(submit).toBeDisabled();
+  fireEvent.change(form.getByRole("combobox", { name: "Physical model" }), { target: { value: "UPRIGHT_CABINET" } });
+  fireEvent.change(form.getByRole("combobox", { name: "Door type" }), { target: { value: "TOP_LID" } });
+  expect(submit).toBeDisabled();
+  expect(form.getByText("Top lid is only valid for a chest physical model.")).toBeInTheDocument();
+  fireEvent.change(form.getByRole("combobox", { name: "Physical model" }), { target: { value: "CHEST" } });
+  fireEvent.change(form.getByRole("spinbutton", { name: "Door count" }), { target: { value: "2" } });
+  fireEvent.change(form.getByRole("spinbutton", { name: "Width (mm)" }), { target: { value: "1200" } });
+  fireEvent.change(form.getByRole("spinbutton", { name: "Height (mm)" }), { target: { value: "900" } });
+  fireEvent.change(form.getByRole("spinbutton", { name: "Depth (mm)" }), { target: { value: "800" } });
+  expect(submit).toBeEnabled();
+  fireEvent.click(submit);
+
+  await select();
+  expect(screen.getByRole("definition")).toHaveTextContent("Chest · Top lid · 2 doors · 1200 mm wide · 900 mm high · 800 mm deep");
+  expectRequest("POST", root, 201, { displayName: configured.displayName, category: "FREEZER", physicalConfiguration });
+
+  click("Edit equipment");
+  const edit = dialog("Edit equipment");
+  fireEvent.change(edit.getByRole("combobox", { name: "Physical configuration" }), { target: { value: "clear" } });
+  fireEvent.click(edit.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(screen.getByRole("definition")).toHaveTextContent("Not recorded"));
+  expectRequest("PUT", detail, 200, { displayName: configured.displayName, category: "FREEZER", physicalConfiguration: null });
 });
 
 it("registers and renames a shelf within its selected equipment", async () => {
@@ -204,15 +247,60 @@ it("registers and renames a shelf within its selected equipment", async () => {
   const form = dialog("Register shelf");
   changeName(form, shelf.displayName);
   fireEvent.click(form.getByRole("button", { name: "Register" }));
-  expect(await screen.findByRole("row", { name: /Top shelf Inactive/ })).toBeInTheDocument();
+  expect(await screen.findByRole("row", { name: /Top shelf Not recorded Inactive/ })).toBeInTheDocument();
   expectRequest("POST", shelvesPath, 201, { displayName: shelf.displayName });
 
   click("Edit shelf");
   const edit = dialog("Edit shelf");
   changeName(edit, renamed.displayName);
   fireEvent.click(edit.getByRole("button", { name: "Save changes" }));
-  expect(await screen.findByRole("row", { name: /Upper shelf Inactive/ })).toBeInTheDocument();
+  expect(await screen.findByRole("row", { name: /Upper shelf Not recorded Inactive/ })).toBeInTheDocument();
   expectRequest("PUT", shelfPath, 200, { displayName: renamed.displayName });
+});
+
+it("registers, displays, replaces, and explicitly clears shelf storage configuration", async () => {
+  const initialConfiguration = { storageKind: "RACK" as const, rackGroup: "A", storagePosition: "1" };
+  const replacement = { storageKind: "BASKET" as const, rackGroup: "B", storagePosition: "Lower" };
+  const configured = { ...shelf, storageConfiguration: initialConfiguration };
+  const replaced = { ...shelf, storageConfiguration: replacement };
+  const cleared = { ...shelf, storageConfiguration: null };
+  let update: RefrigerationShelf = replaced;
+  overrides.set(`POST ${shelvesPath}`, () => { shelves = [configured]; return configured; });
+  overrides.set(`PUT ${shelfPath}`, () => { shelves = [update]; return update; });
+  render(view());
+  await select();
+
+  click("Register shelf");
+  const form = dialog("Register shelf");
+  changeName(form, shelf.displayName);
+  fireEvent.change(form.getByRole("combobox", { name: "Storage configuration" }), { target: { value: "replace" } });
+  const submit = form.getByRole("button", { name: "Register" });
+  expect(submit).toBeDisabled();
+  fireEvent.change(form.getByRole("combobox", { name: "Storage kind" }), { target: { value: "RACK" } });
+  fireEvent.change(form.getByRole("textbox", { name: "Rack group" }), { target: { value: " A " } });
+  fireEvent.change(form.getByRole("textbox", { name: "Storage position" }), { target: { value: "1" } });
+  fireEvent.click(submit);
+  expect(await screen.findByRole("row", { name: /Top shelf Rack · Group A · Position 1 Inactive/ })).toBeInTheDocument();
+  expectRequest("POST", shelvesPath, 201, { displayName: shelf.displayName, storageConfiguration: initialConfiguration });
+
+  click("Edit shelf");
+  let edit = dialog("Edit shelf");
+  fireEvent.change(edit.getByRole("combobox", { name: "Storage configuration" }), { target: { value: "replace" } });
+  fireEvent.change(edit.getByRole("combobox", { name: "Storage kind" }), { target: { value: "BASKET" } });
+  fireEvent.change(edit.getByRole("textbox", { name: "Rack group" }), { target: { value: "B" } });
+  fireEvent.change(edit.getByRole("textbox", { name: "Storage position" }), { target: { value: "Lower" } });
+  fireEvent.click(edit.getByRole("button", { name: "Save changes" }));
+  expect(await screen.findByRole("row", { name: /Top shelf Basket · Group B · Position Lower Inactive/ })).toBeInTheDocument();
+  expectRequest("PUT", shelfPath, 200, { displayName: shelf.displayName, storageConfiguration: replacement });
+
+  update = cleared;
+  click("Edit shelf");
+  edit = dialog("Edit shelf");
+  fireEvent.change(edit.getByRole("combobox", { name: "Storage configuration" }), { target: { value: "clear" } });
+  fireEvent.click(edit.getByRole("button", { name: "Save changes" }));
+  expect(await screen.findByRole("row", { name: /Top shelf Not recorded Inactive/ })).toBeInTheDocument();
+  const clearRequests = request.mock.calls.filter(([path, options]) => path === shelfPath && options.method === "PUT");
+  expect(JSON.parse(clearRequests.at(-1)?.[1].body)).toEqual({ displayName: shelf.displayName, storageConfiguration: null });
 });
 
 it("gates shelf-dependent actions on the complete list and keeps history read-only", async () => {
@@ -230,10 +318,10 @@ it("gates shelf-dependent actions on the complete list and keeps history read-on
   expect(screen.queryByText(shelf.displayName)).toBeNull();
 
   click("Edit equipment");
-  expect(dialog("Edit equipment").getByRole("combobox", { name: "Category" })).toBeDisabled();
+  expect(dialog("Edit equipment").getByRole("combobox", { name: "Refrigeration category" })).toBeDisabled();
   fireEvent.click(dialog("Edit equipment").getByRole("button", { name: "Cancel" }));
   click("Show decommissioned shelves");
-  expect(within(screen.getByRole("row", { name: "Top shelf Decommissioned" })).queryByRole("button")).toBeNull();
+  expect(within(screen.getByRole("row", { name: "Top shelf Not recorded Decommissioned" })).queryByRole("button")).toBeNull();
 
   const retiredEquipment = { ...freezer, lifecycleStatus: "DECOMMISSIONED" as const };
   overrides.set(`POST ${detail}/decommission`, () => { equipment = [retiredEquipment]; return retiredEquipment; });
@@ -346,7 +434,7 @@ it("blocks duplicate and uncertain registrations until retrieval and explicit re
   render(view());
   fireEvent.click(await screen.findByRole("button", { name: "Register equipment" }));
   const form = dialog("Register equipment");
-  fireEvent.change(form.getByRole("combobox", { name: "Category" }), { target: { value: "REFRIGERATOR" } });
+  fireEvent.change(form.getByRole("combobox", { name: "Refrigeration category" }), { target: { value: "REFRIGERATOR" } });
   changeName(form, created.displayName);
   const submit = form.getByRole("button", { name: "Register" });
   act(() => { fireEvent.click(submit); fireEvent.click(submit); });
