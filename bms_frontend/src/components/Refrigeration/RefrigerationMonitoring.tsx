@@ -17,7 +17,11 @@ import {
 import { RefrigerationThreeView } from "./RefrigerationThreeView";
 
 type Props = { tenantId: string; siteId: string; operatingMode: RefrigerationOperatingMode };
-const equipmentCapabilities: SensorCapability[] = ["TEMPERATURE", "HUMIDITY", "DOOR_STATE", "REFRIGERANT_PRESSURE", "REFRIGERANT_LEAK_STATE"];
+const equipmentCapabilities: SensorCapability[] = [
+  "TEMPERATURE", "HUMIDITY", "DOOR_STATE", "REFRIGERANT_PRESSURE", "REFRIGERANT_LEAK_STATE",
+  "REFRIGERANT_LEVEL", "COMPRESSOR_TEMPERATURE", "COMPRESSOR_RUNNING_STATE", "COMPRESSOR_CURRENT",
+  "POWER_SUPPLY_STATE", "DEFROST_STATE",
+];
 const shelfCapabilities: SensorCapability[] = ["TEMPERATURE", "HUMIDITY"];
 const diagnostics: SensorCapability[] = ["BATTERY_LEVEL", "COMMUNICATION_HEALTH"];
 const lower = (value: string | null | undefined) => value?.toLowerCase() ?? "";
@@ -28,6 +32,9 @@ function valueLabel(channel?: RefrigerationLiveChannel) {
   if (measurement.numericValue !== null) return `${measurement.numericValue}${measurement.unit ? ` ${measurement.unit}` : ""}`;
   if (channel.capabilityCode === "DOOR_STATE") return measurement.booleanValue ? "Open" : "Closed";
   if (channel.capabilityCode === "REFRIGERANT_LEAK_STATE") return measurement.booleanValue ? "Leak detected" : "No leak detected";
+  if (channel.capabilityCode === "COMPRESSOR_RUNNING_STATE") return measurement.booleanValue ? "Running" : "Stopped";
+  if (channel.capabilityCode === "POWER_SUPPLY_STATE") return measurement.booleanValue ? "Power available" : "Power unavailable";
+  if (channel.capabilityCode === "DEFROST_STATE") return measurement.booleanValue ? "Defrost active" : "Defrost inactive";
   if (channel.capabilityCode === "COMMUNICATION_HEALTH") return measurement.booleanValue ? "Healthy" : "Communication fault";
   return measurement.booleanValue ? "True" : "False";
 }

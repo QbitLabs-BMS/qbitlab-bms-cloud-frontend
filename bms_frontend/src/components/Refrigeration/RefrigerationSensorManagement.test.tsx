@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { MemoryRouter, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppRoutes } from "@/App.tsx";
-import type { RefrigerationEquipment, RefrigerationShelf, SensorChannel, SensorMapping, WirelessSensor } from "@/api/refrigeration";
+import type { RefrigerationEquipment, RefrigerationShelf, SensorChannel, SensorDiscovery, SensorMapping, WirelessSensor } from "@/api/refrigeration";
 
 const { request, session, sessionListeners } = vi.hoisted(() => {
   const session = {
@@ -35,6 +35,8 @@ const shelfId = "99999999-9999-9999-9999-999999999999";
 const mappingId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const alternateId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
 const otherTenantId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+const discoveryId = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+const edgeId = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee";
 const end = "2026-11-18T11:15:00.000001Z";
 
 const route = `/refrigeration/tenants/${tenantId}/sites/${siteId}`;
@@ -46,6 +48,8 @@ const historyPath = `${detailPath}/mappings?includeHistory=true`;
 const mappingPath = `${detailPath}/channels/${temperatureId}/mappings`;
 const equipmentPath = `${base}/equipment`;
 const shelfPath = `${equipmentPath}/${equipmentId}/shelves`;
+const discoveriesPath = `${base}/sensor-discoveries`;
+const firstDiscoveriesPath = `${discoveriesPath}?page=0&size=20`;
 
 const sensor: WirelessSensor = {
   tenantId, siteId, sensorId, displayName: "Cold sensor", manufacturer: null, model: null,
@@ -67,10 +71,16 @@ const mapping: SensorMapping = {
   mappingId, tenantId, siteId, sensorId, channelId: temperatureId, equipmentId, shelfId,
   effectiveFrom: "2026-11-18T11:00:00Z", effectiveTo: null,
 };
+const discovered: SensorDiscovery = {
+  discoveryId, edgeId, protocol: "LORAWAN", identityNamespace: "LORAWAN", physicalDeviceId: "1234567890ABCDEF",
+  adapterIdentifier: "lorawan-gateway-1", firstSeenAt: "2026-12-20T01:00:00Z", lastSeenAt: "2026-12-20T02:00:00Z",
+  observationCount: 4,
+};
 
 let sensors: WirelessSensor[];
 let channels: SensorChannel[];
 let mappings: SensorMapping[];
+let discoveries: SensorDiscovery[];
 let overrides: Map<string, () => unknown>;
 let testUser = 0;
 
@@ -92,6 +102,7 @@ beforeEach(() => {
   sensors = [sensor];
   channels = [temperature, door, battery];
   mappings = [];
+  discoveries = [];
   overrides = new Map();
   request.mockReset().mockImplementation(async (path: string, options: { method?: string }) => {
     const method = options.method ?? "GET";
@@ -112,11 +123,19 @@ beforeEach(() => {
     if (path === `${detailPath}/channels`) return channels;
     if (path === currentPath) return mappings.filter((row) => row.effectiveTo === null);
     if (path === historyPath) return mappings;
+    if (path.includes("/refrigeration/sensor-discoveries?page=")) {
+      const page = Number(new URL(path, "https://frontend.test").searchParams.get("page"));
+      return { content: page === 0 ? discoveries : [], number: page, size: 20,
+        totalElements: discoveries.length, totalPages: discoveries.length ? 1 : 0 };
+    }
     if (path.endsWith("?includeDecommissioned=false")) return [];
     throw error(404, "SENSOR_NOT_FOUND");
   });
 });
-afterEach(cleanup);
+afterEach(() => {
+  vi.restoreAllMocks();
+  cleanup();
+});
 
 function SwitchScope() {
   const navigate = useNavigate();
@@ -216,6 +235,108 @@ it.each(["LORAWAN", "MQTT"] as const)("registers a %s sensor with derived channe
       { channelKey: "comm", capabilityCode: "COMMUNICATION_HEALTH", kind: "DEVICE_DIAGNOSTIC", valueType: "BOOLEAN", unit: null },
     ],
   });
+});
+
+it("paginates validated discovery responses and renders canonical discovery metadata", async () => {
+  const second = { ...discovered, discoveryId: alternateId, protocol: "MQTT" as const,
+    identityNamespace: "site.gateway", physicalDeviceId: "probe-2", observationCount: 1 };
+  overrides.set(`GET ${firstDiscoveriesPath}`, () => ({ content: [discovered], number: 0, size: 20, totalElements: 2, totalPages: 2 }));
+  overrides.set(`GET ${discoveriesPath}?page=1&size=20`, () => ({ content: [second], number: 1, size: 20, totalElements: 2, totalPages: 2 }));
+  render(view());
+  await openSensors();
+  const table = await screen.findByRole("region", { name: "Discovered sensors table" });
+  expect(within(table).getByText(discovered.physicalDeviceId)).toBeInTheDocument();
+  expect(within(table).getByText(discovered.edgeId)).toBeInTheDocument();
+  expect(within(table).getByText("lorawan-gateway-1")).toBeInTheDocument();
+  expect(screen.getByText("Page 1 / 2 · 2 discoveries")).toBeInTheDocument();
+  click("Next");
+  expect(await screen.findByText("probe-2")).toBeInTheDocument();
+  expect(screen.getByText("Page 2 / 2 · 2 discoveries")).toBeInTheDocument();
+});
+
+it("shows discovery loading, rejects an invalid response, and recovers to the empty state", async () => {
+  const pending = deferred<unknown>();
+  overrides.set(`GET ${firstDiscoveriesPath}`, () => pending.promise);
+  render(view());
+  await openSensors();
+  expect(screen.getByRole("status", { name: "" })).toHaveTextContent("Loading discovered sensors");
+  await act(async () => pending.resolve({ content: [discovered], number: 7, size: 20, totalElements: 1, totalPages: 1 }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not load discovered sensors");
+  overrides.set(`GET ${firstDiscoveriesPath}`, () => ({ content: [], number: 0, size: 20, totalElements: 0, totalPages: 0 }));
+  click("Reload discoveries");
+  expect(await screen.findByText("No unregistered sensors discovered.")).toBeInTheDocument();
+});
+
+it("never requests discoveries in DEMO mode", async () => {
+  render(view());
+  fireEvent.click(await screen.findByRole("button", { name: "DEMO" }));
+  await openSensors();
+  expect(request.mock.calls.some(([path]) => String(path).includes("sensor-discoveries"))).toBe(false);
+  expect(screen.queryByRole("heading", { name: "Discovered sensors" })).toBeNull();
+});
+
+it("does not overlap discovery polling and stops the interval when Wireless sensors becomes inactive", async () => {
+  const pending = deferred<unknown>();
+  let poll: (() => void) | undefined;
+  const intervalId = 991 as unknown as ReturnType<typeof window.setInterval>;
+  const setInterval = vi.spyOn(window, "setInterval").mockImplementation((handler, delay) => {
+    if (delay === 60_000 && typeof handler === "function") poll = handler as () => void;
+    return intervalId;
+  });
+  const clearInterval = vi.spyOn(window, "clearInterval");
+  overrides.set(`GET ${firstDiscoveriesPath}`, () => pending.promise);
+  render(view());
+  await openSensors();
+  expect(setInterval).toHaveBeenCalledWith(expect.any(Function), 60_000);
+  expect(request.mock.calls.filter(([path]) => path === firstDiscoveriesPath)).toHaveLength(1);
+  await act(async () => poll?.());
+  expect(request.mock.calls.filter(([path]) => path === firstDiscoveriesPath)).toHaveLength(1);
+  await act(async () => pending.resolve({ content: [], number: 0, size: 20, totalElements: 0, totalPages: 0 }));
+  await act(async () => poll?.());
+  await waitFor(() => expect(request.mock.calls.filter(([path]) => path === firstDiscoveriesPath)).toHaveLength(2));
+  await openEquipment();
+  expect(clearInterval).toHaveBeenCalledWith(intervalId);
+});
+
+it("prefills canonical discovery identity and refreshes discoveries and registered sensors after registration", async () => {
+  discoveries = [discovered];
+  const created: WirelessSensor = { ...sensor, displayName: "Discovered probe", lifecycleStatus: "INACTIVE",
+    protocol: discovered.protocol, identityNamespace: discovered.identityNamespace, physicalDeviceId: discovered.physicalDeviceId };
+  overrides.set(`POST ${sensorsPath}`, () => {
+    sensors = [created];
+    discoveries = [];
+    return created;
+  });
+  render(view());
+  await openSensors();
+  fireEvent.click(await screen.findByRole("button", { name: `Register ${discovered.physicalDeviceId}` }));
+  const modal = form("Register sensor");
+  expect(modal.getByRole("combobox", { name: "Protocol" })).toHaveValue("LORAWAN");
+  expect(modal.getByRole("textbox", { name: "DevEUI" })).toHaveValue(discovered.physicalDeviceId);
+  change(modal.getByRole("textbox", { name: "Display name" }), created.displayName);
+  change(modal.getByRole("textbox", { name: "Channel key 1" }), "level");
+  change(modal.getByRole("combobox", { name: "Capability 1" }), "REFRIGERANT_LEVEL");
+  fireEvent.click(modal.getByRole("button", { name: "Register" }));
+  expect(await screen.findByRole("button", { name: `View ${created.displayName}` })).toBeInTheDocument();
+  expect(await screen.findByText("No unregistered sensors discovered.")).toBeInTheDocument();
+  expect(request.mock.calls.filter(([path]) => path === firstDiscoveriesPath).length).toBeGreaterThanOrEqual(2);
+  expectWrite(sensorsPath, "POST", 201, {
+    displayName: created.displayName, manufacturer: null, model: null, protocol: "LORAWAN",
+    identityNamespace: "LORAWAN", physicalDeviceId: discovered.physicalDeviceId,
+    channels: [{ channelKey: "level", capabilityCode: "REFRIGERANT_LEVEL", kind: "MEASUREMENT", valueType: "NUMERIC", unit: "%" }],
+  });
+});
+
+it("discards a late discovery response after the site scope changes", async () => {
+  const pending = deferred<unknown>();
+  overrides.set(`GET ${firstDiscoveriesPath}`, () => pending.promise);
+  render(view());
+  await openSensors();
+  click("Switch site");
+  await openSensors();
+  expect(await screen.findByText("No unregistered sensors discovered.")).toBeInTheDocument();
+  await act(async () => pending.resolve({ content: [discovered], number: 0, size: 20, totalElements: 1, totalPages: 1 }));
+  expect(screen.queryByText(discovered.physicalDeviceId)).toBeNull();
 });
 
 it("keeps identities and existing channels immutable while appending a new channel", async () => {
@@ -351,6 +472,7 @@ it("requires verified current mappings for lifecycle and mapping actions", async
 
 it.each(["FACILITY_MANAGER", "SITE_MANAGER"])("provides inventory and history without writes to a %s", async (role) => {
   session.roles = [role];
+  discoveries = [discovered];
   sensors = [{ ...sensor, lifecycleStatus: "DECOMMISSIONED" }];
   mappings = [{ ...mapping, effectiveTo: end }];
   render(view());
@@ -361,6 +483,8 @@ it.each(["FACILITY_MANAGER", "SITE_MANAGER"])("provides inventory and history wi
   fireEvent.click(await screen.findByRole("button", { name: "Show mapping history" }));
   expect(await screen.findByText(end)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Register sensor" })).toBeNull();
+  expect(await screen.findByText(discovered.physicalDeviceId)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: `Register ${discovered.physicalDeviceId}` })).toBeNull();
   expect(screen.queryByRole("group", { name: "Sensor actions" })).toBeNull();
   expect(writes()).toHaveLength(0);
 });

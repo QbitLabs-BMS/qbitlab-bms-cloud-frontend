@@ -485,6 +485,12 @@ export const sensorCapabilities = {
   DOOR_STATE: { label: "Door state", kind: "MEASUREMENT", valueType: "BOOLEAN", unit: null, shelf: false },
   REFRIGERANT_PRESSURE: { label: "Refrigerant pressure", kind: "MEASUREMENT", valueType: "NUMERIC", unit: "kPa", shelf: false },
   REFRIGERANT_LEAK_STATE: { label: "Refrigerant leak state", kind: "MEASUREMENT", valueType: "BOOLEAN", unit: null, shelf: false },
+  REFRIGERANT_LEVEL: { label: "Refrigerant level", kind: "MEASUREMENT", valueType: "NUMERIC", unit: "%", shelf: false },
+  COMPRESSOR_TEMPERATURE: { label: "Compressor temperature", kind: "MEASUREMENT", valueType: "NUMERIC", unit: "°C", shelf: false },
+  COMPRESSOR_RUNNING_STATE: { label: "Compressor running state", kind: "MEASUREMENT", valueType: "BOOLEAN", unit: null, shelf: false },
+  COMPRESSOR_CURRENT: { label: "Compressor current", kind: "MEASUREMENT", valueType: "NUMERIC", unit: "A", shelf: false },
+  POWER_SUPPLY_STATE: { label: "Power supply state", kind: "MEASUREMENT", valueType: "BOOLEAN", unit: null, shelf: false },
+  DEFROST_STATE: { label: "Defrost state", kind: "MEASUREMENT", valueType: "BOOLEAN", unit: null, shelf: false },
   BATTERY_LEVEL: { label: "Battery level", kind: "DEVICE_DIAGNOSTIC", valueType: "NUMERIC", unit: "%", shelf: false },
   COMMUNICATION_HEALTH: { label: "Communication health", kind: "DEVICE_DIAGNOSTIC", valueType: "BOOLEAN", unit: null, shelf: false },
 } as const;
@@ -500,6 +506,23 @@ export type WirelessSensor = SensorMetadata & SensorIdentity & {
   siteId: string;
   lifecycleStatus: RefrigerationLifecycle;
   operatingMode: RefrigerationOperatingMode;
+};
+
+export type SensorDiscovery = SensorIdentity & {
+  discoveryId: string;
+  edgeId: string;
+  adapterIdentifier: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  observationCount: number;
+};
+
+export type SensorDiscoveryPage = {
+  content: SensorDiscovery[];
+  number: number;
+  size: number;
+  totalElements: number;
+  totalPages: number;
 };
 
 export type SensorChannelRequest = {
@@ -571,6 +594,17 @@ function validMapping(value: SensorMapping, tenantId: string, siteId: string) {
     && (value.effectiveTo === null || (validInstant(value.effectiveTo) && Date.parse(value.effectiveTo) >= Date.parse(value.effectiveFrom)));
 }
 
+function validDiscovery(value: SensorDiscovery) {
+  return value && isUuid(value.discoveryId) && isUuid(value.edgeId)
+    && (value.protocol === "LORAWAN" || value.protocol === "MQTT")
+    && typeof value.identityNamespace === "string" && Boolean(value.identityNamespace)
+    && typeof value.physicalDeviceId === "string" && Boolean(value.physicalDeviceId)
+    && typeof value.adapterIdentifier === "string" && Boolean(value.adapterIdentifier)
+    && validInstant(value.firstSeenAt) && validInstant(value.lastSeenAt)
+    && Date.parse(value.firstSeenAt) <= Date.parse(value.lastSeenAt)
+    && Number.isSafeInteger(value.observationCount) && value.observationCount > 0;
+}
+
 function checkedList<T>(rows: T[], valid: (value: T) => unknown, signal: AbortSignal) {
   signal.throwIfAborted();
   if (!Array.isArray(rows) || !rows.every(valid)) throw new Error("Invalid refrigeration collection response.");
@@ -581,6 +615,28 @@ export async function loadWirelessSensors(tenantId: string, siteId: string, sign
   const rows = await api<WirelessSensor[]>(`${sensorPath(tenantId, siteId)}?includeDecommissioned=${includeDecommissioned}`, options(signal));
   return checkedList(rows, (row) => validSensor(row, tenantId, siteId), signal)
     .filter((row) => includeDecommissioned || row.lifecycleStatus !== "DECOMMISSIONED");
+}
+
+export async function loadSensorDiscoveries(
+  tenantId: string, siteId: string, page: number, size: number, signal: AbortSignal,
+): Promise<SensorDiscoveryPage> {
+  if (!Number.isSafeInteger(page) || page < 0 || !Number.isSafeInteger(size) || size < 1 || size > 100) {
+    throw new Error("Invalid sensor discovery pagination.");
+  }
+  const value = await api<unknown>(
+    `${refrigerationPath(tenantId, siteId)}/sensor-discoveries?page=${page}&size=${size}`,
+    options(signal),
+  );
+  signal.throwIfAborted();
+  if (typeof value !== "object" || value === null) throw new Error("Invalid sensor discovery response.");
+  const result = value as Partial<SensorDiscoveryPage>;
+  if (!Array.isArray(result.content) || result.number !== page || result.size !== size
+    || !Number.isSafeInteger(result.totalElements) || result.totalElements! < 0
+    || !Number.isSafeInteger(result.totalPages) || result.totalPages! < 0
+    || result.content.length > size || result.content.some((row) => !validDiscovery(row))) {
+    throw new Error("Invalid sensor discovery response.");
+  }
+  return result as SensorDiscoveryPage;
 }
 
 export async function loadWirelessSensor(tenantId: string, siteId: string, sensorId: string, signal: AbortSignal) {

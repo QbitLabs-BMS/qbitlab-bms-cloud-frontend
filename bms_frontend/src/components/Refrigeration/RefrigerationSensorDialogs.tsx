@@ -13,13 +13,15 @@ import {
   type SensorMapping,
   type SensorMutation,
   type SensorProtocol,
+  type SensorDiscovery,
   type WirelessSensor,
 } from "@/api/refrigeration";
 import { BmsButton, BmsFormModal, BmsFormModalFooter, BmsInput, BmsSelect } from "@/components/UI";
 import { keycloak, onSessionLoss } from "@/keycloak";
 
 const lifecycleActions = { activate: "Activate", deactivate: "Deactivate", decommission: "Decommission" };
-type MetadataDialog = { kind: "register" } | { kind: "edit"; sensor: WirelessSensor; channels: SensorChannel[] };
+type MetadataDialog = { kind: "register"; identity?: Pick<SensorDiscovery, "protocol" | "identityNamespace" | "physicalDeviceId"> }
+  | { kind: "edit"; sensor: WirelessSensor; channels: SensorChannel[] };
 type MappingDialog = { kind: "mapping"; channel: SensorChannel; current?: SensorMapping };
 export type SensorDialog = MetadataDialog | MappingDialog
   | { kind: "lifecycle"; sensor: WirelessSensor; action: RefrigerationLifecycleAction }
@@ -90,12 +92,13 @@ type ChannelDraft = { id: number; key: string; capability: SensorCapability | ""
 
 function SensorMetadataForm({ dialog, blocked, onClose, submit, operatingMode, allowDemo }: DialogProps & { dialog: MetadataDialog }) {
   const sensor = dialog.kind === "edit" ? dialog.sensor : undefined;
+  const identity = dialog.kind === "register" ? dialog.identity : undefined;
   const [displayName, setDisplayName] = useState(sensor?.displayName ?? "");
   const [manufacturer, setManufacturer] = useState(sensor?.manufacturer ?? "");
   const [model, setModel] = useState(sensor?.model ?? "");
-  const [protocol, setProtocol] = useState<SensorProtocol>("LORAWAN");
-  const [namespace, setNamespace] = useState("");
-  const [physicalId, setPhysicalId] = useState("");
+  const [protocol, setProtocol] = useState<SensorProtocol>(identity?.protocol ?? "LORAWAN");
+  const [namespace, setNamespace] = useState(identity?.identityNamespace ?? "");
+  const [physicalId, setPhysicalId] = useState(identity?.physicalDeviceId ?? "");
   const [drafts, setDrafts] = useState<ChannelDraft[]>(dialog.kind === "register" ? [{ id: 0, key: "", capability: "" }] : []);
   const nextId = useRef(1);
   const draftKeys = drafts.map((row) => row.key.trim());
@@ -148,6 +151,7 @@ function SensorMetadataForm({ dialog, blocked, onClose, submit, operatingMode, a
         <>
           <BmsSelect label="Protocol" value={protocol} onChange={(event) => {
             setProtocol(event.target.value === "MQTT" ? "MQTT" : "LORAWAN");
+            setNamespace("");
             setPhysicalId("");
           }}>
             <option value="LORAWAN">LoRaWAN</option>

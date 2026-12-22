@@ -4,6 +4,7 @@ import {
   isRefrigerationDisabled,
   loadRefrigerationEquipment,
   loadRefrigerationShelves,
+  loadSensorDiscoveries,
   loadSensorChannels,
   loadSensorMappings,
   loadWirelessSensor,
@@ -14,6 +15,8 @@ import {
   type SensorChannel,
   type SensorMapping,
   type RefrigerationOperatingMode,
+  type SensorDiscovery,
+  type SensorDiscoveryPage,
   type WirelessSensor,
 } from "@/api/refrigeration";
 import { BmsBadge, BmsButton, BmsCard } from "@/components/UI";
@@ -26,6 +29,7 @@ import { useRefrigerationMutation } from "./useRefrigerationMutation";
 type Load<T> = { status: "loading" } | { status: "loaded"; data: T } | { status: "failed"; message: string };
 type Details = { sensor: WirelessSensor; channels: SensorChannel[]; mappings: Load<SensorMapping[]> };
 type SiteScope = { tenantId: string; siteId: string; operatingMode: RefrigerationOperatingMode };
+const discoveryPageSize = 20;
 
 function readError(error: unknown, fallback: string): Load<never> {
   return { status: "failed", message: refrigerationErrorMessage(error, fallback) };
@@ -58,17 +62,28 @@ export function RefrigerationSensorManagement({ tenantId, siteId, operatingMode 
   const [selection, setSelection] = useState<{ sensorId: string; record: Load<Details> }>();
   const [history, setHistory] = useState<Load<SensorMapping[]>>();
   const [dialog, setDialog] = useState<SensorDialog>();
+  const [discovery, setDiscovery] = useState<Load<SensorDiscoveryPage>>({ status: "loading" });
+  const [discoveryPage, setDiscoveryPage] = useState(0);
+  const [discoveryRefreshing, setDiscoveryRefreshing] = useState(false);
   const inventoryRequest = useRef<AbortController>(null);
+  const discoveryRequest = useRef<{ controller: AbortController; page: number } | undefined>(undefined);
   const selectionRequest = useRef<AbortController>(null);
   const historyRequest = useRef<AbortController>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  const currentScope = useRef({ subject, tenantId, siteId, operatingMode });
+  currentScope.current = { subject, tenantId, siteId, operatingMode };
 
   const canManage = canManageRefrigeration();
   const selectedId = selection?.sensorId;
 
   useLayoutEffect(() => {
+    setDiscovery({ status: "loading" });
+    setDiscoveryPage(0);
+    setDiscoveryRefreshing(false);
     const cancel = () => {
       inventoryRequest.current?.abort();
+      discoveryRequest.current?.controller.abort();
+      discoveryRequest.current = undefined;
       selectionRequest.current?.abort();
       historyRequest.current?.abort();
     };
@@ -77,7 +92,7 @@ export function RefrigerationSensorManagement({ tenantId, siteId, operatingMode 
       unsubscribe();
       cancel();
     };
-  }, [subject, tenantId, siteId]);
+  }, [operatingMode, subject, tenantId, siteId]);
 
   useLayoutEffect(() => {
     if (selectedId) heading.current?.focus();
@@ -85,7 +100,38 @@ export function RefrigerationSensorManagement({ tenantId, siteId, operatingMode 
 
   const isCurrent = useCallback((signal: AbortSignal) => (
     !signal.aborted && keycloak.authenticated && keycloak.subject === subject
-  ), [subject]);
+    && currentScope.current.subject === subject && currentScope.current.tenantId === tenantId
+    && currentScope.current.siteId === siteId && currentScope.current.operatingMode === operatingMode
+  ), [operatingMode, siteId, subject, tenantId]);
+
+  const readDiscoveries = useCallback(async (page: number, parentSignal?: AbortSignal, replace = false) => {
+    if (operatingMode !== "PRODUCTION") return true;
+    const active = discoveryRequest.current;
+    if (active && !active.controller.signal.aborted) {
+      if (!replace && active.page === page) return false;
+      active.controller.abort();
+    }
+    const controller = new AbortController();
+    discoveryRequest.current = { controller, page };
+    const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
+    setDiscoveryRefreshing(true);
+    setDiscovery((current) => current.status === "loaded" ? current : { status: "loading" });
+    try {
+      const result = await loadSensorDiscoveries(tenantId, siteId, page, discoveryPageSize, signal);
+      if (!isCurrent(signal)) return false;
+      setDiscovery({ status: "loaded", data: result });
+      return true;
+    } catch (error) {
+      if (!isCurrent(signal)) return false;
+      setDiscovery(readError(error, "Could not load discovered sensors."));
+      return false;
+    } finally {
+      if (discoveryRequest.current?.controller === controller) {
+        discoveryRequest.current = undefined;
+        if (isCurrent(signal)) setDiscoveryRefreshing(false);
+      }
+    }
+  }, [isCurrent, operatingMode, siteId, tenantId]);
 
   const readInventory = useCallback(async (includeDecommissioned: boolean, signal?: AbortSignal) => {
     inventoryRequest.current?.abort();
@@ -113,6 +159,13 @@ export function RefrigerationSensorManagement({ tenantId, siteId, operatingMode 
     // Reconciliation can start before this mount effect runs.
     if (!inventoryRequest.current || inventoryRequest.current.signal.aborted) void readInventory(false);
   }, [readInventory]);
+
+  useEffect(() => {
+    if (operatingMode !== "PRODUCTION") return;
+    void readDiscoveries(discoveryPage);
+    const interval = window.setInterval(() => void readDiscoveries(discoveryPage), 60_000);
+    return () => window.clearInterval(interval);
+  }, [discoveryPage, operatingMode, readDiscoveries]);
 
   async function readDetails(sensorId: string, parentSignal?: AbortSignal) {
     selectionRequest.current?.abort();
@@ -160,11 +213,12 @@ export function RefrigerationSensorManagement({ tenantId, siteId, operatingMode 
   const mutation = useRefrigerationMutation(tenantId, siteId, async (target, signal) => {
     // Include decommissioned sensors so reconciliation can reveal an applied decommission
     // or a matching registration that is absent from the default inventory.
-    const [inventoryLoaded, detailsLoaded] = await Promise.all([
+    const [inventoryLoaded, detailsLoaded, discoveriesLoaded] = await Promise.all([
       readInventory(showDecommissioned || Boolean(target.decommission) || (target.uncertain && target.registration), signal),
       target.sensorId ? readDetails(target.sensorId, signal) : true,
+      operatingMode === "PRODUCTION" ? readDiscoveries(discoveryPage, signal, true) : true,
     ]);
-    return inventoryLoaded && detailsLoaded;
+    return inventoryLoaded && detailsLoaded && discoveriesLoaded;
   }, "sensor");
   const pending = Boolean(mutation.state) || mutation.otherAreaPending;
   const blocked = pending || inventory.status !== "loaded";
@@ -231,6 +285,11 @@ export function RefrigerationSensorManagement({ tenantId, siteId, operatingMode 
           </div>
         ) : <p className="bms-empty-state">No wireless sensors found.</p>)}
       </BmsCard>
+      {operatingMode === "PRODUCTION" && <DiscoveryInventory discovery={discovery} refreshing={discoveryRefreshing}
+        page={discoveryPage} canRegister={canManage && !blocked} refresh={() => void readDiscoveries(discoveryPage)}
+        changePage={setDiscoveryPage} register={(row) => setDialog({ kind: "register", identity: {
+          protocol: row.protocol, identityNamespace: row.identityNamespace, physicalDeviceId: row.physicalDeviceId,
+        } })} />}
       {selection && (
         <BmsCard variant="section" className="min-w-0 space-y-4 p-4 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -272,6 +331,51 @@ export function RefrigerationSensorManagement({ tenantId, siteId, operatingMode 
         }} />}
     </>
   );
+}
+
+function DiscoveryInventory({ discovery, refreshing, page, canRegister, refresh, changePage, register }: {
+  discovery: Load<SensorDiscoveryPage>;
+  refreshing: boolean;
+  page: number;
+  canRegister: boolean;
+  refresh: () => void;
+  changePage: (page: number) => void;
+  register: (row: SensorDiscovery) => void;
+}) {
+  const result = discovery.status === "loaded" ? discovery.data : undefined;
+  return <BmsCard variant="section" className="min-w-0 space-y-4 p-4 sm:p-6">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div><h2 className="text-xl font-semibold text-white">Discovered sensors</h2>
+        <p className="text-sm text-slate-300">Unregistered wireless sensor identities reported by PRODUCTION Edge Controllers.</p></div>
+      <BmsButton type="button" variant="secondary" disabled={refreshing} onClick={refresh}>
+        {refreshing ? "Refreshing discoveries…" : "Refresh discoveries"}
+      </BmsButton>
+    </div>
+    {discovery.status === "loading" && <p role="status">Loading discovered sensors…</p>}
+    {discovery.status === "failed" && <><p role="alert" className="text-rose-300">{discovery.message}</p>
+      <BmsButton type="button" variant="secondary" disabled={refreshing} onClick={refresh}>Reload discoveries</BmsButton></>}
+    {result && (result.content.length ? <div className="bms-table-wrap">
+      <div role="region" aria-label="Discovered sensors table" tabIndex={0} className="overflow-x-auto">
+        <table className="bms-table min-w-[72rem]"><thead><tr><th scope="col">Physical device ID</th><th scope="col">Protocol</th>
+          <th scope="col">Identity namespace</th><th scope="col">Reporting Edge Controller</th><th scope="col">Adapter identifier</th>
+          <th scope="col">First detected</th><th scope="col">Last detected</th><th scope="col">Discovery observations</th><th scope="col">Actions</th></tr></thead>
+          <tbody>{result.content.map((row) => <tr key={row.discoveryId}>
+            <td className="[overflow-wrap:anywhere]">{row.physicalDeviceId}</td><td>{row.protocol === "LORAWAN" ? "LoRaWAN" : "MQTT"}</td>
+            <td className="[overflow-wrap:anywhere]">{row.identityNamespace}</td><td className="[overflow-wrap:anywhere]">{row.edgeId}</td>
+            <td className="[overflow-wrap:anywhere]">{row.adapterIdentifier}</td>
+            <td><time dateTime={row.firstSeenAt}>{new Date(row.firstSeenAt).toLocaleString()}</time></td>
+            <td><time dateTime={row.lastSeenAt}>{new Date(row.lastSeenAt).toLocaleString()}</time></td>
+            <td>{row.observationCount}</td><td>{canRegister && <BmsButton type="button" size="sm" variant="secondary"
+              aria-label={`Register ${row.physicalDeviceId}`} onClick={() => register(row)}>Register</BmsButton>}</td>
+          </tr>)}</tbody></table>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-3">
+        <BmsButton type="button" variant="secondary" disabled={refreshing || page === 0} onClick={() => changePage(Math.max(0, page - 1))}>Previous</BmsButton>
+        <span>Page {result.number + 1} / {Math.max(result.totalPages, 1)} · {result.totalElements} discoveries</span>
+        <BmsButton type="button" variant="secondary" disabled={refreshing || page + 1 >= result.totalPages} onClick={() => changePage(page + 1)}>Next</BmsButton>
+      </div>
+    </div> : <p className="bms-empty-state">No unregistered sensors discovered.</p>)}
+  </BmsCard>;
 }
 
 function SensorDetails({ tenantId, siteId, details, history, canManage, openDialog, retry, canRetry, toggleHistory }:
