@@ -563,3 +563,38 @@ it("discards a provisioning response after session loss even if the mocked trans
   expect(screen.queryByText(secret)).toBeNull();
   await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
 });
+
+it("accepts unsorted DEMO sensor assignments from the backend", async () => {
+  const demoEdge: RefrigerationEdge = {
+    ...edge,
+    operatingMode: "DEMO",
+  };
+
+  const firstSensor = "aaaaaaaa-1111-4111-8111-111111111111";
+  const secondSensor = "bbbbbbbb-2222-4222-8222-222222222222";
+
+  request.mockImplementation(async (path: string) => {
+    if (path === base) return [demoEdge];
+
+    if (path.endsWith("/demo-sensors")) {
+      return [secondSensor, firstSensor];
+    }
+
+    if (path.includes("/sensors?")) return [];
+
+    throw new Error("Unexpected fixture request.");
+  });
+
+  renderView(siteId, "DEMO");
+
+  expect(await screen.findByText(firstSensor)).toBeVisible();
+  expect(screen.getByText(secondSensor)).toBeVisible();
+
+  expect(
+    screen.getByRole("combobox", { name: "Assign DEMO sensor" })
+  ).toBeInTheDocument();
+
+  expect(
+    screen.queryByText("Could not confirm DEMO sensor assignments.")
+  ).toBeNull();
+});

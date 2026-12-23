@@ -883,13 +883,17 @@ export function loadEquipmentMeasurementHistory(
 export async function loadDemoSensorAssignments(
   tenantId: string, siteId: string, edgeId: string, signal: AbortSignal,
 ) {
-  const response = await api<unknown>(`${refrigerationPath(tenantId, siteId)}/edge-controllers/${encodeURIComponent(edgeId)}/demo-sensors`, options(signal));
+  const response = await api<unknown>(
+    `${refrigerationPath(tenantId, siteId)}/edge-controllers/${encodeURIComponent(edgeId)}/demo-sensors`,
+    options(signal)
+  );
+
   if (!Array.isArray(response) || !response.every(isUuid)
-    || new Set(response.map((id) => id.toLowerCase())).size !== response.length
-    || response.some((id, index) => index > 0 && response[index - 1].localeCompare(id) > 0)) {
+    || new Set(response.map((id) => id.toLowerCase())).size !== response.length) {
     throw new RefrigerationEdgeError("unconfirmed");
   }
-  return response as string[];
+
+  return (response as string[]).sort((a, b) => a.localeCompare(b));
 }
 
 export async function setDemoSensorAssignment(
