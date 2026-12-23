@@ -10,6 +10,7 @@ import {
   type ModuleCode,
 } from "@/api/tenantSiteManagement";
 import { BmsButton, BmsFormModal, BmsModalMessage } from "@/components/UI";
+import DeletionEligibilitySummary from "./DeletionEligibilitySummary";
 
 type Props = {
   open: boolean;
@@ -161,21 +162,9 @@ export default function TenantSiteManagementModal({ open, scope, entityName, onC
             </div>
           </section>
 
-          <section className="rounded-2xl border border-white/10 bg-white/4 p-4">
-            <h3 className="font-semibold text-white">Permanent deletion eligibility</h3>
-            {eligibilityError ? (
-              <p className="mt-2 text-sm text-amber-200">{eligibilityError}</p>
-            ) : eligibility?.deletionAvailable ? (
-              <p className="mt-2 text-sm text-emerald-200">Eligible. Deletion is still available only when permitted by the backend.</p>
-            ) : eligibility ? (
-              <div className="mt-2 text-sm text-amber-200">
-                <p>Blocked by dependencies:</p>
-                <ul className="mt-1 list-disc space-y-1 pl-5">
-                  {eligibility.blockerCodes.map((code) => <li key={code}>{code}</li>)}
-                </ul>
-              </div>
-            ) : <p className="mt-2 text-sm text-slate-400">Checking eligibility...</p>}
-          </section>
+          <DeletionEligibilitySummary eligibility={eligibility} error={eligibilityError} loading={loading}
+            canInactivate={profile.lifecycleStatus === "ACTIVE" && action(`INACTIVATE_${isSite ? "SITE" : "TENANT"}`)}
+            entityLabel={isSite ? "site" : "tenant"} />
         </div>
       ) : null}
     </BmsFormModal>

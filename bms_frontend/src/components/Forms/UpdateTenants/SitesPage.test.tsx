@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { api } from "@/api/http";
 import SitesPage from "./SitesPage";
 import { tenantSiteManagementApi } from "@/api/tenantSiteManagement";
@@ -42,11 +42,16 @@ afterEach(cleanup);
 async function open() {
   render(<MemoryRouter initialEntries={["/admin/tenants/query/t/sites"]}><Routes>
     <Route path="/admin/tenants/query/:tenantId/sites" element={<SitesPage />} />
+    <Route path="/refrigeration/tenants/:tenantId/sites/:siteId" element={<RefrigerationDestination />} />
     <Route path="/admin/tenants/t/sites/two/edge-controller" element={<p>Site Two Edge setup</p>} />
     <Route path="/admin/tenants/t/sites/two/floor-plans/view" element={<p>Site Two floor plans</p>} />
     <Route path="/admin/update-tenant" element={<p>Tenant list</p>} />
   </Routes></MemoryRouter>);
   await screen.findByText("Site Two");
+}
+function RefrigerationDestination() {
+  const location = useLocation();
+  return <p>Refrigeration destination {location.search}</p>;
 }
 function openSiteManage() {
   const trigger = screen.getByRole("button", { name: "Manage Site Two" });
@@ -62,7 +67,7 @@ it.each(["ROOT_ADMIN", "ADMIN", "BMS_ADMIN"])("places one Edge action per site f
   for (const name of ["Add HVAC", "Device Mapping", "Simulator HVACs", "Add Floor Plan", "Edit Site", "Delete Site"]) {
     expect(screen.getByRole("menuitem", { name })).toBeVisible();
   }
-  fireEvent.click(screen.getByRole("menuitem", { name: "Edge Controller" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "HVAC Edge Controller" }));
   expect(await screen.findByText("Site Two Edge setup")).toBeInTheDocument();
   expect(api).toHaveBeenCalledWith("/api/tenants/query/t/sites");
 });
@@ -76,12 +81,12 @@ it("acceptance correction keeps View Plans visible and routes it to the scoped f
 it.each(["SITE_MANAGER", "TECHNICIAN", "FACILITY_MANAGER"])("hides Edge navigation from %s", async (role) => {
   auth.roles = [role]; await open();
   openSiteManage();
-  expect(screen.queryByRole("menuitem", { name: "Edge Controller" })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: "HVAC Edge Controller" })).toBeNull();
 });
 it("requires an authenticated session", async () => {
   auth.authenticated = false; await open();
   openSiteManage();
-  expect(screen.queryByRole("menuitem", { name: "Edge Controller" })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: "HVAC Edge Controller" })).toBeNull();
 });
 it("keeps the correct existing tenant-list parent", async () => {
   await open(); fireEvent.click(screen.getByRole("button", { name: "Back" }));
@@ -104,7 +109,7 @@ it("requires permitted action, eligibility and explicit confirmation before dele
 it("keeps management available but hides HVAC operations when effective HVAC is inactive", async () => {
   vi.mocked(tenantSiteManagementApi.getLifecycle).mockImplementation(async ({ tenantId, siteId }) => ({
     tenantId, siteId: siteId ?? null, lifecycleStatus: "INACTIVE",
-    moduleAssignmentStates: { HVAC: "ENABLED", REFRIGERATION: null },
+    moduleAssignmentStates: { HVAC: "ENABLED", REFRIGERATION: "ENABLED" },
     effectiveModuleStates: { HVAC: "SITE_INACTIVE", REFRIGERATION: "SITE_INACTIVE" },
     permittedActions: ["EDIT_SITE", "ACTIVATE_SITE"],
   }));
@@ -112,4 +117,81 @@ it("keeps management available but hides HVAC operations when effective HVAC is 
   expect(screen.queryByRole("button", { name: "View HVACs" })).toBeNull();
   expect(screen.getAllByRole("button", { name: "Lifecycle & Modules" })).toHaveLength(2);
   expect(screen.getAllByRole("button", { name: "Edit Site" })).toHaveLength(2);
+  expect(screen.getAllByText(/Operational actions unavailable · site inactive/)).toHaveLength(4);
+});
+
+it("shows only HVAC operations for an HVAC-only site", async () => {
+  await open();
+  expect(screen.getAllByRole("button", { name: "View HVACs" })).toHaveLength(2);
+  expect(screen.queryByRole("button", { name: "View Refrigerators" })).toBeNull();
+  expect(screen.getAllByText("Not assigned")).toHaveLength(2);
+});
+
+it("shows refrigeration actions for a refrigeration-only site and navigates to existing views", async () => {
+  vi.mocked(tenantSiteManagementApi.getLifecycle).mockImplementation(async ({ tenantId, siteId }) => ({
+    tenantId, siteId: siteId ?? null, lifecycleStatus: "ACTIVE",
+    moduleAssignmentStates: { HVAC: null, REFRIGERATION: "ENABLED" },
+    effectiveModuleStates: { HVAC: "SITE_MODULE_NOT_ASSIGNED", REFRIGERATION: "ENABLED" },
+    permittedActions: ["EDIT_SITE"],
+  }));
+  await open();
+  expect(screen.queryByRole("button", { name: "View HVACs" })).toBeNull();
+  expect(screen.getAllByRole("button", { name: "View Refrigerators" })).toHaveLength(2);
+  expect(screen.getAllByRole("button", { name: "Add Refrigerator" })).toHaveLength(2);
+  openSiteManage();
+  expect(screen.getByRole("menuitem", { name: "Refrigeration Edge Controllers" })).toBeVisible();
+  fireEvent.click(screen.getByRole("menuitem", { name: "Wireless Sensors" }));
+  expect(await screen.findByText("Refrigeration destination ?view=sensors")).toBeInTheDocument();
+});
+
+it("shows both module action sets for a combined site and keeps Edge Controller labels distinct", async () => {
+  vi.mocked(tenantSiteManagementApi.getLifecycle).mockImplementation(async ({ tenantId, siteId }) => ({
+    tenantId, siteId: siteId ?? null, lifecycleStatus: "ACTIVE",
+    moduleAssignmentStates: { HVAC: "ENABLED", REFRIGERATION: "ENABLED" },
+    effectiveModuleStates: { HVAC: "ENABLED", REFRIGERATION: "ENABLED" },
+    permittedActions: ["EDIT_SITE"],
+  }));
+  await open();
+  expect(screen.getAllByRole("button", { name: "View HVACs" })).toHaveLength(2);
+  openSiteManage();
+  expect(screen.getByRole("menuitem", { name: "View Refrigerators" })).toBeVisible();
+  expect(screen.getByRole("menuitem", { name: "HVAC Edge Controller" })).toBeVisible();
+  expect(screen.getByRole("menuitem", { name: "Refrigeration Edge Controllers" })).toBeVisible();
+});
+
+it("does not offer refrigerator registration without an existing management role", async () => {
+  auth.roles = ["FACILITY_MANAGER"];
+  vi.mocked(tenantSiteManagementApi.getLifecycle).mockImplementation(async ({ tenantId, siteId }) => ({
+    tenantId, siteId: siteId ?? null, lifecycleStatus: "ACTIVE",
+    moduleAssignmentStates: { HVAC: null, REFRIGERATION: "ENABLED" },
+    effectiveModuleStates: { HVAC: "SITE_MODULE_NOT_ASSIGNED", REFRIGERATION: "ENABLED" },
+    permittedActions: ["EDIT_SITE"],
+  }));
+  await open();
+  expect(screen.getAllByRole("button", { name: "View Refrigerators" })).toHaveLength(2);
+  expect(screen.queryByRole("button", { name: "Add Refrigerator" })).toBeNull();
+});
+
+it("uses the registration navigation intent for Add Refrigerator", async () => {
+  vi.mocked(tenantSiteManagementApi.getLifecycle).mockImplementation(async ({ tenantId, siteId }) => ({
+    tenantId, siteId: siteId ?? null, lifecycleStatus: "ACTIVE",
+    moduleAssignmentStates: { HVAC: null, REFRIGERATION: "ENABLED" },
+    effectiveModuleStates: { HVAC: "SITE_MODULE_NOT_ASSIGNED", REFRIGERATION: "ENABLED" },
+    permittedActions: [],
+  }));
+  await open();
+  fireEvent.click(screen.getAllByRole("button", { name: "Add Refrigerator" })[1]);
+  expect(await screen.findByText("Refrigeration destination ?view=equipment&action=register")).toBeInTheDocument();
+});
+
+it("keeps permanent deletion disabled when backend eligibility is blocked", async () => {
+  vi.mocked(tenantSiteManagementApi.getDeletionEligibility).mockResolvedValue({
+    tenantId: "t", siteId: "two", dependencyFree: false, deletionAvailable: false,
+    blockerCodes: ["PRIMARY_BUILDINGS"],
+  });
+  await open();
+  openSiteManage();
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete Site" }));
+  expect(await screen.findByRole("button", { name: "Confirm permanent site deletion" })).toBeDisabled();
+  expect(tenantSiteManagementApi.delete).not.toHaveBeenCalled();
 });

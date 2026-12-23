@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, useNavigate } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppRoutes } from "@/App.tsx";
 import type { RefrigerationEquipment, RefrigerationShelf } from "@/api/refrigeration";
@@ -88,15 +88,44 @@ function AutoOpenEquipment() {
   return null;
 }
 
-function view() {
+function SearchProbe() {
+  return <p data-testid="search-params">{useLocation().search}</p>;
+}
+
+function view(initialEntry = siteRoute, autoOpen = true) {
   return (
-    <MemoryRouter initialEntries={[siteRoute]}>
+    <MemoryRouter initialEntries={[initialEntry]}>
       <SwitchSite />
-      <AutoOpenEquipment />
+      <SearchProbe />
+      {autoOpen && <AutoOpenEquipment />}
       <AppRoutes />
     </MemoryRouter>
   );
 }
+
+it("consumes a validated registration intent and does not reopen the dialog after dismissal", async () => {
+  equipment = [];
+  render(view(`${siteRoute}?view=equipment&action=register`, false));
+  const form = within(await screen.findByRole("dialog", { name: "Register equipment" }));
+  expect(form.getByRole("button", { name: "Register" })).toBeDisabled();
+  await waitFor(() => expect(screen.getByTestId("search-params")).toHaveTextContent("?view=equipment"));
+  fireEvent.click(form.getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("dialog", { name: "Register equipment" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Monitoring" }));
+  expect(await screen.findByText("Monitoring fixture")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Equipment" }));
+  expect(await screen.findByText("No refrigeration equipment found.")).toBeInTheDocument();
+  expect(screen.queryByRole("dialog", { name: "Register equipment" })).toBeNull();
+});
+
+it("consumes registration intent without opening when the current user cannot register", async () => {
+  session.roles = ["FACILITY_MANAGER"];
+  render(view(`${siteRoute}?view=equipment&action=register`, false));
+  await screen.findByRole("heading", { name: "Equipment inventory" });
+  await waitFor(() => expect(screen.getByTestId("search-params")).toHaveTextContent("?view=equipment"));
+  expect(screen.queryByRole("dialog", { name: "Register equipment" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Register equipment" })).toBeNull();
+});
 
 beforeEach(() => {
   session.subject = `operator-${++nextUser}`;

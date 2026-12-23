@@ -34,6 +34,10 @@ import {
 } from "@/api/tenantSiteManagement";
 import { refrigerationSitesPath } from "@/components/Refrigeration/refrigerationAccess";
 
+const stateLabel = (value: string | null | undefined) => value
+  ? value.toLowerCase().replaceAll("_", " ")
+  : "not assigned";
+
 const SitesPage: FC = () => {
   const nav = useNavigate();
   const { tenantId } = useParams<{ tenantId: string }>();
@@ -230,6 +234,10 @@ const SitesPage: FC = () => {
             const permitted = (action: string) => profile?.permittedActions.includes(action) === true;
             const hvacEnabled = profile ? isModuleEffective(profile, "HVAC") : false;
             const refrigerationEnabled = profile ? isModuleEffective(profile, "REFRIGERATION") : false;
+            const refrigerationPath = tenantId
+              ? `${refrigerationSitesPath(tenantId)}/${encodeURIComponent(site.siteId)}`
+              : "";
+            const canRegisterRefrigeration = hasNavigationRole("ROOT_ADMIN", "BMS_ADMIN", "ADMIN", "TECHNICIAN");
 
             return (
               <BmsEntityCard
@@ -261,6 +269,20 @@ const SitesPage: FC = () => {
                         </span>
                       </p>
                     )}
+                    {profile && <div aria-label="Module status" className="space-y-1 rounded-xl border border-white/10 bg-slate-950/30 p-3">
+                      {(["HVAC", "REFRIGERATION"] as const).map((code) => {
+                        const assigned = profile.moduleAssignmentStates[code];
+                        const effective = profile.effectiveModuleStates[code];
+                        const operational = effective === "ENABLED";
+                        return <p key={code}>
+                          <span className="font-medium text-slate-200">{code === "REFRIGERATION" ? "Refrigeration" : "HVAC"}:</span>{" "}
+                          <span className={operational ? "text-emerald-200" : "text-slate-400"}>
+                            {operational ? "Operational" : assigned ? `Operational actions unavailable · ${stateLabel(effective)}` : "Not assigned"}
+                          </span>
+                        </p>;
+                      })}
+                      <p className="pt-1 text-xs text-slate-500">Lifecycle and module administration is separate from operational eligibility.</p>
+                    </div>}
                   </div>
                 }
                 actions={[
@@ -290,7 +312,7 @@ const SitesPage: FC = () => {
                       ),
                   } as const] : []),
                   ...(hvacEnabled && tenantId && site.siteId && hasNavigationRole("ROOT_ADMIN", "ADMIN", "BMS_ADMIN") ? [{
-                    label: <><Cpu className="h-4 w-4" />Edge Controller</>,
+                    label: <><Cpu className="h-4 w-4" />HVAC Edge Controller</>,
                     variant: "secondary" as const,
                     onClick: () => nav(`/admin/tenants/${tenantId}/sites/${site.siteId}/edge-controller`),
                   }] : []),
@@ -346,10 +368,22 @@ const SitesPage: FC = () => {
                         `/admin/tenants/${tenantId}/sites/${site.siteId}/floor-plans/upload`
                       ),
                   } as const] : []),
-                  ...(refrigerationEnabled ? [{
-                    label: <><Snowflake className="h-4 w-4" />Open Refrigeration</>,
+                  ...(refrigerationEnabled && refrigerationPath ? [{
+                    label: <><Snowflake className="h-4 w-4" />View Refrigerators</>,
+                    variant: hvacEnabled ? "secondary" as const : "primary" as const,
+                    onClick: () => nav(`${refrigerationPath}?view=equipment`),
+                  }, ...(canRegisterRefrigeration ? [{
+                    label: <><Plus className="h-4 w-4" />Add Refrigerator</>,
                     variant: "secondary" as const,
-                    onClick: () => nav(`${refrigerationSitesPath(tenantId!)}/${encodeURIComponent(site.siteId)}`),
+                    onClick: () => nav(`${refrigerationPath}?view=equipment&action=register`),
+                  }] : []), {
+                    label: <><Cpu className="h-4 w-4" />Refrigeration Edge Controllers</>,
+                    variant: "secondary" as const,
+                    onClick: () => nav(`${refrigerationPath}?view=edges`),
+                  }, {
+                    label: <><Snowflake className="h-4 w-4" />Wireless Sensors</>,
+                    variant: "secondary" as const,
+                    onClick: () => nav(`${refrigerationPath}?view=sensors`),
                   }] : []),
                   ...(permitted("EDIT_SITE") ? [{
                     label: (

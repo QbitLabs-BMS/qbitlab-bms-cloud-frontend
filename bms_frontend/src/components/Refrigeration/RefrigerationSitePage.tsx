@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Navigate, useNavigate, useParams } from "react-router-dom";
+import { Navigate, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 import type { SiteDto } from "@/api/bms";
 import {
@@ -47,12 +47,36 @@ export default function RefrigerationSitePage() {
   );
 }
 
+type RefrigerationView = "monitoring" | "equipment" | "sensors" | "edges";
+
+function requestedView(value: string | null): RefrigerationView {
+  return value === "equipment" || value === "sensors" || value === "edges" ? value : "monitoring";
+}
+
 function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteId: string }) {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [site, setSite] = useState<SiteDto>();
   const [failed, setFailed] = useState(false);
-  const [view, setView] = useState<"monitoring" | "equipment" | "sensors" | "edges">("monitoring");
+  const requested = requestedView(searchParams.get("view"));
+  const [view, setView] = useState<RefrigerationView>(requested);
   const [operatingMode, setOperatingMode] = useState<RefrigerationOperatingMode>("PRODUCTION");
+
+  useEffect(() => setView(requested), [requested]);
+
+  function selectView(nextView: RefrigerationView) {
+    const next = new URLSearchParams(searchParams);
+    next.set("view", nextView);
+    next.delete("action");
+    setView(nextView);
+    setSearchParams(next, { replace: true });
+  }
+
+  function consumeRegistrationIntent() {
+    const next = new URLSearchParams(searchParams);
+    next.delete("action");
+    setSearchParams(next, { replace: true });
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -94,13 +118,13 @@ function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteI
           </BmsCard>
           <div role="group" aria-label="Refrigeration views" className="flex flex-wrap gap-2">
             <BmsButton type="button" variant={view === "monitoring" ? "primary" : "secondary"}
-              aria-pressed={view === "monitoring"} onClick={() => setView("monitoring")}>Monitoring</BmsButton>
+              aria-pressed={view === "monitoring"} onClick={() => selectView("monitoring")}>Monitoring</BmsButton>
             <BmsButton type="button" variant={view === "equipment" ? "primary" : "secondary"}
-              aria-pressed={view === "equipment"} onClick={() => setView("equipment")}>Equipment</BmsButton>
+              aria-pressed={view === "equipment"} onClick={() => selectView("equipment")}>Equipment</BmsButton>
             <BmsButton type="button" variant={view === "sensors" ? "primary" : "secondary"}
-              aria-pressed={view === "sensors"} onClick={() => setView("sensors")}>Wireless sensors</BmsButton>
+              aria-pressed={view === "sensors"} onClick={() => selectView("sensors")}>Wireless sensors</BmsButton>
             <BmsButton type="button" variant={view === "edges" ? "primary" : "secondary"}
-              aria-pressed={view === "edges"} onClick={() => setView("edges")}>Edge Controllers</BmsButton>
+              aria-pressed={view === "edges"} onClick={() => selectView("edges")}>Edge Controllers</BmsButton>
           </div>
           <BmsCard variant="section" className={operatingMode === "DEMO" ? "border-amber-400/40 bg-amber-500/10 p-4" : "p-4"}>
             <fieldset className="flex flex-wrap items-center gap-3">
@@ -113,7 +137,8 @@ function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteI
             </fieldset>
           </BmsCard>
           {view === "monitoring" ? <RefrigerationMonitoring tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode} />
-            : view === "equipment" ? <RefrigerationInventory key={operatingMode} tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode} />
+            : view === "equipment" ? <RefrigerationInventory key={operatingMode} tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode}
+              registrationIntent={searchParams.get("action") === "register"} consumeRegistrationIntent={consumeRegistrationIntent} />
               : view === "sensors" ? <RefrigerationSensorManagement key={operatingMode} tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode} />
                 : <RefrigerationEdgeControllers key={operatingMode} tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode} />}
         </>
@@ -179,7 +204,13 @@ type Selection = { equipmentId: string } & (
   | { status: "loaded"; equipment: RefrigerationEquipment; shelves: RefrigerationShelf[] }
 );
 
-function RefrigerationInventory({ tenantId, siteId, operatingMode }: { tenantId: string; siteId: string; operatingMode: RefrigerationOperatingMode }) {
+function RefrigerationInventory({ tenantId, siteId, operatingMode, registrationIntent = false, consumeRegistrationIntent = () => undefined }: {
+  tenantId: string;
+  siteId: string;
+  operatingMode: RefrigerationOperatingMode;
+  registrationIntent?: boolean;
+  consumeRegistrationIntent?: () => void;
+}) {
   const subject = keycloak.subject;
   const [inventory, setInventory] = useState<InventoryState>({ status: "loading" });
   const [loadingInventory, setLoadingInventory] = useState(true);
@@ -189,6 +220,7 @@ function RefrigerationInventory({ tenantId, siteId, operatingMode }: { tenantId:
   const inventoryRequest = useRef<AbortController>(null);
   const selectionRequest = useRef<AbortController>(null);
   const selectionHeading = useRef<HTMLHeadingElement>(null);
+  const registrationConsumed = useRef(false);
   const selectedId = selection?.equipmentId;
   const manage = canManageRefrigeration();
   const canCreateEquipment = manage && (operatingMode === "PRODUCTION" || keycloak.hasRealmRole("ROOT_ADMIN"));
@@ -292,6 +324,18 @@ function RefrigerationInventory({ tenantId, siteId, operatingMode }: { tenantId:
   });
   const blocked = Boolean(mutation.state) || mutation.otherAreaPending || loadingInventory || inventory.status !== "loaded";
   const reviewing = mutation.state?.phase === "review";
+
+  useEffect(() => {
+    if (!registrationIntent) {
+      registrationConsumed.current = false;
+      return;
+    }
+    if (registrationConsumed.current || inventory.status === "loading"
+      || (inventory.status === "loaded" && blocked)) return;
+    registrationConsumed.current = true;
+    consumeRegistrationIntent();
+    if (inventory.status === "loaded" && canCreateEquipment && !blocked) setDialog({ kind: "registerEquipment" });
+  }, [blocked, canCreateEquipment, consumeRegistrationIntent, inventory.status, registrationIntent]);
 
   function closeSelection() {
     selectionRequest.current?.abort();
