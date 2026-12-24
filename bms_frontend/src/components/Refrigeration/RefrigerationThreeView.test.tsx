@@ -4,7 +4,7 @@ import { createRoot, extend } from "@react-three/fiber";
 import { BoxGeometry, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial } from "three";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-import type { RefrigerationEquipment, RefrigerationShelf } from "@/api/refrigeration";
+import type { RefrigerationEquipment, RefrigerationMeasurement, RefrigerationShelf, SensorCapability } from "@/api/refrigeration";
 import type { RefrigerationTelemetrySnapshot } from "@/hooks/useSiteRefrigerationTelemetry";
 import {
   RefrigerationEquipmentModel,
@@ -67,6 +67,60 @@ function snapshot(shelves: RefrigerationShelf[] = [firstShelf]): RefrigerationTe
     channels: [], connection: "connected", loading: false, blocked: false, now: Date.now(),
   };
 }
+
+function channel(capabilityCode: SensorCapability, numericValue: number | null, booleanValue: boolean | null,
+  equipmentId: string | null = "fridge", shelfId: string | null = null,
+  operatingMode: "PRODUCTION" | "DEMO" = "PRODUCTION", sensorId = "sensor-one") {
+  const measurement: RefrigerationMeasurement = {
+    measurementId: `${capabilityCode}-${shelfId ?? "cabinet"}`, edgeId: "edge", tenantId: "tenant", siteId: "site",
+    sensorId, channelId: `${capabilityCode}-${shelfId ?? "cabinet"}`, eventId: "event", observedAt: "2026-01-01T00:00:00Z",
+    receivedAt: "2026-01-01T00:00:01Z", numericValue, booleanValue,
+    unit: numericValue === null ? null : capabilityCode === "TEMPERATURE" ? "°C" : "%",
+    quality: "VALID", mappingId: equipmentId ? "mapping" : null, equipmentId, shelfId, operatingMode,
+  };
+  return { sensorId, channelId: measurement.channelId, capabilityCode, unit: measurement.unit,
+    lastReceivedAt: measurement.receivedAt, measurement };
+}
+
+it("renders live cabinet and ID-matched shelf readings, including zero and false, on snapshot updates", () => {
+  const initial = snapshot([firstShelf, secondShelf]);
+  initial.channels = [channel("TEMPERATURE", 0, null), channel("HUMIDITY", 52, null),
+    channel("DOOR_STATE", null, false), channel("TEMPERATURE", -4, null, "fridge", "shelf-one"),
+    channel("HUMIDITY", 0, null, "fridge", "shelf-one"), channel("TEMPERATURE", 8, null, "fridge", "shelf-two"),
+    channel("BATTERY_LEVEL", 0, null, null, null), channel("COMMUNICATION_HEALTH", null, false, null, null)];
+  const view = render(<RefrigerationThreeView tenantId="tenant" siteId="site" operatingMode="PRODUCTION"
+    telemetry={initial} onGraphicsFailure={vi.fn()} />);
+  fireEvent.change(screen.getByRole("combobox", { name: "Select refrigeration equipment" }), { target: { value: "fridge" } });
+  const live = screen.getByRole("region", { name: "Display refrigerator live measurements" });
+  expect(live).toHaveTextContent("0 °C");
+  expect(live).toHaveTextContent("52 %");
+  expect(live).toHaveTextContent("Closed");
+  expect(screen.getByRole("button", { name: /A1/ })).toHaveTextContent("-4 °C");
+  expect(screen.getByRole("button", { name: /A1/ })).toHaveTextContent("0 %");
+  expect(screen.getByRole("button", { name: /B2/ })).toHaveTextContent("8 °C");
+  expect(screen.getByRole("region", { name: "3D sensor diagnostics" })).toHaveTextContent("Communication fault");
+  fireEvent.click(screen.getByRole("button", { name: /A1/ }));
+  expect(screen.getByRole("complementary", { name: "3D selection details" })).toHaveTextContent("-4 °C");
+  const updated = { ...initial, channels: initial.channels.map((item) => item.capabilityCode === "TEMPERATURE" && item.measurement?.shelfId === "shelf-one"
+    ? channel("TEMPERATURE", -7, null, "fridge", "shelf-one") : item) };
+  view.rerender(<RefrigerationThreeView tenantId="tenant" siteId="site" operatingMode="PRODUCTION"
+    telemetry={updated} onGraphicsFailure={vi.fn()} />);
+  expect(screen.getByRole("button", { name: /A1/ })).toHaveTextContent("-7 °C");
+});
+
+it("keeps unavailable and foreign-mode readings out of the selected equipment", () => {
+  const state = snapshot();
+  state.channels = [channel("DOOR_STATE", null, null), channel("TEMPERATURE", 99, null, "fridge", null, "DEMO"),
+    channel("HUMIDITY", 75, null, "other")];
+  render(<RefrigerationThreeView tenantId="tenant" siteId="site" operatingMode="PRODUCTION"
+    telemetry={state} onGraphicsFailure={vi.fn()} />);
+  fireEvent.change(screen.getByRole("combobox", { name: "Select refrigeration equipment" }), { target: { value: "fridge" } });
+  const live = screen.getByRole("region", { name: "Display refrigerator live measurements" });
+  expect(live).toHaveTextContent("Unavailable");
+  expect(live).not.toHaveTextContent("99");
+  expect(live).not.toHaveTextContent("75");
+  expect(live).not.toHaveTextContent("Closed");
+});
 
 beforeEach(() => {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({ getExtension: () => null } as never));

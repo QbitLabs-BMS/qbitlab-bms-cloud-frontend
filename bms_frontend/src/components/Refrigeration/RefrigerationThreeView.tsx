@@ -4,8 +4,8 @@ import { Html, OrbitControls } from "@react-three/drei";
 import { Box3, PerspectiveCamera, Sphere, Vector3 } from "three";
 import { Box, Crosshair, Maximize, Minimize, RotateCcw } from "lucide-react";
 
-import type { RefrigerationDoorType, RefrigerationEquipment, RefrigerationPhysicalModel, RefrigerationShelf, RefrigerationStorageKind } from "@/api/refrigeration";
-import type { RefrigerationTelemetrySnapshot } from "@/hooks/useSiteRefrigerationTelemetry";
+import { sensorCapabilities, type RefrigerationDoorType, type RefrigerationEquipment, type RefrigerationPhysicalModel, type RefrigerationShelf, type RefrigerationStorageKind, type SensorCapability } from "@/api/refrigeration";
+import type { RefrigerationLiveChannel, RefrigerationTelemetrySnapshot } from "@/hooks/useSiteRefrigerationTelemetry";
 import { BmsBadge, BmsButton } from "@/components/UI";
 
 type Props = { tenantId: string; siteId: string; operatingMode: "PRODUCTION" | "DEMO"; telemetry: RefrigerationTelemetrySnapshot; onGraphicsFailure: () => void };
@@ -44,6 +44,59 @@ const selectedOutline = "#f0abfc";
 const LABEL_BUDGET = 24;
 const clamp = (value: number, minimum: number, maximum: number) => Math.min(maximum, Math.max(minimum, value));
 const eligibleShelves = (shelves: readonly RefrigerationShelf[]) => shelves.filter((row) => row.lifecycleStatus !== "DECOMMISSIONED");
+const lower = (value: string | null | undefined) => value?.toLowerCase() ?? "";
+const equipmentReadings: SensorCapability[] = ["TEMPERATURE", "HUMIDITY", "DOOR_STATE", "REFRIGERANT_PRESSURE", "REFRIGERANT_LEVEL", "REFRIGERANT_LEAK_STATE", "COMPRESSOR_TEMPERATURE", "COMPRESSOR_RUNNING_STATE", "COMPRESSOR_CURRENT", "POWER_SUPPLY_STATE", "DEFROST_STATE"];
+const shelfReadings: SensorCapability[] = ["TEMPERATURE", "HUMIDITY"];
+const diagnosticReadings: SensorCapability[] = ["BATTERY_LEVEL", "COMMUNICATION_HEALTH"];
+
+function scopedChannels(telemetry: RefrigerationTelemetrySnapshot, tenantId: string, siteId: string, operatingMode: Props["operatingMode"], equipmentId?: string, shelfId?: string) {
+  return telemetry.channels.filter((channel) => {
+    const row = channel.measurement;
+    return row && row.tenantId === tenantId && row.siteId === siteId && row.operatingMode === operatingMode
+      && lower(row.equipmentId) === lower(equipmentId) && lower(row.shelfId) === lower(shelfId);
+  });
+}
+
+function latest(channels: RefrigerationLiveChannel[], capability: SensorCapability) {
+  return channels.filter((channel) => channel.capabilityCode === capability).reduce<RefrigerationLiveChannel | undefined>((best, channel) => {
+    if (!channel.measurement) return best;
+    if (!best?.measurement) return channel;
+    const delta = Date.parse(channel.measurement.observedAt) - Date.parse(best.measurement.observedAt);
+    return delta > 0 || (delta === 0 && channel.measurement.eventId.localeCompare(best.measurement.eventId) > 0) ? channel : best;
+  }, undefined);
+}
+
+function readingValue(channel: RefrigerationLiveChannel | undefined) {
+  const row = channel?.measurement;
+  if (!row || row.quality !== "VALID") return "Unavailable";
+  if (row.numericValue !== null && Number.isFinite(row.numericValue)) return `${row.numericValue}${row.unit ? ` ${row.unit}` : ""}`;
+  if (row.booleanValue === null) return "Unavailable";
+  switch (channel?.capabilityCode) {
+    case "DOOR_STATE": return row.booleanValue ? "Open" : "Closed";
+    case "REFRIGERANT_LEAK_STATE": return row.booleanValue ? "Leak detected" : "No leak detected";
+    case "COMPRESSOR_RUNNING_STATE": return row.booleanValue ? "Running" : "Stopped";
+    case "POWER_SUPPLY_STATE": return row.booleanValue ? "Power available" : "Power unavailable";
+    case "DEFROST_STATE": return row.booleanValue ? "Defrost active" : "Defrost inactive";
+    case "COMMUNICATION_HEALTH": return row.booleanValue ? "Healthy" : "Communication fault";
+    default: return row.booleanValue ? "True" : "False";
+  }
+}
+
+function LiveReading({ capability, channels, now }: { capability: SensorCapability; channels: RefrigerationLiveChannel[]; now: number }) {
+  const channel = latest(channels, capability);
+  const row = channel?.measurement;
+  const lastReceivedAt = channels.filter((item) => item.capabilityCode === capability && item.lastReceivedAt)
+    .map((item) => item.lastReceivedAt!).sort().at(-1);
+  const historical = Boolean(row && lastReceivedAt && Date.parse(lastReceivedAt) > Date.parse(row.receivedAt));
+  const age = row ? Math.max(0, Math.floor((now - Date.parse(row.observedAt)) / 1000)) : undefined;
+  return <div className="rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-xs">
+    <dt className="text-slate-400">{sensorCapabilities[capability].label}</dt>
+    <dd className="font-semibold text-white">{readingValue(channel)}</dd>
+    {row && <p className="text-[10px] text-slate-400" title={`Observed ${row.observedAt}; received ${row.receivedAt}`}>
+      {historical ? "Historical last-valid" : "Latest valid"} · {row.quality} · age {age}s</p>}
+    {lastReceivedAt && <p className="text-[10px] text-slate-400" title={lastReceivedAt}>Last received {new Date(lastReceivedAt).toLocaleString()}</p>}
+  </div>;
+}
 
 export function resolveEquipmentGeometry(equipment: RefrigerationEquipment): ResolvedEquipmentGeometry {
   const configuration = equipment.physicalConfiguration;
@@ -200,7 +253,7 @@ function Fan({ position, radius }: { position: Position; radius: number }) {
   </group>)}</group>;
 }
 
-function Doors({ geometry, mode, thickness }: { geometry: ResolvedEquipmentGeometry; mode: RefrigerationInspectionMode; thickness: number }) {
+function Doors({ geometry, mode, thickness, open }: { geometry: ResolvedEquipmentGeometry; mode: RefrigerationInspectionMode; thickness: number; open?: boolean }) {
   const [width, height, depth] = geometry.size;
   if (mode === "cutaway") return null;
   const exploded = mode === "exploded";
@@ -210,12 +263,14 @@ function Doors({ geometry, mode, thickness }: { geometry: ResolvedEquipmentGeome
   if (geometry.doorType === "TOP_LID") {
     const panelWidth = width * 0.94 / geometry.doorCount;
     return <>{Array.from({ length: geometry.doorCount }, (_, index) => <Panel key={index}
-      position={[-width * 0.47 + panelWidth * (index + 0.5), height + (exploded ? height * 0.18 : thickness), 0]}
+      position={[-width * 0.47 + panelWidth * (index + 0.5), height + (exploded ? height * 0.18 : thickness) + (open ? height * 0.16 : 0), open ? -depth * 0.18 : 0]}
       scale={[panelWidth * 0.96, thickness, depth * 0.94]} color={color} transparent={transparent} opacity={opacity} />)}</>;
   }
   const panelStep = width * 0.9 / geometry.doorCount;
   const panelWidth = panelStep * (geometry.doorType === "SLIDING" ? 1.08 : 1);
-  return <>{Array.from({ length: geometry.doorCount }, (_, index) => <group key={index}>
+  return <>{Array.from({ length: geometry.doorCount }, (_, index) => <group key={index}
+    position-x={open && geometry.doorType === "SLIDING" ? panelStep * 0.5 : 0}
+    position-z={open && geometry.doorType !== "SLIDING" ? depth * 0.3 : 0}>
     <Panel position={[-width * 0.45 + panelStep * (index + 0.5), height * 0.52,
       depth * 0.5 + thickness * (geometry.doorType === "SLIDING" ? index % 2 + 1 : 1) + (exploded ? depth * 0.3 : 0)]}
       scale={[panelWidth * 0.97, height * 0.88, thickness]} color={color} transparent={transparent} opacity={opacity}
@@ -225,7 +280,7 @@ function Doors({ geometry, mode, thickness }: { geometry: ResolvedEquipmentGeome
   </group>)}</>;
 }
 
-function EquipmentHousing({ geometry, mode }: { geometry: ResolvedEquipmentGeometry; mode: RefrigerationInspectionMode }) {
+function EquipmentHousing({ geometry, mode, doorOpen }: { geometry: ResolvedEquipmentGeometry; mode: RefrigerationInspectionMode; doorOpen?: boolean }) {
   const [width, height, depth] = geometry.size;
   const minimum = Math.min(width, height, depth);
   const thickness = clamp(minimum * 0.045, minimum * 0.008, Math.max(minimum * 0.12, 0.0001));
@@ -238,7 +293,7 @@ function EquipmentHousing({ geometry, mode }: { geometry: ResolvedEquipmentGeome
     {panel([0, thickness / 2, 0], [width, thickness, depth], shellDark)}
     {panel([0, height * 0.44, depth / 2 - thickness / 2], [width * 0.96, height * 0.76, thickness], "#526978")}
     {panel([0, height * 0.88, 0], [width, thickness * 1.6, depth], trim)}
-    <Doors geometry={geometry} mode={mode} thickness={thickness} />
+    <Doors geometry={geometry} mode={mode} thickness={thickness} open={doorOpen} />
   </>;
   if (geometry.physicalModel === "WALK_IN_ROOM") {
     const fanRadius = Math.max(Math.min(width, height) * 0.085, thickness * 2);
@@ -250,7 +305,7 @@ function EquipmentHousing({ geometry, mode }: { geometry: ResolvedEquipmentGeome
       {panel([0, height / 2, -depth / 2 + thickness / 2], [width, height, thickness], interior)}
       <group position={[width * 0.27, height * 0.82, -depth * 0.43]}><Panel position={[0, 0, 0]} scale={[fanRadius * 3.8, fanRadius * 2.5, thickness * 3]} color="#607784" />
         <Fan position={[0, 0, thickness * 2]} radius={fanRadius} /></group>
-      <Doors geometry={geometry} mode={mode} thickness={thickness} />
+      <Doors geometry={geometry} mode={mode} thickness={thickness} open={doorOpen} />
     </>;
   }
   return <>
@@ -260,7 +315,7 @@ function EquipmentHousing({ geometry, mode }: { geometry: ResolvedEquipmentGeome
     {panel([0, thickness / 2, 0], [width, thickness, depth], shellDark)}
     {panel([0, height / 2, -depth / 2 + thickness / 2], [width, height, thickness], interior)}
     {panel([0, height * 0.08, depth / 2 + thickness], [width * 0.84, height * 0.1, thickness * 1.5], shellDark)}
-    <Doors geometry={geometry} mode={mode} thickness={thickness} />
+    <Doors geometry={geometry} mode={mode} thickness={thickness} open={doorOpen} />
   </>;
 }
 
@@ -310,8 +365,8 @@ function StorageMeshes({ equipment, shelves, selected, mode, onSelect }: {
   })}</>;
 }
 
-export function RefrigerationEquipmentModel({ equipment, shelves, position, selection, mode = "exterior", onSelect }: {
-  equipment: RefrigerationEquipment; shelves: readonly RefrigerationShelf[]; position: Position; selection?: Selection; mode?: RefrigerationInspectionMode; onSelect: (selection: Selection) => void;
+export function RefrigerationEquipmentModel({ equipment, shelves, position, selection, mode = "exterior", doorOpen, onSelect }: {
+  equipment: RefrigerationEquipment; shelves: readonly RefrigerationShelf[]; position: Position; selection?: Selection; mode?: RefrigerationInspectionMode; doorOpen?: boolean; onSelect: (selection: Selection) => void;
 }) {
   const selected = selection?.equipmentId === equipment.equipmentId;
   const geometry = resolveEquipmentGeometry(equipment);
@@ -319,7 +374,7 @@ export function RefrigerationEquipmentModel({ equipment, shelves, position, sele
     userData={{ category: equipment.category, physicalModel: geometry.physicalModel, equipmentId: equipment.equipmentId,
       representativeConstruction: geometry.representativeConstruction, representativeDimensions: geometry.representativeDimensions }}
     onClick={(event: ThreeEvent<MouseEvent>) => { event.stopPropagation(); if (event.delta < 5) onSelect({ equipmentId: equipment.equipmentId }); }}>
-    <EquipmentHousing geometry={geometry} mode={mode} />
+    <EquipmentHousing geometry={geometry} mode={mode} doorOpen={doorOpen} />
     <StorageMeshes equipment={equipment} shelves={shelves} mode={mode} selected={selected ? selection?.shelfId : undefined}
       onSelect={(shelfId) => onSelect({ equipmentId: equipment.equipmentId, shelfId })} />
     {selected && !selection?.shelfId && <Panel position={[0, Math.max(geometry.size[1] * 0.006, 0.0001), 0]}
@@ -427,6 +482,11 @@ export function RefrigerationThreeView({ tenantId, siteId, operatingMode, teleme
   const selectedShelves = selectedEquipment ? eligibleShelves(telemetry.shelves[selectedEquipment.equipmentId.toLowerCase()] ?? []) : [];
   const selectedShelf = selectedShelves.find((row) => row.shelfId === selection?.shelfId);
   const selectedGeometry = selectedEquipment ? resolveEquipmentGeometry(selectedEquipment) : undefined;
+  const selectedChannels = selectedEquipment ? scopedChannels(telemetry, tenantId, siteId, operatingMode, selectedEquipment.equipmentId) : [];
+  const diagnosticChannels = telemetry.channels.filter((channel) => diagnosticReadings.includes(channel.capabilityCode)
+    && (!channel.measurement || (channel.measurement.tenantId === tenantId
+      && channel.measurement.siteId === siteId && channel.measurement.operatingMode === operatingMode
+      && channel.measurement.equipmentId === null && channel.measurement.shelfId === null)));
   const reducedLabels = mode !== "exterior" && selectedShelves.length > LABEL_BUDGET;
 
   useEffect(() => {
@@ -500,6 +560,7 @@ export function RefrigerationThreeView({ tenantId, siteId, operatingMode, teleme
               <meshStandardMaterial color="#101f2b" roughness={0.92} metalness={0.08} /></mesh>
             {telemetry.equipment.map((equipment, index) => <RefrigerationEquipmentModel key={equipment.equipmentId} equipment={equipment}
               shelves={telemetry.shelves[equipment.equipmentId.toLowerCase()] ?? []} position={positions[index] ?? [0, 0, 0]} selection={selection} mode={mode}
+              doorOpen={readingValue(latest(scopedChannels(telemetry, tenantId, siteId, operatingMode, equipment.equipmentId), "DOOR_STATE")) === "Open"}
               onSelect={(next) => next.shelfId ? selectStorage(next.equipmentId, next.shelfId) : setSelection(next)} />)}
             <CameraRig equipment={telemetry.equipment} shelves={telemetry.shelves} positions={positions} selection={selection} command={cameraCommand} mode={mode} />
             <ContextGuard onFailure={fail} />
@@ -514,7 +575,11 @@ export function RefrigerationThreeView({ tenantId, siteId, operatingMode, teleme
             <BmsBadge>{selectedGeometry.representativeDimensions ? "Representative/partial dimensions" : "Recorded dimensions"}</BmsBadge><BmsBadge>Representative storage layout</BmsBadge></div>
           <p className="mt-2 text-xs text-slate-400">{selectedGeometry.size.map((value) => `${Math.round(value * 1000)} mm`).join(" × ")} · {selectedGeometry.doorCount} × {selectedGeometry.doorType.toLowerCase().replace("_", " ")}
             {selectedGeometry.representativeDoors ? " (representative door detail)" : ""}</p>
-        </div><section aria-label={`${selectedEquipment.displayName} 3D storage`}><h4 className="text-sm font-semibold text-slate-200">Configured storage</h4>
+        </div><section aria-label={`${selectedEquipment.displayName} live measurements`} className="space-y-2">
+          <h4 className="text-sm font-semibold text-slate-200">Live measurements</h4>
+          <dl className="grid grid-cols-2 gap-1.5">{equipmentReadings.map((capability) =>
+            <LiveReading key={capability} capability={capability} channels={selectedChannels} now={telemetry.now} />)}</dl>
+        </section><section aria-label={`${selectedEquipment.displayName} 3D storage`}><h4 className="text-sm font-semibold text-slate-200">Configured storage</h4>
           {reducedLabels && <p className="mt-1 text-xs text-amber-200">Floating labels are reduced for readability; every storage position remains rendered and selectable here.</p>}
           {selectedShelves.length ? <div className="mt-2 grid gap-2">{selectedShelves.map((shelf) => {
             const configuration = shelf.storageConfiguration; const kind = configuration?.storageKind ?? "SHELF";
@@ -523,13 +588,22 @@ export function RefrigerationThreeView({ tenantId, siteId, operatingMode, teleme
                 ? "border-fuchsia-300/70 bg-indigo-500/25 text-fuchsia-50" : "border-white/10 bg-white/5 text-slate-200 hover:bg-white/10"}`}>
               <span className="block font-medium">{configuration?.storagePosition ?? shelf.displayName}</span>
               <span className="text-xs text-slate-400">{storageLabel[kind]}{configuration?.rackGroup ? ` · Rack ${configuration.rackGroup}` : ""}{configuration?.storageKind == null ? " · representative kind" : ""}</span>
+              <span className="mt-1 block text-xs text-cyan-100">{shelfReadings.map((capability) => `${sensorCapabilities[capability].label}: ${readingValue(latest(scopedChannels(telemetry, tenantId, siteId, operatingMode, selectedEquipment.equipmentId, shelf.shelfId), capability))}`).join(" · ")}</span>
             </button>;
           })}</div> : <p className="mt-2 text-sm text-slate-400">No eligible configured storage.</p>}
-        </section>{selectedShelf && <p className="rounded-lg border border-fuchsia-300/30 bg-indigo-500/15 p-3 text-sm text-fuchsia-100">Selected storage: <strong>{selectedShelf.storageConfiguration?.storagePosition ?? selectedShelf.displayName}</strong></p>}
+        </section>{selectedShelf && <><p className="rounded-lg border border-fuchsia-300/30 bg-indigo-500/15 p-3 text-sm text-fuchsia-100">Selected storage: <strong>{selectedShelf.storageConfiguration?.storagePosition ?? selectedShelf.displayName}</strong></p>
+          <dl className="grid grid-cols-2 gap-1.5">{shelfReadings.map((capability) => <LiveReading key={capability} capability={capability}
+            channels={scopedChannels(telemetry, tenantId, siteId, operatingMode, selectedEquipment.equipmentId, selectedShelf.shelfId)} now={telemetry.now} />)}</dl></>}
         </div> : <div className="grid min-h-40 place-content-center text-center"><Box className="mx-auto mb-2 h-6 w-6 text-cyan-300" /><p className="font-medium text-slate-200">Select equipment</p>
           <p className="mt-1 text-sm text-slate-400">Choose a model to inspect its recorded construction and configured storage.</p></div>}
       </aside>
     </div>
+    {diagnosticChannels.length > 0 && <section aria-label="3D sensor diagnostics" className="border-t border-white/10 bg-slate-900 px-3 py-2">
+      <h3 className="mb-2 text-sm font-semibold text-white">Sensor diagnostics</h3>
+      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{diagnosticChannels.map((channel) => <div key={channel.channelId}>
+        <p className="mb-1 text-xs text-slate-400">Sensor {channel.sensorId}</p><dl><LiveReading capability={channel.capabilityCode} channels={[channel]} now={telemetry.now} /></dl>
+      </div>)}</div>
+    </section>}
     <p className="border-t border-white/10 bg-slate-900 px-3 py-2 text-xs text-slate-400">Drag to rotate · scroll or pinch to zoom · right-drag or two-finger drag to pan</p>
   </div>;
 }
