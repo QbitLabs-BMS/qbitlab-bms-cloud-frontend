@@ -52,7 +52,7 @@ const diagnosticReadings: SensorCapability[] = ["BATTERY_LEVEL", "COMMUNICATION_
 function scopedChannels(telemetry: RefrigerationTelemetrySnapshot, tenantId: string, siteId: string, operatingMode: Props["operatingMode"], equipmentId?: string, shelfId?: string) {
   return telemetry.channels.filter((channel) => {
     const row = channel.measurement;
-    return row && row.tenantId === tenantId && row.siteId === siteId && row.operatingMode === operatingMode
+    return row && lower(row.tenantId) === lower(tenantId) && lower(row.siteId) === lower(siteId) && row.operatingMode === operatingMode
       && lower(row.equipmentId) === lower(equipmentId) && lower(row.shelfId) === lower(shelfId);
   });
 }
@@ -484,8 +484,8 @@ export function RefrigerationThreeView({ tenantId, siteId, operatingMode, teleme
   const selectedGeometry = selectedEquipment ? resolveEquipmentGeometry(selectedEquipment) : undefined;
   const selectedChannels = selectedEquipment ? scopedChannels(telemetry, tenantId, siteId, operatingMode, selectedEquipment.equipmentId) : [];
   const diagnosticChannels = telemetry.channels.filter((channel) => diagnosticReadings.includes(channel.capabilityCode)
-    && (!channel.measurement || (channel.measurement.tenantId === tenantId
-      && channel.measurement.siteId === siteId && channel.measurement.operatingMode === operatingMode
+    && (!channel.measurement || (lower(channel.measurement.tenantId) === lower(tenantId)
+      && lower(channel.measurement.siteId) === lower(siteId) && channel.measurement.operatingMode === operatingMode
       && channel.measurement.equipmentId === null && channel.measurement.shelfId === null)));
   const reducedLabels = mode !== "exterior" && selectedShelves.length > LABEL_BUDGET;
 
