@@ -1,7 +1,7 @@
 import { act, type ReactNode } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createRoot, extend } from "@react-three/fiber";
-import { BoxGeometry, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial } from "three";
+import { BoxGeometry, Color, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, Object3D, PerspectiveCamera, Vector3 } from "three";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import type { RefrigerationEquipment, RefrigerationMeasurement, RefrigerationShelf, SensorCapability } from "@/api/refrigeration";
@@ -10,6 +10,7 @@ import {
   RefrigerationEquipmentModel,
   RefrigerationThreeView,
   refrigerationEquipmentPositions,
+  refrigerationCalloutPosition,
   resolveEquipmentGeometry,
   resolveStorageLayout,
 } from "./RefrigerationThreeView";
@@ -17,9 +18,13 @@ import {
 vi.mock("@react-three/fiber", async (importOriginal) => {
   const original = await importOriginal<typeof import("@react-three/fiber")>();
   const canvas = document.createElement("canvas");
+  const { createContext } = await import("react");
+  const domCanvas = createContext(false);
   return {
     ...original,
-    Canvas: ({ fallback }: { fallback?: ReactNode }) => <div data-testid="three-canvas">{fallback}</div>,
+    __domCanvas: domCanvas,
+    Canvas: ({ children, fallback }: { children?: ReactNode; fallback?: ReactNode }) =>
+      <div data-testid="three-canvas"><domCanvas.Provider value={true}>{children}{fallback}</domCanvas.Provider></div>,
     useThree: (selector: (state: unknown) => unknown) => selector({
       camera: {}, invalidate: vi.fn(), gl: { domElement: canvas },
     }),
@@ -27,10 +32,13 @@ vi.mock("@react-three/fiber", async (importOriginal) => {
 });
 
 vi.mock("@react-three/drei", async () => {
-  const { forwardRef } = await import("react");
+  const { forwardRef, useContext } = await import("react");
+  const { __domCanvas } = await import("@react-three/fiber") as unknown as { __domCanvas: import("react").Context<boolean> };
   return {
-    Html: function MockHtml({ distanceFactor, position }: { distanceFactor?: number; position?: [number, number, number] }) {
-      return <group name="floating-label" position={position} userData={{ distanceFactor }} />;
+    Html: function MockHtml({ children, distanceFactor, position }: { children?: ReactNode; distanceFactor?: number; position?: [number, number, number] }) {
+      const dom = useContext(__domCanvas);
+      return dom ? <div data-testid="anchored-label">{children}</div>
+        : <group name="floating-label" position={position} userData={{ distanceFactor }} />;
     },
     OrbitControls: forwardRef(function MockOrbitControls() { return null; }),
   };
@@ -87,25 +95,37 @@ it("renders live cabinet and ID-matched shelf readings, including zero and false
   initial.channels = [channel("TEMPERATURE", 0, null), channel("HUMIDITY", 52, null),
     channel("DOOR_STATE", null, false), channel("TEMPERATURE", -4, null, "fridge", "shelf-one"),
     channel("HUMIDITY", 0, null, "fridge", "shelf-one"), channel("TEMPERATURE", 8, null, "fridge", "shelf-two"),
+    channel("REFRIGERANT_LEAK_STATE", null, false), channel("POWER_SUPPLY_STATE", null, false),
     channel("BATTERY_LEVEL", 0, null, null, null), channel("COMMUNICATION_HEALTH", null, false, null, null)];
   const view = render(<RefrigerationThreeView tenantId="tenant" siteId="site" operatingMode="PRODUCTION"
     telemetry={initial} onGraphicsFailure={vi.fn()} />);
   fireEvent.change(screen.getByRole("combobox", { name: "Select refrigeration equipment" }), { target: { value: "fridge" } });
-  const live = screen.getByRole("region", { name: "Display refrigerator live measurements" });
+  const canvas = within(screen.getByTestId("three-canvas"));
+  const live = canvas.getByRole("region", { name: "Display refrigerator live measurements" });
+  expect(live.closest('[data-testid="anchored-label"]')).not.toBeNull();
   expect(live).toHaveTextContent("0 °C");
   expect(live).toHaveTextContent("52 %");
   expect(live).toHaveTextContent("Closed");
-  expect(screen.getByRole("button", { name: /A1/ })).toHaveTextContent("-4 °C");
-  expect(screen.getByRole("button", { name: /A1/ })).toHaveTextContent("0 %");
-  expect(screen.getByRole("button", { name: /B2/ })).toHaveTextContent("8 °C");
-  expect(screen.getByRole("region", { name: "3D sensor diagnostics" })).toHaveTextContent("Communication fault");
+  expect(within(live).getByText("0 °C")).toHaveStyle({ color: "#67e8f9" });
+  const shelf = canvas.getByRole("region", { name: "Display refrigerator storage A1 live measurements" });
+  expect(shelf.closest('[data-testid="anchored-label"]')).not.toBeNull();
+  expect(shelf).toHaveTextContent("-4 °C");
+  expect(shelf).toHaveTextContent("0 %");
+  expect(canvas.getByRole("region", { name: "Display refrigerator storage B2 live measurements" })).toHaveTextContent("8 °C");
+  expect(canvas.getByText("No leak detected")).toHaveStyle({ color: "#4ade80" });
+  expect(canvas.getByText("Power unavailable")).toHaveStyle({ color: "#fb7185" });
+  expect(screen.getByLabelText("3D sensor diagnostics")).toHaveTextContent("Communication fault");
   fireEvent.click(screen.getByRole("button", { name: /A1/ }));
-  expect(screen.getByRole("complementary", { name: "3D selection details" })).toHaveTextContent("-4 °C");
+  expect(screen.getByRole("region", { name: "3D selection details" })).not.toHaveTextContent("-4 °C");
+  expect(screen.queryByRole("complementary", { name: "3D selection details" })).toBeNull();
   const updated = { ...initial, channels: initial.channels.map((item) => item.capabilityCode === "TEMPERATURE" && item.measurement?.shelfId === "shelf-one"
     ? channel("TEMPERATURE", -7, null, "fridge", "shelf-one") : item) };
   view.rerender(<RefrigerationThreeView tenantId="tenant" siteId="site" operatingMode="PRODUCTION"
     telemetry={updated} onGraphicsFailure={vi.fn()} />);
-  expect(screen.getByRole("button", { name: /A1/ })).toHaveTextContent("-7 °C");
+  expect(canvas.getByRole("region", { name: "Display refrigerator storage A1 live measurements" })).toHaveTextContent("-7 °C");
+  view.rerender(<RefrigerationThreeView tenantId="tenant" siteId="site" operatingMode="PRODUCTION"
+    telemetry={{ ...updated, connection: "disconnected" }} onGraphicsFailure={vi.fn()} />);
+  expect(canvas.getByText("No leak detected")).toHaveStyle({ color: "#fbbf24" });
 });
 
 it("keeps unavailable and foreign-mode readings out of the selected equipment", () => {
@@ -117,8 +137,8 @@ it("keeps unavailable and foreign-mode readings out of the selected equipment", 
   fireEvent.change(screen.getByRole("combobox", { name: "Select refrigeration equipment" }), { target: { value: "fridge" } });
   const live = screen.getByRole("region", { name: "Display refrigerator live measurements" });
   expect(live).toHaveTextContent("Unavailable");
-  expect(live).not.toHaveTextContent("99");
-  expect(live).not.toHaveTextContent("75");
+  expect(within(live).queryByText("99 °C")).toBeNull();
+  expect(within(live).queryByText("75 %")).toBeNull();
   expect(live).not.toHaveTextContent("Closed");
 });
 
@@ -162,6 +182,32 @@ it("renders distinct recorded physical models independently of refrigeration cat
     expect(new Set(signatures).size).toBe(3);
   } finally {
     await act(async () => root.unmount());
+  }
+});
+
+it("positions side instrument labels beyond the projected cabinet in front and angled views", () => {
+  const anchor = new Object3D();
+  anchor.position.set(0, 1, 0);
+  anchor.updateMatrixWorld(true);
+  const size = { width: 1400, height: 600 };
+  const dimensions: [number, number, number] = [0.9, 2, 0.8];
+  const camera = new PerspectiveCamera(42, size.width / size.height, 0.01, 100);
+  for (const view of [new Vector3(0, 1.35, 3.8), new Vector3(1.5, 1.8, 3.8)]) {
+    camera.position.copy(view);
+    camera.lookAt(anchor.position);
+    camera.updateMatrixWorld(true);
+    const xs = [-1, 1].flatMap((x) => [-1, 1].flatMap((y) => [-1, 1].map((z) => {
+      const point = new Vector3(x * dimensions[0] / 2, y * dimensions[1] / 2, z * dimensions[2] / 2)
+        .applyMatrix4(anchor.matrixWorld).project(camera);
+      return (point.x + 1) * size.width / 2;
+    })));
+    const left = refrigerationCalloutPosition("left", dimensions)(anchor, camera, size);
+    const right = refrigerationCalloutPosition("right", dimensions)(anchor, camera, size);
+    expect(left[0] + 112).toBeLessThan(Math.min(...xs));
+    expect(right[0] - 112).toBeGreaterThan(Math.max(...xs));
+    expect(left[0]).toBeGreaterThanOrEqual(124);
+    expect(right[0]).toBeLessThanOrEqual(size.width - 124);
+    expect(left[1]).toBe(right[1]);
   }
 });
 
@@ -291,18 +337,48 @@ it("shows compact unlabeled storage behind exterior glass, hides it behind solid
     frameloop: "never", size: { width: 600, height: 400, top: 0, left: 0 },
   });
   let rendered!: ReturnType<typeof root.render>;
-  const renderModel = async (doorType: "GLASS" | "SOLID", mode: "exterior" | "cutaway", selected = false) => act(async () => {
+  const renderModel = async (doorType: "GLASS" | "SOLID", mode: "exterior" | "cutaway", selected = false,
+    live = false, shelfChannels = [channel("TEMPERATURE", 0, null, "fridge", firstShelf.shelfId)], connected = true) => act(async () => {
     rendered = root.render(<RefrigerationEquipmentModel equipment={{ ...equipmentRows[1], physicalConfiguration: {
       ...equipmentRows[1].physicalConfiguration, doorType, doorCount: 1, widthMm: 900, heightMm: 2000, depthMm: 800,
     } }} shelves={[firstShelf, secondShelf]} position={[0, 0, 0]} mode={mode}
-    selection={selected ? { equipmentId: "fridge", shelfId: firstShelf.shelfId } : undefined} onSelect={() => undefined} />);
+    selection={selected ? { equipmentId: "fridge", shelfId: firstShelf.shelfId } : undefined}
+    live={live ? { cabinet: [channel("POWER_SUPPLY_STATE", null, true), channel("REFRIGERANT_LEAK_STATE", null, true)],
+      byShelf: new Map([[firstShelf.shelfId, shelfChannels]]),
+      connected, now: Date.now(), showDetails: true } : undefined} onSelect={() => undefined} />);
   });
   try {
     await renderModel("GLASS", "exterior");
     expect(rendered.getState().scene.getObjectByName("shelf:shelf-one")).toBeDefined();
     expect(rendered.getState().scene.getObjectsByProperty("name", "floating-label")).toHaveLength(0);
 
-    await renderModel("SOLID", "exterior");
+    await renderModel("GLASS", "exterior", false, true);
+    const liveShelf = rendered.getState().scene.getObjectByName("shelf:shelf-one") as Group;
+    expect(liveShelf.getObjectByName("floating-label")).toBeDefined();
+    const fixture = liveShelf.getObjectByName("storage-illumination") as Group;
+    expect(fixture).toBeDefined();
+    expect(fixture.children).toHaveLength(2);
+    expect(fixture.children.every((node) => node instanceof Mesh && node.material instanceof MeshStandardMaterial
+      && node.material.emissiveIntensity <= 0.4
+      && new Color(node.material.emissive).getHexString() === "22d3ee")).toBe(true);
+    const model = rendered.getState().scene.getObjectByName("equipment:fridge") as Group;
+    expect(model.getObjectsByProperty("name", "status-lamp:POWER_SUPPLY_STATE")).toHaveLength(0);
+    expect(model.getObjectsByProperty("name", "status-lamp:REFRIGERANT_LEAK_STATE")).toHaveLength(0);
+    expect(model.getObjectsByProperty("name", "status-lamp:DOOR_STATE")).toHaveLength(0);
+
+    for (const [channels, connected, expected] of [
+      [[channel("POWER_SUPPLY_STATE", null, true, "fridge", firstShelf.shelfId)], true, "22c55e"],
+      [[channel("DOOR_STATE", null, true, "fridge", firstShelf.shelfId)], true, "f59e0b"],
+      [[channel("REFRIGERANT_LEAK_STATE", null, true, "fridge", firstShelf.shelfId)], true, "ef4444"],
+      [[channel("TEMPERATURE", 0, null, "fridge", firstShelf.shelfId)], false, "64748b"],
+    ] as const) {
+      await renderModel("GLASS", "exterior", false, true, [...channels], connected);
+      const shelf = rendered.getState().scene.getObjectByName("shelf:shelf-one") as Group;
+      const strip = (shelf.getObjectByName("storage-illumination") as Group).children[0] as Mesh;
+      expect(new Color((strip.material as MeshStandardMaterial).emissive).getHexString()).toBe(expected);
+    }
+
+    await renderModel("SOLID", "exterior", false, true);
     expect(rendered.getState().scene.getObjectByName("shelf:shelf-one")).toBeUndefined();
 
     await renderModel("GLASS", "cutaway", true);

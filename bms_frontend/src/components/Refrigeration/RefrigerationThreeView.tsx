@@ -1,8 +1,8 @@
 import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from "react";
 import { Canvas, useThree, type ThreeEvent } from "@react-three/fiber";
 import { Html, OrbitControls } from "@react-three/drei";
-import { Box3, PerspectiveCamera, Sphere, Vector3 } from "three";
-import { Box, Crosshair, Maximize, Minimize, RotateCcw } from "lucide-react";
+import { Box3, PerspectiveCamera, Sphere, Vector3, type Camera, type Object3D } from "three";
+import { Crosshair, Maximize, Minimize, RotateCcw } from "lucide-react";
 
 import { sensorCapabilities, type RefrigerationDoorType, type RefrigerationEquipment, type RefrigerationPhysicalModel, type RefrigerationShelf, type RefrigerationStorageKind, type SensorCapability } from "@/api/refrigeration";
 import type { RefrigerationLiveChannel, RefrigerationTelemetrySnapshot } from "@/hooks/useSiteRefrigerationTelemetry";
@@ -41,11 +41,20 @@ const storageColor = "#8ea8b4";
 const inactiveStorageColor = "#5b6d78";
 const selectedSurface = "#4f46e5";
 const selectedOutline = "#f0abfc";
-const LABEL_BUDGET = 24;
+const LABEL_BUDGET = 8;
 const clamp = (value: number, minimum: number, maximum: number) => Math.min(maximum, Math.max(minimum, value));
 const eligibleShelves = (shelves: readonly RefrigerationShelf[]) => shelves.filter((row) => row.lifecycleStatus !== "DECOMMISSIONED");
 const lower = (value: string | null | undefined) => value?.toLowerCase() ?? "";
-const equipmentReadings: SensorCapability[] = ["TEMPERATURE", "HUMIDITY", "DOOR_STATE", "REFRIGERANT_PRESSURE", "REFRIGERANT_LEVEL", "REFRIGERANT_LEAK_STATE", "COMPRESSOR_TEMPERATURE", "COMPRESSOR_RUNNING_STATE", "COMPRESSOR_CURRENT", "POWER_SUPPLY_STATE", "DEFROST_STATE"];
+const cabinetReadings: SensorCapability[] = ["TEMPERATURE", "HUMIDITY", "DOOR_STATE"];
+const refrigerantReadings: SensorCapability[] = ["REFRIGERANT_PRESSURE", "REFRIGERANT_LEVEL", "REFRIGERANT_LEAK_STATE"];
+const machineryReadings: SensorCapability[] = ["COMPRESSOR_TEMPERATURE", "COMPRESSOR_RUNNING_STATE", "COMPRESSOR_CURRENT", "POWER_SUPPLY_STATE", "DEFROST_STATE"];
+type EquipmentLive = {
+  cabinet: RefrigerationLiveChannel[];
+  byShelf: ReadonlyMap<string, RefrigerationLiveChannel[]>;
+  now: number;
+  connected: boolean;
+  showDetails: boolean;
+};
 const shelfReadings: SensorCapability[] = ["TEMPERATURE", "HUMIDITY"];
 const diagnosticReadings: SensorCapability[] = ["BATTERY_LEVEL", "COMMUNICATION_HEALTH"];
 
@@ -82,20 +91,115 @@ function readingValue(channel: RefrigerationLiveChannel | undefined) {
   }
 }
 
-function LiveReading({ capability, channels, now }: { capability: SensorCapability; channels: RefrigerationLiveChannel[]; now: number }) {
+function readingEvidence(channels: RefrigerationLiveChannel[], capability: SensorCapability) {
   const channel = latest(channels, capability);
   const row = channel?.measurement;
   const lastReceivedAt = channels.filter((item) => item.capabilityCode === capability && item.lastReceivedAt)
     .map((item) => item.lastReceivedAt!).sort().at(-1);
   const historical = Boolean(row && lastReceivedAt && Date.parse(lastReceivedAt) > Date.parse(row.receivedAt));
+  return { channel, row, lastReceivedAt, historical, value: readingValue(channel) };
+}
+
+// Colors describe reported evidence, not an equipment alarm or temperature setpoint.
+function readingColor(capability: SensorCapability, channels: RefrigerationLiveChannel[], connected: boolean) {
+  const { row, historical, value } = readingEvidence(channels, capability);
+  if (!row || value === "Unavailable") return "#94a3b8";
+  if (historical || !connected) return "#fbbf24";
+  if (capability === "REFRIGERANT_LEAK_STATE") return row.booleanValue ? "#fb7185" : "#4ade80";
+  if (capability === "POWER_SUPPLY_STATE" || capability === "COMMUNICATION_HEALTH") {
+    return row.booleanValue ? "#4ade80" : "#fb7185";
+  }
+  if (capability === "DOOR_STATE") return row.booleanValue ? "#fbbf24" : "#4ade80";
+  return "#67e8f9";
+}
+
+const illuminationColor = {
+  normal: "#22C55E", warning: "#F59E0B", critical: "#EF4444",
+  unavailable: "#64748B", unbounded: "#22D3EE",
+} as const;
+
+function storageIllumination(channels: RefrigerationLiveChannel[], connected: boolean) {
+  if (!connected) return illuminationColor.unavailable;
+  const readings = channels.map((channel) => readingEvidence(channels, channel.capabilityCode))
+    .filter(({ row, historical, value }) => row && !historical && value !== "Unavailable");
+  if (!readings.length) return illuminationColor.unavailable;
+  if (readings.some(({ channel, row }) =>
+    channel?.capabilityCode === "REFRIGERANT_LEAK_STATE" && row?.booleanValue === true
+    || (channel?.capabilityCode === "POWER_SUPPLY_STATE" || channel?.capabilityCode === "COMMUNICATION_HEALTH") && row?.booleanValue === false))
+    return illuminationColor.critical;
+  if (readings.some(({ channel, row }) => channel?.capabilityCode === "DOOR_STATE" && row?.booleanValue === true))
+    return illuminationColor.warning;
+  if (readings.some(({ channel, row }) =>
+    (channel?.capabilityCode === "REFRIGERANT_LEAK_STATE" || channel?.capabilityCode === "DOOR_STATE") && row?.booleanValue === false
+    || (channel?.capabilityCode === "POWER_SUPPLY_STATE" || channel?.capabilityCode === "COMMUNICATION_HEALTH") && row?.booleanValue === true))
+    return illuminationColor.normal;
+  return illuminationColor.unbounded;
+}
+
+function LiveReading({ capability, channels, now, connected, compact = false }: {
+  capability: SensorCapability; channels: RefrigerationLiveChannel[]; now: number; connected: boolean; compact?: boolean;
+}) {
+  const { row, lastReceivedAt, historical, value } = readingEvidence(channels, capability);
+  const color = readingColor(capability, channels, connected);
   const age = row ? Math.max(0, Math.floor((now - Date.parse(row.observedAt)) / 1000)) : undefined;
-  return <div className="rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-xs">
-    <dt className="text-slate-400">{sensorCapabilities[capability].label}</dt>
-    <dd className="font-semibold text-white">{readingValue(channel)}</dd>
-    {row && <p className="text-[10px] text-slate-400" title={`Observed ${row.observedAt}; received ${row.receivedAt}`}>
-      {historical ? "Historical last-valid" : "Latest valid"} · {row.quality} · age {age}s</p>}
-    {lastReceivedAt && <p className="text-[10px] text-slate-400" title={lastReceivedAt}>Last received {new Date(lastReceivedAt).toLocaleString()}</p>}
+  const evidence = row ? `${historical || !connected ? "Historical last-valid" : "Latest reported"} · ${row.quality} · age ${age}s` : "No measurement";
+  return <div className={compact ? "min-w-0 leading-tight" : "border-b border-white/5 pb-1.5 leading-tight last:border-0 last:pb-0"} title={row
+    ? `${evidence}; observed ${row.observedAt}; received ${row.receivedAt}; last received ${lastReceivedAt ?? row.receivedAt}`
+    : evidence}>
+    <div className={compact ? "flex flex-col gap-0.5" : "flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5"}>
+      <dt className="text-[11px] font-medium text-slate-300">{sensorCapabilities[capability].label}</dt>
+      <dd className="flex items-center gap-1.5 whitespace-nowrap text-sm font-bold tabular-nums" style={{ color }}>
+        <span aria-hidden="true" className="inline-block h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: color, boxShadow: `0 0 8px ${color}` }} />
+        {value}
+      </dd>
+    </div>
+    {row && <p className="mt-0.5 whitespace-nowrap text-[10px] text-slate-400">{historical || !connected ? "Historical · " : ""}{row.quality} · age {age}s</p>}
   </div>;
+}
+
+// Project the cabinet footprint onto the screen and put detail labels beyond its silhouette.
+// This uses screen pixels, rather than a fixed world X offset which overlaps shelves when orbiting.
+export function refrigerationCalloutPosition(side: "left" | "right", dimensions: Position) {
+  const point = new Vector3();
+  return (anchor: Object3D, camera: Camera, size: { width: number; height: number }): [number, number] => {
+    const [width, height, depth] = dimensions;
+    let left = Infinity;
+    let right = -Infinity;
+    for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [-1, 1]) {
+      point.set(x * width / 2, y * height / 2, z * depth / 2).applyMatrix4(anchor.matrixWorld).project(camera);
+      const pixelX = (point.x + 1) * size.width / 2;
+      if (Number.isFinite(pixelX)) {
+        left = Math.min(left, pixelX);
+        right = Math.max(right, pixelX);
+      }
+    }
+    point.setFromMatrixPosition(anchor.matrixWorld).project(camera);
+    const centerX = Number.isFinite(point.x) ? (point.x + 1) * size.width / 2 : size.width / 2;
+    const centerY = Number.isFinite(point.y) ? (1 - point.y) * size.height / 2 : size.height / 2;
+    // The width matches the 224px instrument label. On smaller canvases leave the middle open as far as possible.
+    const half = Math.min(112, size.width * 0.21);
+    const margin = half + 12;
+    const gap = 28;
+    const desired = side === "left" ? (Number.isFinite(left) ? left : centerX) - gap - half
+      : (Number.isFinite(right) ? right : centerX) + gap + half;
+    return [clamp(desired, margin, Math.max(margin, size.width - margin)), clamp(centerY, size.height * 0.29, size.height * 0.71)];
+  };
+}
+
+function ModelReadings({ label, title, capabilities, channels, live, position, selected = false, compact = false, side, dimensions }: {
+  label: string; title: string; capabilities: SensorCapability[]; channels: RefrigerationLiveChannel[];
+  live: EquipmentLive; position: Position; selected?: boolean; compact?: boolean;
+  side?: "left" | "right"; dimensions?: Position;
+}) {
+  const calculatePosition = useMemo(() => side && dimensions ? refrigerationCalloutPosition(side, dimensions) : undefined, [side, dimensions]);
+  return <Html center position={position} calculatePosition={calculatePosition} style={{ pointerEvents: "none" }}>
+    <section aria-label={label} className={`relative rounded-lg border bg-slate-950/95 shadow-[0_8px_24px_rgba(0,0,0,0.42)] ${side ? "w-56 max-w-[42vw] px-3 py-2.5" : "w-max max-w-[90vw] px-2.5 py-1.5"} ${selected ? "border-fuchsia-300/90" : "border-cyan-400/45"}`}>
+      {side && <span aria-hidden="true" className={`absolute top-1/2 h-px w-6 bg-cyan-400/70 ${side === "left" ? "left-full" : "right-full"}`} />}
+      <p className="mb-1 truncate text-xs font-semibold tracking-wide text-cyan-100" title={title}>{title}</p>
+      <dl className={compact ? "flex items-start gap-x-4" : "space-y-1.5"}>{capabilities.map((capability) => <LiveReading key={capability}
+        capability={capability} channels={channels} now={live.now} connected={live.connected} compact={compact} />)}</dl>
+    </section>
+  </Html>;
 }
 
 export function resolveEquipmentGeometry(equipment: RefrigerationEquipment): ResolvedEquipmentGeometry {
@@ -231,12 +335,13 @@ export function refrigerationEquipmentPositions(equipmentOrCount: readonly Refri
   ]);
 }
 
-function Panel({ position, scale, color = shell, transparent = false, opacity = 1, emissive, renderOrder = 0 }: {
-  position: Position; scale: Position; color?: string; transparent?: boolean; opacity?: number; emissive?: string; renderOrder?: number;
+function Panel({ position, scale, color = shell, transparent = false, opacity = 1, emissive, renderOrder = 0, glow = false }: {
+  position: Position; scale: Position; color?: string; transparent?: boolean; opacity?: number; emissive?: string; renderOrder?: number; glow?: boolean;
 }) {
   return <mesh position={position} scale={scale} castShadow receiveShadow renderOrder={renderOrder}><boxGeometry />
     <meshStandardMaterial color={color} roughness={transparent ? 0.16 : 0.52} metalness={transparent ? 0.08 : 0.28}
-      transparent={transparent} opacity={opacity} depthWrite={!transparent} emissive={emissive} emissiveIntensity={emissive ? 0.4 : 0} />
+      transparent={transparent} opacity={opacity} depthWrite={!transparent} emissive={emissive ?? "#000000"}
+      emissiveIntensity={emissive ? (glow ? 1.8 : 0.4) : 0} toneMapped={!glow} />
   </mesh>;
 }
 
@@ -338,8 +443,9 @@ function StorageShape({ placement, selected }: { placement: StoragePlacement; se
   </>;
 }
 
-function StorageMeshes({ equipment, shelves, selected, mode, onSelect }: {
-  equipment: RefrigerationEquipment; shelves: readonly RefrigerationShelf[]; selected?: string; mode: RefrigerationInspectionMode; onSelect: (shelfId: string) => void;
+function StorageMeshes({ equipment, shelves, selected, mode, live, onSelect }: {
+  equipment: RefrigerationEquipment; shelves: readonly RefrigerationShelf[]; selected?: string; mode: RefrigerationInspectionMode;
+  live?: EquipmentLive; onSelect: (shelfId: string) => void;
 }) {
   const placements = useMemo(() => resolveStorageLayout(equipment, shelves), [equipment, shelves]);
   const geometry = resolveEquipmentGeometry(equipment);
@@ -348,14 +454,29 @@ function StorageMeshes({ equipment, shelves, selected, mode, onSelect }: {
     const isSelected = selected === placement.shelf.shelfId;
     const offset: Position = mode === "exploded" ? [placement.position[0] * 0.22,
       (index - (placements.length - 1) / 2) * Math.max(geometry.size[1] * 0.035, 0.015), geometry.size[2] * (0.48 + index % 3 * 0.09)] : [0, 0, 0];
-    const showLabel = mode !== "exterior" && (isSelected || placements.length <= LABEL_BUDGET
+    const showLive = Boolean(live?.showDetails);
+    const showLabel = (mode !== "exterior" || showLive) && (isSelected || placements.length <= LABEL_BUDGET
       || index % Math.ceil(placements.length / LABEL_BUDGET) === 0);
+    const channels = live?.byShelf.get(lower(placement.shelf.shelfId)) ?? [];
+    const [width, height, depth] = placement.size;
+    const lightSize = clamp(Math.min(width, depth) * 0.018, 0.004, 0.025);
+    const lightColor = storageIllumination(channels, Boolean(live?.connected));
     return <group key={placement.shelf.shelfId} name={`shelf:${placement.shelf.shelfId}`}
       position={[placement.position[0] + offset[0], placement.position[1] + offset[1], placement.position[2] + offset[2]]}
       userData={{ shelfId: placement.shelf.shelfId, stableKey: placement.shelf.shelfId, storageKind: placement.kind, rackGroup: placement.rackGroup, storagePosition: placement.label }}
       onClick={(event: ThreeEvent<MouseEvent>) => { event.stopPropagation(); if (event.delta < 5) onSelect(placement.shelf.shelfId); }}>
       <StorageShape placement={placement} selected={isSelected} />
-      {showLabel && <Html center position={[0, Math.max(placement.size[1] * 0.62, 0.035), placement.size[2] * 0.54]}
+      {live && <group name="storage-illumination" position={[0, Math.max(height * 0.5, lightSize * 2), 0]}>
+        <Panel position={[0, 0, -depth * 0.24]} scale={[width * 0.64, lightSize, lightSize]}
+          color={lightColor} emissive={lightColor} />
+        <Panel position={[0, -lightSize * 1.2, -depth * 0.04]} scale={[width * 0.58, lightSize * 0.35, depth * 0.46]}
+          color={lightColor} transparent opacity={0.14} emissive={lightColor} />
+      </group>}
+      {showLabel && live?.showDetails ? <ModelReadings label={`${equipment.displayName} storage ${placement.label} live measurements`}
+        title={placement.label + (placement.rackGroup ? ` · Rack ${placement.rackGroup}` : "")}
+        capabilities={shelfReadings} channels={channels} live={live} selected={isSelected} compact
+        position={[0, Math.max(height * 0.62, geometry.size[1] * 0.018), depth * 0.58]} />
+        : showLabel && <Html center position={[0, Math.max(placement.size[1] * 0.62, 0.035), placement.size[2] * 0.54]}
         distanceFactor={2.25} style={{ pointerEvents: "none" }}>
         <div className={`max-w-28 truncate whitespace-nowrap rounded border px-1.5 py-0.5 text-[9px] font-semibold leading-none shadow-md backdrop-blur-sm ${isSelected
           ? "border-fuchsia-200 bg-indigo-950/95 text-fuchsia-100" : "border-white/20 bg-slate-950/80 text-slate-100"}`}>
@@ -365,8 +486,9 @@ function StorageMeshes({ equipment, shelves, selected, mode, onSelect }: {
   })}</>;
 }
 
-export function RefrigerationEquipmentModel({ equipment, shelves, position, selection, mode = "exterior", doorOpen, onSelect }: {
-  equipment: RefrigerationEquipment; shelves: readonly RefrigerationShelf[]; position: Position; selection?: Selection; mode?: RefrigerationInspectionMode; doorOpen?: boolean; onSelect: (selection: Selection) => void;
+export function RefrigerationEquipmentModel({ equipment, shelves, position, selection, mode = "exterior", doorOpen, live, onSelect }: {
+  equipment: RefrigerationEquipment; shelves: readonly RefrigerationShelf[]; position: Position; selection?: Selection;
+  mode?: RefrigerationInspectionMode; doorOpen?: boolean; live?: EquipmentLive; onSelect: (selection: Selection) => void;
 }) {
   const selected = selection?.equipmentId === equipment.equipmentId;
   const geometry = resolveEquipmentGeometry(equipment);
@@ -375,7 +497,20 @@ export function RefrigerationEquipmentModel({ equipment, shelves, position, sele
       representativeConstruction: geometry.representativeConstruction, representativeDimensions: geometry.representativeDimensions }}
     onClick={(event: ThreeEvent<MouseEvent>) => { event.stopPropagation(); if (event.delta < 5) onSelect({ equipmentId: equipment.equipmentId }); }}>
     <EquipmentHousing geometry={geometry} mode={mode} doorOpen={doorOpen} />
-    <StorageMeshes equipment={equipment} shelves={shelves} mode={mode} selected={selected ? selection?.shelfId : undefined}
+    {live && <>
+      <ModelReadings label={`${equipment.displayName} live measurements`} title={equipment.displayName}
+        capabilities={cabinetReadings} channels={live.cabinet} live={live} compact
+        position={[0, geometry.size[1] * 1.10, geometry.size[2] * 0.55]} selected={selected} />
+      {live.showDetails && <>
+        <ModelReadings label={`${equipment.displayName} refrigerant readings`} title="Refrigerant"
+          capabilities={refrigerantReadings} channels={live.cabinet} live={live}
+          position={[0, geometry.size[1] * 0.5, 0]} side="left" dimensions={geometry.size} />
+        <ModelReadings label={`${equipment.displayName} machinery readings`} title="Compressor and power"
+          capabilities={machineryReadings} channels={live.cabinet} live={live}
+          position={[0, geometry.size[1] * 0.5, 0]} side="right" dimensions={geometry.size} />
+      </>}
+    </>}
+    <StorageMeshes equipment={equipment} shelves={shelves} mode={mode} live={live} selected={selected ? selection?.shelfId : undefined}
       onSelect={(shelfId) => onSelect({ equipmentId: equipment.equipmentId, shelfId })} />
     {selected && !selection?.shelfId && <Panel position={[0, Math.max(geometry.size[1] * 0.006, 0.0001), 0]}
       scale={[geometry.size[0] * 1.04, Math.max(geometry.size[1] * 0.012, 0.0002), geometry.size[2] * 1.04]} color={selectedOutline} emissive={selectedOutline} />}
@@ -421,15 +556,15 @@ function CameraRig({ equipment, shelves, positions, selection, command, mode }: 
       if (!position) return;
       const size = resolveEquipmentGeometry(row).size;
       start.set(position[0] - size[0] / 2, 0, position[2] - size[2] / 2);
-      end.set(position[0] + size[0] / 2, size[1], position[2] + size[2] / 2);
+      end.set(position[0] + size[0] / 2, size[1] * 1.17, position[2] + size[2] / 2);
       bounds.expandByPoint(start).expandByPoint(end);
     });
     const sphere = bounds.getBoundingSphere(new Sphere());
     const radius = Math.max(0.08, sphere.radius);
     const direction = command.preset === "front" ? new Vector3(0, 0.08, 1) : command.preset === "side" ? new Vector3(1, 0.08, 0)
-      : command.preset === "top" ? new Vector3(0.001, 1, 0.001) : new Vector3(1.5, 1.05, 1.75);
+      : command.preset === "top" ? new Vector3(0.001, 1, 0.001) : new Vector3(0.64, 0.45, 2.25);
     controls.current.target.copy(sphere.center);
-    camera.position.copy(sphere.center).add(direction.normalize().multiplyScalar(radius * (command.scope === "storage" ? 3.1 : 2.65)));
+    camera.position.copy(sphere.center).add(direction.normalize().multiplyScalar(radius * (command.scope === "storage" ? 3.1 : 2.78)));
     camera.near = Math.max(0.0001, radius / 150);
     camera.far = Math.max(100, radius * 25);
     camera.updateProjectionMatrix();
@@ -482,12 +617,14 @@ export function RefrigerationThreeView({ tenantId, siteId, operatingMode, teleme
   const selectedShelves = selectedEquipment ? eligibleShelves(telemetry.shelves[selectedEquipment.equipmentId.toLowerCase()] ?? []) : [];
   const selectedShelf = selectedShelves.find((row) => row.shelfId === selection?.shelfId);
   const selectedGeometry = selectedEquipment ? resolveEquipmentGeometry(selectedEquipment) : undefined;
-  const selectedChannels = selectedEquipment ? scopedChannels(telemetry, tenantId, siteId, operatingMode, selectedEquipment.equipmentId) : [];
+
   const diagnosticChannels = telemetry.channels.filter((channel) => diagnosticReadings.includes(channel.capabilityCode)
     && (!channel.measurement || (lower(channel.measurement.tenantId) === lower(tenantId)
       && lower(channel.measurement.siteId) === lower(siteId) && channel.measurement.operatingMode === operatingMode
       && channel.measurement.equipmentId === null && channel.measurement.shelfId === null)));
-  const reducedLabels = mode !== "exterior" && selectedShelves.length > LABEL_BUDGET;
+  const inspectedEquipment = selectedEquipment ?? (telemetry.equipment.length === 1 ? telemetry.equipment[0] : undefined);
+  const reducedLabels = Boolean(inspectedEquipment && (mode !== "exterior" || resolveEquipmentGeometry(inspectedEquipment).doorType === "GLASS")
+    && eligibleShelves(telemetry.shelves[lower(inspectedEquipment.equipmentId)] ?? []).length > LABEL_BUDGET);
 
   useEffect(() => {
     setSelection(undefined); setMode("exterior");
@@ -547,8 +684,8 @@ export function RefrigerationThreeView({ tenantId, siteId, operatingMode, teleme
       <BmsButton type="button" size="sm" variant="secondary" disabled={!selectedShelf} onClick={() => commandCamera("perspective", "storage")}>
         <Crosshair className="h-4 w-4" /> Focus selected</BmsButton>
     </div>
-    <div className={fullscreen ? "flex h-[calc(100dvh-7.5rem)] min-h-0 flex-col lg:flex-row" : "flex min-h-0 flex-col lg:flex-row"}>
-      <div className={fullscreen ? "relative min-h-80 flex-1" : "relative h-[clamp(24rem,62dvh,48rem)] min-w-0 flex-1"} aria-label="Interactive 3D refrigeration equipment">
+    <div className={fullscreen ? "flex h-[calc(100dvh-10rem)] min-h-0 flex-col" : "flex min-h-0 flex-col"}>
+      <div className={fullscreen ? "relative min-h-80 flex-1" : "relative h-[clamp(28rem,72dvh,54rem)] min-h-[28rem] min-w-0 w-full shrink-0"} aria-label="Interactive 3D refrigeration equipment">
         {!graphicsAvailable ? <FailureSignal onFailure={fail} /> : <GraphicsBoundary onFailure={fail}>
           <Canvas shadows dpr={[1, 1.5]} frameloop="demand" camera={{ fov: 42, position: [7, 5, 8] }} fallback={<span>3D graphics require WebGL2 support.</span>}
             onPointerMissed={() => setSelection(undefined)}>
@@ -558,52 +695,67 @@ export function RefrigerationThreeView({ tenantId, siteId, operatingMode, teleme
             <directionalLight position={[-8, 5, -6]} intensity={1.1} color="#78bfee" />
             <mesh rotation-x={-Math.PI / 2} position={[0, -0.02, 0]} receiveShadow><planeGeometry args={[200, 200]} />
               <meshStandardMaterial color="#101f2b" roughness={0.92} metalness={0.08} /></mesh>
-            {telemetry.equipment.map((equipment, index) => <RefrigerationEquipmentModel key={equipment.equipmentId} equipment={equipment}
-              shelves={telemetry.shelves[equipment.equipmentId.toLowerCase()] ?? []} position={positions[index] ?? [0, 0, 0]} selection={selection} mode={mode}
-              doorOpen={readingValue(latest(scopedChannels(telemetry, tenantId, siteId, operatingMode, equipment.equipmentId), "DOOR_STATE")) === "Open"}
-              onSelect={(next) => next.shelfId ? selectStorage(next.equipmentId, next.shelfId) : setSelection(next)} />)}
+            <gridHelper args={[200, 200, "#29465b", "#1b3142"]} position={[0, -0.01, 0]} />
+            {telemetry.equipment.map((equipment, index) => {
+              const shelves = telemetry.shelves[lower(equipment.equipmentId)] ?? [];
+              const cabinet = scopedChannels(telemetry, tenantId, siteId, operatingMode, equipment.equipmentId);
+              const showDetails = telemetry.equipment.length === 1 || selection?.equipmentId === equipment.equipmentId;
+              const live: EquipmentLive = {
+                cabinet, showDetails, now: telemetry.now, connected: telemetry.connection === "connected",
+                byShelf: new Map(eligibleShelves(shelves).map((shelf) =>
+                  [lower(shelf.shelfId), scopedChannels(telemetry, tenantId, siteId, operatingMode, equipment.equipmentId, shelf.shelfId)] as const)),
+              };
+              return <RefrigerationEquipmentModel key={equipment.equipmentId} equipment={equipment}
+                shelves={shelves} position={positions[index] ?? [0, 0, 0]} selection={selection} mode={mode} live={live}
+                doorOpen={readingValue(latest(cabinet, "DOOR_STATE")) === "Open"}
+                onSelect={(next) => next.shelfId ? selectStorage(next.equipmentId, next.shelfId) : setSelection(next)} />;
+            })}
             <CameraRig equipment={telemetry.equipment} shelves={telemetry.shelves} positions={positions} selection={selection} command={cameraCommand} mode={mode} />
             <ContextGuard onFailure={fail} />
           </Canvas>
         </GraphicsBoundary>}
       </div>
-      <aside className="max-h-72 overflow-y-auto border-t border-white/10 bg-slate-900/95 p-4 lg:max-h-none lg:w-80 lg:border-l lg:border-t-0" aria-label="3D selection details">
-        {selectedEquipment && selectedGeometry ? <div className="space-y-4"><div>
-          <div className="flex flex-wrap items-center gap-2"><h3 className="text-lg font-semibold text-white">{selectedEquipment.displayName}</h3><BmsBadge>{categoryLabel[selectedEquipment.category]}</BmsBadge></div>
-          <p className="mt-1 text-sm text-slate-200">{modelLabel[selectedGeometry.physicalModel]}</p>
-          <div className="mt-2 flex flex-wrap gap-1.5 text-xs"><BmsBadge>{selectedGeometry.representativeConstruction ? "Representative construction" : "Recorded construction"}</BmsBadge>
-            <BmsBadge>{selectedGeometry.representativeDimensions ? "Representative/partial dimensions" : "Recorded dimensions"}</BmsBadge><BmsBadge>Representative storage layout</BmsBadge></div>
-          <p className="mt-2 text-xs text-slate-400">{selectedGeometry.size.map((value) => `${Math.round(value * 1000)} mm`).join(" × ")} · {selectedGeometry.doorCount} × {selectedGeometry.doorType.toLowerCase().replace("_", " ")}
-            {selectedGeometry.representativeDoors ? " (representative door detail)" : ""}</p>
-        </div><section aria-label={`${selectedEquipment.displayName} live measurements`} className="space-y-2">
-          <h4 className="text-sm font-semibold text-slate-200">Live measurements</h4>
-          <dl className="grid grid-cols-2 gap-1.5">{equipmentReadings.map((capability) =>
-            <LiveReading key={capability} capability={capability} channels={selectedChannels} now={telemetry.now} />)}</dl>
-        </section><section aria-label={`${selectedEquipment.displayName} 3D storage`}><h4 className="text-sm font-semibold text-slate-200">Configured storage</h4>
-          {reducedLabels && <p className="mt-1 text-xs text-amber-200">Floating labels are reduced for readability; every storage position remains rendered and selectable here.</p>}
-          {selectedShelves.length ? <div className="mt-2 grid gap-2">{selectedShelves.map((shelf) => {
-            const configuration = shelf.storageConfiguration; const kind = configuration?.storageKind ?? "SHELF";
-            return <button key={shelf.shelfId} type="button" aria-pressed={selectedShelf?.shelfId === shelf.shelfId} onClick={() => selectStorage(selectedEquipment.equipmentId, shelf.shelfId)}
-              className={`rounded-lg border px-3 py-2 text-left text-sm transition ${selectedShelf?.shelfId === shelf.shelfId
-                ? "border-fuchsia-300/70 bg-indigo-500/25 text-fuchsia-50" : "border-white/10 bg-white/5 text-slate-200 hover:bg-white/10"}`}>
-              <span className="block font-medium">{configuration?.storagePosition ?? shelf.displayName}</span>
-              <span className="text-xs text-slate-400">{storageLabel[kind]}{configuration?.rackGroup ? ` · Rack ${configuration.rackGroup}` : ""}{configuration?.storageKind == null ? " · representative kind" : ""}</span>
-              <span className="mt-1 block text-xs text-cyan-100">{shelfReadings.map((capability) => `${sensorCapabilities[capability].label}: ${readingValue(latest(scopedChannels(telemetry, tenantId, siteId, operatingMode, selectedEquipment.equipmentId, shelf.shelfId), capability))}`).join(" · ")}</span>
-            </button>;
-          })}</div> : <p className="mt-2 text-sm text-slate-400">No eligible configured storage.</p>}
-        </section>{selectedShelf && <><p className="rounded-lg border border-fuchsia-300/30 bg-indigo-500/15 p-3 text-sm text-fuchsia-100">Selected storage: <strong>{selectedShelf.storageConfiguration?.storagePosition ?? selectedShelf.displayName}</strong></p>
-          <dl className="grid grid-cols-2 gap-1.5">{shelfReadings.map((capability) => <LiveReading key={capability} capability={capability}
-            channels={scopedChannels(telemetry, tenantId, siteId, operatingMode, selectedEquipment.equipmentId, selectedShelf.shelfId)} now={telemetry.now} />)}</dl></>}
-        </div> : <div className="grid min-h-40 place-content-center text-center"><Box className="mx-auto mb-2 h-6 w-6 text-cyan-300" /><p className="font-medium text-slate-200">Select equipment</p>
-          <p className="mt-1 text-sm text-slate-400">Choose a model to inspect its recorded construction and configured storage.</p></div>}
-      </aside>
     </div>
-    {diagnosticChannels.length > 0 && <section aria-label="3D sensor diagnostics" className="border-t border-white/10 bg-slate-900 px-3 py-2">
-      <h3 className="mb-2 text-sm font-semibold text-white">Sensor diagnostics</h3>
-      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{diagnosticChannels.map((channel) => <div key={channel.channelId}>
-        <p className="mb-1 text-xs text-slate-400">Sensor {channel.sensorId}</p><dl><LiveReading capability={channel.capabilityCode} channels={[channel]} now={telemetry.now} /></dl>
-      </div>)}</div>
+    {selectedEquipment && selectedGeometry && <section aria-label="3D selection details" className="border-t border-white/10 bg-slate-900 px-3 py-2">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <h3 className="text-sm font-semibold text-white">{selectedEquipment.displayName}</h3>
+        <BmsBadge>{categoryLabel[selectedEquipment.category]}</BmsBadge>
+        <span className="text-xs text-slate-300">{modelLabel[selectedGeometry.physicalModel]} · {selectedGeometry.size.map((value) => `${Math.round(value * 1000)} mm`).join(" × ")}</span>
+        <details className="text-xs text-slate-300"><summary className="cursor-pointer">Construction details</summary>
+          <p>{selectedGeometry.representativeConstruction ? "Representative construction" : "Recorded construction"} · {selectedGeometry.representativeDimensions ? "Representative/partial dimensions" : "Recorded dimensions"} · Representative storage layout</p>
+          <p>{selectedGeometry.doorCount} × {selectedGeometry.doorType.toLowerCase().replace("_", " ")}{selectedGeometry.representativeDoors ? " (representative door detail)" : ""}</p>
+        </details>
+      </div>
+      <section aria-label={`${selectedEquipment.displayName} 3D storage`} className="mt-1 flex flex-wrap items-center gap-1.5">
+        <h4 className="text-xs font-medium text-slate-300">Configured storage:</h4>
+        {selectedShelves.length ? selectedShelves.map((shelf) => {
+          const configuration = shelf.storageConfiguration; const kind = configuration?.storageKind ?? "SHELF";
+          return <button key={shelf.shelfId} type="button" aria-pressed={selectedShelf?.shelfId === shelf.shelfId}
+            onClick={() => selectStorage(selectedEquipment.equipmentId, shelf.shelfId)}
+            title={`${storageLabel[kind]}${configuration?.rackGroup ? ` · Rack ${configuration.rackGroup}` : ""}${configuration?.storageKind == null ? " · representative kind" : ""}`}
+            className={`rounded border px-2 py-1 text-xs ${selectedShelf?.shelfId === shelf.shelfId
+              ? "border-fuchsia-300 bg-indigo-500/25 text-fuchsia-50" : "border-white/15 text-slate-200 hover:bg-white/10"}`}>
+            {configuration?.storagePosition ?? shelf.displayName}
+          </button>;
+        }) : <span className="text-xs text-slate-400">No eligible configured storage.</span>}
+        {selectedShelf && <span className="text-xs text-fuchsia-200">Selected storage: <strong>{selectedShelf.storageConfiguration?.storagePosition ?? selectedShelf.displayName}</strong></span>}
+      </section>
     </section>}
+    {diagnosticChannels.length > 0 && <details className="border-t border-white/10 bg-slate-900 px-3 py-2">
+      <summary className="cursor-pointer text-xs font-medium text-slate-300">Sensor diagnostics</summary>
+      <section aria-label="3D sensor diagnostics" className="mt-2 flex flex-wrap gap-4">
+        {diagnosticChannels.map((channel) => <div key={channel.channelId}>
+          <p className="text-xs text-slate-400">Sensor {channel.sensorId}</p><dl><LiveReading capability={channel.capabilityCode}
+            channels={[channel]} now={telemetry.now} connected={telemetry.connection === "connected"} /></dl>
+        </div>)}
+      </section>
+    </details>}
+    {reducedLabels && <p className="border-t border-white/10 bg-slate-900 px-3 py-1 text-xs text-amber-200">Some floating labels are hidden for readability. Select equipment or a storage position to inspect it.</p>}
+    <div className="flex flex-wrap gap-x-3 gap-y-1 border-t border-white/10 bg-slate-900 px-3 py-2 text-[11px] text-slate-300">
+      <span className="text-cyan-300">● Reported reading</span><span className="text-emerald-300">● Reported normal state (power, leak, door, communication)</span>
+      <span className="text-rose-300">● Reported fault state</span><span className="text-amber-300">● Open door / historical or disconnected reading</span>
+      <span className="text-slate-400">● Unavailable</span><span>Temperature colors indicate data availability only; limits not configured.</span>
+    </div>
     <p className="border-t border-white/10 bg-slate-900 px-3 py-2 text-xs text-slate-400">Drag to rotate · scroll or pinch to zoom · right-drag or two-finger drag to pan</p>
   </div>;
 }
