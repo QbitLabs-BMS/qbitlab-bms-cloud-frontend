@@ -1,7 +1,7 @@
 import { act, type ReactNode } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createRoot, extend } from "@react-three/fiber";
-import { BoxGeometry, Color, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, Object3D, PerspectiveCamera, Vector3 } from "three";
+import { BoxGeometry, Color, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, Object3D, PerspectiveCamera, PointLight, Vector3 } from "three";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import type { RefrigerationEquipment, RefrigerationMeasurement, RefrigerationShelf, SensorCapability } from "@/api/refrigeration";
@@ -149,7 +149,7 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 it("renders distinct recorded physical models independently of refrigeration category", async () => {
-  extend({ BoxGeometry, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial });
+  extend({ BoxGeometry, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, PointLight });
   const canvas = document.createElement("canvas");
   const root = createRoot(canvas);
   await root.configure({
@@ -291,7 +291,7 @@ it("spaces equipment from resolved extreme footprints without overlap", () => {
 });
 
 it("uses stable storage IDs while records change without remounting retained geometry", async () => {
-  extend({ BoxGeometry, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial });
+  extend({ BoxGeometry, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, PointLight });
   const canvas = document.createElement("canvas");
   const root = createRoot(canvas);
   await root.configure({
@@ -329,7 +329,7 @@ it("uses stable storage IDs while records change without remounting retained geo
 });
 
 it("shows compact unlabeled storage behind exterior glass, hides it behind solid doors, and outlines the selected slab", async () => {
-  extend({ BoxGeometry, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial });
+  extend({ BoxGeometry, CylinderGeometry, Group, Mesh, MeshBasicMaterial, MeshStandardMaterial, PointLight });
   const canvas = document.createElement("canvas");
   const root = createRoot(canvas);
   await root.configure({
@@ -358,9 +358,19 @@ it("shows compact unlabeled storage behind exterior glass, hides it behind solid
     const fixture = liveShelf.getObjectByName("storage-illumination") as Group;
     expect(fixture).toBeDefined();
     expect(fixture.children).toHaveLength(2);
-    expect(fixture.children.every((node) => node instanceof Mesh && node.material instanceof MeshStandardMaterial
-      && node.material.emissiveIntensity <= 0.4
-      && new Color(node.material.emissive).getHexString() === "22d3ee")).toBe(true);
+    const lights = fixture.children as PointLight[];
+
+    for (const light of lights) {
+      expect(light.isPointLight).toBe(true);
+      expect(new Color(light.color).getHexString()).toBe("22d3ee");
+      expect(light.intensity).toBeGreaterThan(0);
+      expect(light.distance).toBeGreaterThan(0);
+      expect(light.position.y).toBeGreaterThan(0);
+      expect(light.decay).toBe(2);
+    }
+
+    expect(lights[0].position.x).toBeLessThan(0);
+    expect(lights[1].position.x).toBeGreaterThan(0);
     const model = rendered.getState().scene.getObjectByName("equipment:fridge") as Group;
     expect(model.getObjectsByProperty("name", "status-lamp:POWER_SUPPLY_STATE")).toHaveLength(0);
     expect(model.getObjectsByProperty("name", "status-lamp:REFRIGERANT_LEAK_STATE")).toHaveLength(0);
@@ -374,16 +384,25 @@ it("shows compact unlabeled storage behind exterior glass, hides it behind solid
     ] as const) {
       await renderModel("GLASS", "exterior", false, true, [...channels], connected);
       const shelf = rendered.getState().scene.getObjectByName("shelf:shelf-one") as Group;
-      const strip = (shelf.getObjectByName("storage-illumination") as Group).children[0] as Mesh;
-      expect(new Color((strip.material as MeshStandardMaterial).emissive).getHexString()).toBe(expected);
+      for (const name of ["compartment-light-left", "compartment-light-right"]) {
+        const light = shelf.getObjectByName(name) as PointLight;
+        expect(light.isPointLight).toBe(true);
+        expect(new Color(light.color).getHexString()).toBe(expected);
+      }
     }
 
     await renderModel("SOLID", "exterior", false, true);
     expect(rendered.getState().scene.getObjectByName("shelf:shelf-one")).toBeUndefined();
 
-    await renderModel("GLASS", "cutaway", true);
+    await renderModel("GLASS", "cutaway", true, true);
     const shelf = rendered.getState().scene.getObjectByName("shelf:shelf-one") as Group;
-    const outline = shelf.children.find((node) => node instanceof Mesh
+    expect(shelf.getObjectByName("compartment-light-left")).toBeDefined();
+    expect(shelf.getObjectByName("compartment-light-right")).toBeDefined();
+    expect(shelf.getObjectByName("back-wall-wash")).toBeUndefined();
+    expect(shelf.getObjectByName("shelf-surface-wash")).toBeUndefined();
+    await renderModel("GLASS", "cutaway", true);
+    const selectedShelf = rendered.getState().scene.getObjectByName("shelf:shelf-one") as Group;
+    const outline = selectedShelf.children.find((node) => node instanceof Mesh
       && node.material instanceof MeshBasicMaterial && node.material.wireframe) as Mesh;
     expect(outline).toBeDefined();
     expect(outline.scale.y).toBeLessThan(outline.scale.x * 0.1);

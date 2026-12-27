@@ -443,6 +443,24 @@ function StorageShape({ placement, selected }: { placement: StoragePlacement; se
   </>;
 }
 
+function StorageIllumination({ placement, color, clearance }: {
+  placement: StoragePlacement; color: string; clearance: number;
+}) {
+  const [width, height, depth] = placement.size;
+  const surface = placement.fullWidthShelf ? height / 2 : placement.kind === "SHELF" ? height * 0.03 : -height * 0.3;
+  const span = Math.max(clearance - surface, 0.001);
+  const overhead = surface + span * 0.88;
+  const radius = Math.max(span * 1.35, depth * 0.85, width * 0.65);
+  const intensity = radius * radius * 14;
+  const available = color !== illuminationColor.unavailable;
+  return <group name="storage-illumination">
+    <pointLight name="compartment-light-left" position={[-width * 0.24, overhead, depth * 0.12]}
+      color={color} intensity={available ? intensity : intensity * 0.12} distance={radius} decay={2} />
+    <pointLight name="compartment-light-right" position={[width * 0.24, overhead, depth * 0.12]}
+      color={color} intensity={available ? intensity : intensity * 0.12} distance={radius} decay={2} />
+  </group>;
+}
+
 function StorageMeshes({ equipment, shelves, selected, mode, live, onSelect }: {
   equipment: RefrigerationEquipment; shelves: readonly RefrigerationShelf[]; selected?: string; mode: RefrigerationInspectionMode;
   live?: EquipmentLive; onSelect: (shelfId: string) => void;
@@ -458,20 +476,23 @@ function StorageMeshes({ equipment, shelves, selected, mode, live, onSelect }: {
     const showLabel = (mode !== "exterior" || showLive) && (isSelected || placements.length <= LABEL_BUDGET
       || index % Math.ceil(placements.length / LABEL_BUDGET) === 0);
     const channels = live?.byShelf.get(lower(placement.shelf.shelfId)) ?? [];
-    const [width, height, depth] = placement.size;
-    const lightSize = clamp(Math.min(width, depth) * 0.018, 0.004, 0.025);
+    const [, height, depth] = placement.size;
     const lightColor = storageIllumination(channels, Boolean(live?.connected));
+    // Find the underside of the next overlapping storage tier, not slab thickness.
+    const above = placements.filter((other) => other.position[1] > placement.position[1]
+      && Math.abs(other.position[0] - placement.position[0]) < (other.size[0] + placement.size[0]) / 2
+      && Math.abs(other.position[2] - placement.position[2]) < (other.size[2] + placement.size[2]) / 2);
+    const ceiling = Math.min(geometry.size[1] * 0.95, ...above.map((other) => other.position[1] - other.size[1] / 2));
+    const clearance = placement.fullWidthShelf
+      ? Math.max(height, ceiling - placement.position[1])
+      : Math.max(height * 0.5, Math.min(ceiling - placement.position[1], height * 0.65));
     return <group key={placement.shelf.shelfId} name={`shelf:${placement.shelf.shelfId}`}
       position={[placement.position[0] + offset[0], placement.position[1] + offset[1], placement.position[2] + offset[2]]}
       userData={{ shelfId: placement.shelf.shelfId, stableKey: placement.shelf.shelfId, storageKind: placement.kind, rackGroup: placement.rackGroup, storagePosition: placement.label }}
       onClick={(event: ThreeEvent<MouseEvent>) => { event.stopPropagation(); if (event.delta < 5) onSelect(placement.shelf.shelfId); }}>
       <StorageShape placement={placement} selected={isSelected} />
-      {live && <group name="storage-illumination" position={[0, Math.max(height * 0.5, lightSize * 2), 0]}>
-        <Panel position={[0, 0, -depth * 0.24]} scale={[width * 0.64, lightSize, lightSize]}
-          color={lightColor} emissive={lightColor} />
-        <Panel position={[0, -lightSize * 1.2, -depth * 0.04]} scale={[width * 0.58, lightSize * 0.35, depth * 0.46]}
-          color={lightColor} transparent opacity={0.14} emissive={lightColor} />
-      </group>}
+      {live?.showDetails && (isSelected || index < LABEL_BUDGET) && <StorageIllumination placement={placement} color={lightColor}
+        clearance={clearance} />}
       {showLabel && live?.showDetails ? <ModelReadings label={`${equipment.displayName} storage ${placement.label} live measurements`}
         title={placement.label + (placement.rackGroup ? ` · Rack ${placement.rackGroup}` : "")}
         capabilities={shelfReadings} channels={channels} live={live} selected={isSelected} compact
@@ -564,7 +585,7 @@ function CameraRig({ equipment, shelves, positions, selection, command, mode }: 
     const direction = command.preset === "front" ? new Vector3(0, 0.08, 1) : command.preset === "side" ? new Vector3(1, 0.08, 0)
       : command.preset === "top" ? new Vector3(0.001, 1, 0.001) : new Vector3(0.64, 0.45, 2.25);
     controls.current.target.copy(sphere.center);
-    camera.position.copy(sphere.center).add(direction.normalize().multiplyScalar(radius * (command.scope === "storage" ? 3.1 : 2.78)));
+    camera.position.copy(sphere.center).add(direction.normalize().multiplyScalar(radius * (command.scope === "storage" ? 3.1 : 3.35)));
     camera.near = Math.max(0.0001, radius / 150);
     camera.far = Math.max(100, radius * 25);
     camera.updateProjectionMatrix();
@@ -690,9 +711,9 @@ export function RefrigerationThreeView({ tenantId, siteId, operatingMode, teleme
           <Canvas shadows dpr={[1, 1.5]} frameloop="demand" camera={{ fov: 42, position: [7, 5, 8] }} fallback={<span>3D graphics require WebGL2 support.</span>}
             onPointerMissed={() => setSelection(undefined)}>
             <color attach="background" args={["#07111d"]} /><fog attach="fog" args={["#07111d", 14, 80]} />
-            <ambientLight intensity={0.65} color="#c7dcf2" /><hemisphereLight args={["#dff5ff", "#263a49", 1.35]} />
-            <directionalLight position={[7, 11, 8]} intensity={2.7} color="#fff4df" castShadow shadow-mapSize={[1024, 1024]} shadow-camera-near={0.1} shadow-camera-far={100} />
-            <directionalLight position={[-8, 5, -6]} intensity={1.1} color="#78bfee" />
+            <ambientLight intensity={0.25} color="#c7dcf2" /><hemisphereLight args={["#dff5ff", "#263a49", 0.65]} />
+            <directionalLight position={[7, 11, 8]} intensity={1.6} color="#fff4df" castShadow shadow-mapSize={[1024, 1024]} shadow-camera-near={0.1} shadow-camera-far={100} />
+            <directionalLight position={[-8, 5, -6]} intensity={0.55} color="#78bfee" />
             <mesh rotation-x={-Math.PI / 2} position={[0, -0.02, 0]} receiveShadow><planeGeometry args={[200, 200]} />
               <meshStandardMaterial color="#101f2b" roughness={0.92} metalness={0.08} /></mesh>
             <gridHelper args={[200, 200, "#29465b", "#1b3142"]} position={[0, -0.01, 0]} />
