@@ -495,6 +495,131 @@ export const sensorCapabilities = {
   COMMUNICATION_HEALTH: { label: "Communication health", kind: "DEVICE_DIAGNOSTIC", valueType: "BOOLEAN", unit: null, shelf: false },
 } as const;
 
+export type AlarmPolicyScope = "EQUIPMENT" | "SHELF" | "SENSOR";
+export type AlarmPolicyCondition = "HIGH" | "LOW" | "BOOLEAN";
+export type AlarmPolicyInput = {
+  operatingMode: RefrigerationOperatingMode;
+  scopeType: AlarmPolicyScope;
+  targetId: string;
+  capabilityCode: SensorCapability;
+  conditionType: AlarmPolicyCondition;
+  unit: string | null;
+  warningNumeric: number | null;
+  criticalNumeric: number | null;
+  warningBoolean: boolean | null;
+  criticalBoolean: boolean | null;
+  persistenceMs: number;
+  hysteresis: number | null;
+  recoveryMs: number;
+  maximumMeasurementAgeMs: number;
+  enabled: boolean;
+};
+export type AlarmPolicy = AlarmPolicyInput & { policyId: string; tenantId: string; siteId: string };
+
+const policyScopes = new Set<AlarmPolicyScope>(["EQUIPMENT", "SHELF", "SENSOR"]);
+const policyConditions = new Set<AlarmPolicyCondition>(["HIGH", "LOW", "BOOLEAN"]);
+const policyDecimal = /^-?\d{1,14}(?:\.\d{1,6})?$/;
+const policyMilliseconds = (value: unknown, positive = false) => Number.isSafeInteger(value)
+  && (positive ? (value as number) > 0 : (value as number) >= 0);
+const policyNumber = (value: unknown) => typeof value === "number" && Number.isFinite(value)
+  && policyDecimal.test(String(value));
+
+export function validAlarmPolicyInput(value: AlarmPolicyInput): boolean {
+  if (!value || !operatingModes.has(value.operatingMode) || !policyScopes.has(value.scopeType)
+    || !isUuid(value.targetId) || !(value.capabilityCode in sensorCapabilities)
+    || !policyConditions.has(value.conditionType) || typeof value.enabled !== "boolean"
+    || !policyMilliseconds(value.persistenceMs) || !policyMilliseconds(value.recoveryMs)
+    || !policyMilliseconds(value.maximumMeasurementAgeMs, true)) return false;
+  const capability = sensorCapabilities[value.capabilityCode];
+  if (value.scopeType === "SHELF" && !capability.shelf) return false;
+  if (value.scopeType === "SENSOR" ? capability.kind !== "DEVICE_DIAGNOSTIC"
+    : capability.kind === "DEVICE_DIAGNOSTIC") return false;
+  if (capability.valueType === "BOOLEAN") return value.conditionType === "BOOLEAN" && value.unit === null
+    && value.warningNumeric === null && value.criticalNumeric === null && value.hysteresis === null
+    && (typeof value.warningBoolean === "boolean" || value.warningBoolean === null)
+    && (typeof value.criticalBoolean === "boolean" || value.criticalBoolean === null)
+    && (value.warningBoolean !== null || value.criticalBoolean !== null);
+  if (value.conditionType === "BOOLEAN" || value.unit !== capability.unit
+    || value.warningBoolean !== null || value.criticalBoolean !== null
+    || !policyNumber(value.warningNumeric) || !policyNumber(value.criticalNumeric)
+    || !policyNumber(value.hysteresis) || value.hysteresis! < 0) return false;
+  if (capability.unit === "%" && (value.warningNumeric! < 0 || value.warningNumeric! > 100
+    || value.criticalNumeric! < 0 || value.criticalNumeric! > 100)) return false;
+  if (value.capabilityCode === "COMPRESSOR_CURRENT" && (value.warningNumeric! < 0 || value.criticalNumeric! < 0)) return false;
+  return value.conditionType === "HIGH" ? value.warningNumeric! < value.criticalNumeric!
+    : value.warningNumeric! > value.criticalNumeric!;
+}
+
+function validAlarmPolicy(value: AlarmPolicy, tenantId: string, siteId: string,
+  mode: RefrigerationOperatingMode, policyId?: string): boolean {
+  return Boolean(value && isUuid(value.policyId) && sameId(value.tenantId, tenantId)
+    && sameId(value.siteId, siteId) && value.operatingMode === mode
+    && (policyId === undefined || sameId(value.policyId, policyId)) && validAlarmPolicyInput(value));
+}
+
+function alarmPolicyPath(tenantId: string, siteId: string, policyId?: string,
+  mode?: RefrigerationOperatingMode) {
+  const base = `${refrigerationPath(tenantId, siteId)}/alarm-policies`;
+  return `${base}${policyId ? `/${encodeURIComponent(policyId)}` : ""}${mode ? `?operatingMode=${mode}` : ""}`;
+}
+
+export async function loadAlarmPolicies(tenantId: string, siteId: string,
+  mode: RefrigerationOperatingMode, signal: AbortSignal) {
+  const rows = await api<AlarmPolicy[]>(alarmPolicyPath(tenantId, siteId, undefined, mode), options(signal));
+  signal.throwIfAborted();
+  if (!Array.isArray(rows) || rows.some((row) => !validAlarmPolicy(row, tenantId, siteId, mode)))
+    throw new Error("Invalid alarm policy response.");
+  return rows;
+}
+
+export async function loadAlarmPolicy(tenantId: string, siteId: string, policyId: string,
+  mode: RefrigerationOperatingMode, signal: AbortSignal) {
+  const row = await api<AlarmPolicy>(alarmPolicyPath(tenantId, siteId, policyId, mode), options(signal));
+  signal.throwIfAborted();
+  if (!validAlarmPolicy(row, tenantId, siteId, mode, policyId)) throw new Error("Invalid alarm policy response.");
+  return row;
+}
+
+export async function submitAlarmPolicy(tenantId: string, siteId: string,
+  input: AlarmPolicyInput, signal: AbortSignal, previous?: AlarmPolicy) {
+  if (!validAlarmPolicyInput(input)) throw new Error("Check the alarm policy settings.");
+  if (previous && (!validAlarmPolicy(previous, tenantId, siteId, input.operatingMode)
+    || previous.operatingMode !== input.operatingMode || previous.scopeType !== input.scopeType
+    || !sameId(previous.targetId, input.targetId) || previous.capabilityCode !== input.capabilityCode
+    || previous.conditionType !== input.conditionType)) throw new Error("Alarm policy identity cannot change.");
+  const row = await api<AlarmPolicy>(alarmPolicyPath(tenantId, siteId, previous?.policyId,
+    previous ? input.operatingMode : undefined), {
+    ...options(signal, previous ? 200 : 201), method: previous ? "PUT" : "POST", body: JSON.stringify(input),
+  });
+  signal.throwIfAborted();
+  if (!validAlarmPolicy(row, tenantId, siteId, input.operatingMode, previous?.policyId)
+    || row.scopeType !== input.scopeType || !sameId(row.targetId, input.targetId)
+    || row.capabilityCode !== input.capabilityCode || row.conditionType !== input.conditionType)
+    throw new Error("Could not confirm the alarm policy change.");
+  return row;
+}
+
+export async function setAlarmPolicyEnabled(tenantId: string, siteId: string,
+  policy: AlarmPolicy, enabled: boolean, signal: AbortSignal) {
+  if (!validAlarmPolicy(policy, tenantId, siteId, policy.operatingMode)) throw new Error("Invalid alarm policy.");
+  const row = await api<AlarmPolicy>(`${alarmPolicyPath(tenantId, siteId, policy.policyId, policy.operatingMode).replace("?", "/enabled?")}`, {
+    ...options(signal), method: "PATCH", body: JSON.stringify({ enabled }),
+  });
+  signal.throwIfAborted();
+  if (!validAlarmPolicy(row, tenantId, siteId, policy.operatingMode, policy.policyId) || row.enabled !== enabled)
+    throw new Error("Could not confirm the alarm policy change.");
+  return row;
+}
+
+export async function deleteAlarmPolicy(tenantId: string, siteId: string,
+  policy: AlarmPolicy, signal: AbortSignal) {
+  if (!validAlarmPolicy(policy, tenantId, siteId, policy.operatingMode)) throw new Error("Invalid alarm policy.");
+  await api<void>(alarmPolicyPath(tenantId, siteId, policy.policyId, policy.operatingMode), {
+    ...options(signal, 204), method: "DELETE",
+  });
+  signal.throwIfAborted();
+}
+
 export type SensorCapability = keyof typeof sensorCapabilities;
 export type SensorProtocol = "LORAWAN" | "MQTT";
 type SensorMetadata = { displayName: string; manufacturer: string | null; model: string | null };
