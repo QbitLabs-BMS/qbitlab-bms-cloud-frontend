@@ -7,6 +7,7 @@ import { Crosshair, Maximize, Minimize, RotateCcw } from "lucide-react";
 import { sensorCapabilities, type RefrigerationDoorType, type RefrigerationEquipment, type RefrigerationPhysicalModel, type RefrigerationShelf, type RefrigerationStorageKind, type SensorCapability } from "@/api/refrigeration";
 import type { RefrigerationLiveChannel, RefrigerationTelemetrySnapshot } from "@/hooks/useSiteRefrigerationTelemetry";
 import { BmsBadge, BmsButton } from "@/components/UI";
+import { alarmPresentation, type AlarmPresentation } from "./alarmPresentation";
 
 type Props = { tenantId: string; siteId: string; operatingMode: "PRODUCTION" | "DEMO"; telemetry: RefrigerationTelemetrySnapshot; onGraphicsFailure: () => void };
 type Selection = { equipmentId: string; shelfId?: string };
@@ -54,6 +55,8 @@ type EquipmentLive = {
   now: number;
   connected: boolean;
   showDetails: boolean;
+  equipmentAlarm?: AlarmPresentation;
+  shelfAlarms?: ReadonlyMap<string, AlarmPresentation>;
 };
 const shelfReadings: SensorCapability[] = ["TEMPERATURE", "HUMIDITY"];
 const diagnosticReadings: SensorCapability[] = ["BATTERY_LEVEL", "COMMUNICATION_HEALTH"];
@@ -113,27 +116,11 @@ function readingColor(capability: SensorCapability, channels: RefrigerationLiveC
   return "#67e8f9";
 }
 
-const illuminationColor = {
-  normal: "#22C55E", warning: "#F59E0B", critical: "#EF4444",
-  unavailable: "#64748B", unbounded: "#22D3EE",
-} as const;
-
-function storageIllumination(channels: RefrigerationLiveChannel[], connected: boolean) {
-  if (!connected) return illuminationColor.unavailable;
-  const readings = channels.map((channel) => readingEvidence(channels, channel.capabilityCode))
-    .filter(({ row, historical, value }) => row && !historical && value !== "Unavailable");
-  if (!readings.length) return illuminationColor.unavailable;
-  if (readings.some(({ channel, row }) =>
-    channel?.capabilityCode === "REFRIGERANT_LEAK_STATE" && row?.booleanValue === true
-    || (channel?.capabilityCode === "POWER_SUPPLY_STATE" || channel?.capabilityCode === "COMMUNICATION_HEALTH") && row?.booleanValue === false))
-    return illuminationColor.critical;
-  if (readings.some(({ channel, row }) => channel?.capabilityCode === "DOOR_STATE" && row?.booleanValue === true))
-    return illuminationColor.warning;
-  if (readings.some(({ channel, row }) =>
-    (channel?.capabilityCode === "REFRIGERANT_LEAK_STATE" || channel?.capabilityCode === "DOOR_STATE") && row?.booleanValue === false
-    || (channel?.capabilityCode === "POWER_SUPPLY_STATE" || channel?.capabilityCode === "COMMUNICATION_HEALTH") && row?.booleanValue === true))
-    return illuminationColor.normal;
-  return illuminationColor.unbounded;
+function freshReading(channels: RefrigerationLiveChannel[], connected: boolean) {
+  return connected && channels.some((channel) => {
+    const { row, historical, value } = readingEvidence(channels, channel.capabilityCode);
+    return row && !historical && value !== "Unavailable";
+  });
 }
 
 function LiveReading({ capability, channels, now, connected, compact = false }: {
@@ -186,16 +173,18 @@ export function refrigerationCalloutPosition(side: "left" | "right", dimensions:
   };
 }
 
-function ModelReadings({ label, title, capabilities, channels, live, position, selected = false, compact = false, side, dimensions }: {
+function ModelReadings({ label, title, capabilities, channels, live, position, selected = false, compact = false, side, dimensions, alarm }: {
   label: string; title: string; capabilities: SensorCapability[]; channels: RefrigerationLiveChannel[];
   live: EquipmentLive; position: Position; selected?: boolean; compact?: boolean;
-  side?: "left" | "right"; dimensions?: Position;
+  side?: "left" | "right"; dimensions?: Position; alarm?: AlarmPresentation;
 }) {
   const calculatePosition = useMemo(() => side && dimensions ? refrigerationCalloutPosition(side, dimensions) : undefined, [side, dimensions]);
   return <Html center position={position} calculatePosition={calculatePosition} style={{ pointerEvents: "none" }}>
     <section aria-label={label} className={`relative rounded-lg border bg-slate-950/95 shadow-[0_8px_24px_rgba(0,0,0,0.42)] ${side ? "w-56 max-w-[42vw] px-3 py-2.5" : "w-max max-w-[90vw] px-2.5 py-1.5"} ${selected ? "border-fuchsia-300/90" : "border-cyan-400/45"}`}>
       {side && <span aria-hidden="true" className={`absolute top-1/2 h-px w-6 bg-cyan-400/70 ${side === "left" ? "left-full" : "right-full"}`} />}
       <p className="mb-1 truncate text-xs font-semibold tracking-wide text-cyan-100" title={title}>{title}</p>
+      {alarm && <p className="text-[10px] font-semibold" style={{ color: alarm.color }}>
+        {alarm.severity ?? "Unknown"} · {alarm.availability ?? "UNAVAILABLE"}</p>}
       <dl className={compact ? "flex items-start gap-x-4" : "space-y-1.5"}>{capabilities.map((capability) => <LiveReading key={capability}
         capability={capability} channels={channels} now={live.now} connected={live.connected} compact={compact} />)}</dl>
     </section>
@@ -452,7 +441,7 @@ function StorageIllumination({ placement, color, clearance }: {
   const overhead = surface + span * 0.88;
   const radius = Math.max(span * 1.35, depth * 0.85, width * 0.65);
   const intensity = radius * radius * 14;
-  const available = color !== illuminationColor.unavailable;
+  const available = color !== "#64748b";
   return <group name="storage-illumination">
     <pointLight name="compartment-light-left" position={[-width * 0.24, overhead, depth * 0.12]}
       color={color} intensity={available ? intensity : intensity * 0.12} distance={radius} decay={2} />
@@ -477,7 +466,7 @@ function StorageMeshes({ equipment, shelves, selected, mode, live, onSelect }: {
       || index % Math.ceil(placements.length / LABEL_BUDGET) === 0);
     const channels = live?.byShelf.get(lower(placement.shelf.shelfId)) ?? [];
     const [, height, depth] = placement.size;
-    const lightColor = storageIllumination(channels, Boolean(live?.connected));
+    const lightColor = live?.shelfAlarms?.get(lower(placement.shelf.shelfId))?.color ?? "#64748b";
     // Find the underside of the next overlapping storage tier, not slab thickness.
     const above = placements.filter((other) => other.position[1] > placement.position[1]
       && Math.abs(other.position[0] - placement.position[0]) < (other.size[0] + placement.size[0]) / 2
@@ -495,6 +484,7 @@ function StorageMeshes({ equipment, shelves, selected, mode, live, onSelect }: {
         clearance={clearance} />}
       {showLabel && live?.showDetails ? <ModelReadings label={`${equipment.displayName} storage ${placement.label} live measurements`}
         title={placement.label + (placement.rackGroup ? ` · Rack ${placement.rackGroup}` : "")}
+        alarm={live.shelfAlarms?.get(lower(placement.shelf.shelfId))}
         capabilities={shelfReadings} channels={channels} live={live} selected={isSelected} compact
         position={[0, Math.max(height * 0.62, geometry.size[1] * 0.018), depth * 0.58]} />
         : showLabel && <Html center position={[0, Math.max(placement.size[1] * 0.62, 0.035), placement.size[2] * 0.54]}
@@ -520,7 +510,7 @@ export function RefrigerationEquipmentModel({ equipment, shelves, position, sele
     <EquipmentHousing geometry={geometry} mode={mode} doorOpen={doorOpen} />
     {live && <>
       <ModelReadings label={`${equipment.displayName} live measurements`} title={equipment.displayName}
-        capabilities={cabinetReadings} channels={live.cabinet} live={live} compact
+        capabilities={cabinetReadings} channels={live.cabinet} live={live} compact alarm={live.equipmentAlarm}
         position={[0, geometry.size[1] * 1.10, geometry.size[2] * 0.55]} selected={selected} />
       {live.showDetails && <>
         <ModelReadings label={`${equipment.displayName} refrigerant readings`} title="Refrigerant"
@@ -723,6 +713,13 @@ export function RefrigerationThreeView({ tenantId, siteId, operatingMode, teleme
               const showDetails = telemetry.equipment.length === 1 || selection?.equipmentId === equipment.equipmentId;
               const live: EquipmentLive = {
                 cabinet, showDetails, now: telemetry.now, connected: telemetry.connection === "connected",
+                equipmentAlarm: alarmPresentation(telemetry.alarmPolicies, telemetry.alarmStatuses, "EQUIPMENT",
+                  equipment.equipmentId, freshReading(cabinet, telemetry.connection === "connected")),
+                shelfAlarms: new Map(eligibleShelves(shelves).map((shelf) => {
+                  const channels = scopedChannels(telemetry, tenantId, siteId, operatingMode, equipment.equipmentId, shelf.shelfId);
+                  return [lower(shelf.shelfId), alarmPresentation(telemetry.alarmPolicies, telemetry.alarmStatuses,
+                    "SHELF", shelf.shelfId, freshReading(channels, telemetry.connection === "connected"))] as const;
+                })),
                 byShelf: new Map(eligibleShelves(shelves).map((shelf) =>
                   [lower(shelf.shelfId), scopedChannels(telemetry, tenantId, siteId, operatingMode, equipment.equipmentId, shelf.shelfId)] as const)),
               };

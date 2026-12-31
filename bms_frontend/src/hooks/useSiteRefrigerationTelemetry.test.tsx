@@ -75,6 +75,8 @@ beforeEach(() => {
   shelfRows = [{ shelfId: firstShelf, equipmentId, displayName: "Top shelf", lifecycleStatus: "ACTIVE",
     storageConfiguration: { storageKind: "SHELF" } }];
   request.mockReset().mockImplementation(async (path: string) => {
+    if (path.includes("/alarm-policies?operatingMode=")) return [];
+    if (path.includes("/alarm-status?operatingMode=")) return [];
     if (path.endsWith("/equipment?includeDecommissioned=false")) return [equipmentRow];
     if (path.endsWith(`/equipment/${equipmentId}/shelves`)) return shelfRows;
     if (path.endsWith(`/equipment/${equipmentId}/sensor-mappings`)) return [{
@@ -95,6 +97,8 @@ afterEach(() => { cleanup(); sessionListeners.clear(); });
 it("authenticates the production topic, orders live readings, and refreshes a newly added shelf without remounting", async () => {
   render(<Probe />);
   expect(await screen.findByText("Top shelf")).toBeInTheDocument();
+  expect(request).toHaveBeenCalledWith(expect.stringContaining("/alarm-policies?operatingMode=PRODUCTION"), expect.anything());
+  expect(request).toHaveBeenCalledWith(expect.stringContaining("/alarm-status?operatingMode=PRODUCTION"), expect.anything());
   expect(screen.getByText("UPRIGHT_CABINET")).toBeInTheDocument();
   expect(screen.getByText("SHELF")).toBeInTheDocument();
   await waitFor(() => expect(clients[0].subscriptions).toHaveLength(1));

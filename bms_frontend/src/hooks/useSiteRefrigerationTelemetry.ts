@@ -3,6 +3,8 @@ import { Client, type IMessage, type StompSubscription } from "@stomp/stompjs";
 import SockJS from "sockjs-client";
 import {
   loadEquipmentSensorMappings,
+  loadAlarmPolicies,
+  loadRefrigerationAlarmStatus,
   loadRefrigerationEquipment,
   loadRefrigerationMonitoring,
   loadRefrigerationShelves,
@@ -14,6 +16,8 @@ import {
   type RefrigerationShelf,
   type SensorCapability,
   type SensorMapping,
+  type AlarmPolicy,
+  type RefrigerationAlarmStatus,
 } from "@/api/refrigeration";
 import { keycloak, onSessionLoss } from "@/keycloak";
 
@@ -32,6 +36,8 @@ export type RefrigerationTelemetrySnapshot = {
   equipment: RefrigerationEquipment[];
   shelves: Record<string, RefrigerationShelf[]>;
   channels: RefrigerationLiveChannel[];
+  alarmPolicies?: AlarmPolicy[];
+  alarmStatuses?: RefrigerationAlarmStatus[];
   connection: "waiting" | "connected" | "disconnected";
   loading: boolean;
   blocked: boolean;
@@ -40,7 +46,8 @@ export type RefrigerationTelemetrySnapshot = {
 };
 
 const empty: RefrigerationTelemetrySnapshot = {
-  equipment: [], shelves: {}, channels: [], connection: "waiting", loading: true, blocked: false, now: 0,
+  equipment: [], shelves: {}, channels: [], alarmPolicies: undefined, alarmStatuses: undefined,
+  connection: "waiting", loading: true, blocked: false, now: 0,
 };
 const denied = { ...empty, loading: false, blocked: true };
 const idle = { ...empty, loading: false };
@@ -103,11 +110,22 @@ function createTelemetry(tenantId: string, siteId: string, operatingMode: Refrig
     const controller = new AbortController();
     requestController = controller;
     try {
-      const [allEquipment, monitoring] = await Promise.all([
+      const [allEquipment, monitoring, alarmResults] = await Promise.all([
         loadRefrigerationEquipment(tenantId, siteId, controller.signal),
         loadRefrigerationMonitoring(tenantId, siteId, operatingMode, controller.signal),
+        Promise.allSettled([
+          loadAlarmPolicies(tenantId, siteId, operatingMode, controller.signal),
+          loadRefrigerationAlarmStatus(tenantId, siteId, operatingMode, controller.signal),
+        ]),
       ]);
       if (!active()) return;
+      const alarmFailure = alarmResults.find((result) => result.status === "rejected");
+      if (alarmFailure?.status === "rejected") {
+        const status = (alarmFailure.reason as { status?: number } | null)?.status;
+        if (status === 401 || status === 403) { deny(); return; }
+      }
+      const alarmPolicies = alarmResults[0].status === "fulfilled" ? alarmResults[0].value : undefined;
+      const alarmStatuses = alarmResults[1].status === "fulfilled" ? alarmResults[1].value : undefined;
       const equipment = allEquipment.filter((row) => row.operatingMode === operatingMode && row.lifecycleStatus !== "DECOMMISSIONED");
       const details = await Promise.all(equipment.map(async (row) => {
         const [shelves, currentMappings] = await Promise.all([
@@ -136,12 +154,14 @@ function createTelemetry(tenantId: string, siteId: string, operatingMode: Refrig
       }
       for (const channelId of [...live.keys()]) if (!nextMetadata.has(channelId)) live.delete(channelId);
       publish({ equipment, shelves: Object.fromEntries(details.map(({ row, shelves }) => [lower(row.equipmentId), shelves])),
-        channels: channelsWithLive(), loading: false, error: undefined });
+        channels: channelsWithLive(), alarmPolicies, alarmStatuses, loading: false,
+        error: alarmFailure ? "Failed to refresh refrigeration alarm status." : undefined });
     } catch (error) {
       if (!active()) return;
       const status = (error as { status?: number } | null)?.status;
       if (status === 401 || status === 403) deny();
-      else publish({ loading: false, error: "Failed to refresh refrigeration monitoring." });
+      else publish({ loading: false, alarmPolicies: undefined, alarmStatuses: undefined,
+        error: "Failed to refresh refrigeration monitoring." });
     } finally {
       loading = false;
       if (requestController === controller) requestController = undefined;

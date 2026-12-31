@@ -15,6 +15,7 @@ import {
   type RefrigerationTelemetrySnapshot,
 } from "@/hooks/useSiteRefrigerationTelemetry";
 import { RefrigerationThreeView } from "./RefrigerationThreeView";
+import { alarmPresentation, type AlarmPresentation } from "./alarmPresentation";
 
 type Props = { tenantId: string; siteId: string; operatingMode: RefrigerationOperatingMode };
 const equipmentCapabilities: SensorCapability[] = [
@@ -46,6 +47,12 @@ function newest(channels: RefrigerationLiveChannel[]) {
     const time = Date.parse(channel.measurement.observedAt) - Date.parse(selected.measurement.observedAt);
     return time > 0 || (time === 0 && channel.measurement.eventId.localeCompare(selected.measurement.eventId) > 0) ? channel : selected;
   }, undefined);
+}
+
+function AlarmState({ alarm }: { alarm: AlarmPresentation }) {
+  return <BmsBadge><span style={{ color: alarm.color }}>
+    Alarm {alarm.severity ?? "Unknown"} · {alarm.availability ?? "UNAVAILABLE"}
+  </span></BmsBadge>;
 }
 
 function Reading({ capability, channels, now }: { capability: SensorCapability; channels: RefrigerationLiveChannel[]; now: number }) {
@@ -119,7 +126,9 @@ function RefrigerationTableView({ tenantId, siteId, operatingMode, telemetry }: 
         const shelves = telemetry.shelves[lower(equipment.equipmentId)] ?? [];
         return <BmsCard key={equipment.equipmentId} variant="section" className="space-y-4 p-4 sm:p-6">
           <div className="flex flex-wrap items-center gap-2"><h2 className="text-xl font-semibold text-white">{equipment.displayName}</h2>
-            <BmsBadge>{equipment.operatingMode}</BmsBadge></div>
+            <BmsBadge>{equipment.operatingMode}</BmsBadge>
+            <AlarmState alarm={alarmPresentation(telemetry.alarmPolicies, telemetry.alarmStatuses, "EQUIPMENT",
+              equipment.equipmentId, telemetry.connection === "connected" && equipmentChannels.some((channel) => !!channel.measurement))} /></div>
           <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{equipmentCapabilities.map((capability) =>
             <Reading key={capability} capability={capability} channels={equipmentChannels} now={telemetry.now} />)}</dl>
           <section className="space-y-3" aria-label={`${equipment.displayName} shelves`}>
@@ -129,6 +138,8 @@ function RefrigerationTableView({ tenantId, siteId, operatingMode, telemetry }: 
                 && lower(channel.measurement?.shelfId) === lower(shelf.shelfId));
               return <div key={shelf.shelfId} className="rounded-xl border border-white/10 p-3">
                 <h4 className="font-medium text-white">{shelf.displayName}</h4>
+                <AlarmState alarm={alarmPresentation(telemetry.alarmPolicies, telemetry.alarmStatuses, "SHELF",
+                  shelf.shelfId, telemetry.connection === "connected" && shelfChannels.some((channel) => !!channel.measurement))} />
                 <dl className="mt-3 grid gap-3 sm:grid-cols-2">{shelfCapabilities.map((capability) =>
                   <Reading key={capability} capability={capability} channels={shelfChannels} now={telemetry.now} />)}</dl>
               </div>;

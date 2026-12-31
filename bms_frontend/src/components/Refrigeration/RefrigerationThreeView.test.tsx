@@ -338,13 +338,18 @@ it("shows compact unlabeled storage behind exterior glass, hides it behind solid
   });
   let rendered!: ReturnType<typeof root.render>;
   const renderModel = async (doorType: "GLASS" | "SOLID", mode: "exterior" | "cutaway", selected = false,
-    live = false, shelfChannels = [channel("TEMPERATURE", 0, null, "fridge", firstShelf.shelfId)], connected = true) => act(async () => {
+    live = false, shelfChannels = [channel("TEMPERATURE", 0, null, "fridge", firstShelf.shelfId)], connected = true,
+    lightColor = "#22d3ee") => act(async () => {
     rendered = root.render(<RefrigerationEquipmentModel equipment={{ ...equipmentRows[1], physicalConfiguration: {
       ...equipmentRows[1].physicalConfiguration, doorType, doorCount: 1, widthMm: 900, heightMm: 2000, depthMm: 800,
     } }} shelves={[firstShelf, secondShelf]} position={[0, 0, 0]} mode={mode}
     selection={selected ? { equipmentId: "fridge", shelfId: firstShelf.shelfId } : undefined}
     live={live ? { cabinet: [channel("POWER_SUPPLY_STATE", null, true), channel("REFRIGERANT_LEAK_STATE", null, true)],
       byShelf: new Map([[firstShelf.shelfId, shelfChannels]]),
+      shelfAlarms: new Map([
+        [firstShelf.shelfId, { severity: null, availability: null, color: lightColor }],
+        [secondShelf.shelfId, { severity: "WARNING", availability: "AVAILABLE", color: "#f59e0b" }],
+      ]),
       connected, now: Date.now(), showDetails: true } : undefined} onSelect={() => undefined} />);
   });
   try {
@@ -368,6 +373,9 @@ it("shows compact unlabeled storage behind exterior glass, hides it behind solid
       expect(light.position.y).toBeGreaterThan(0);
       expect(light.decay).toBe(2);
     }
+    const secondLight = (rendered.getState().scene.getObjectByName("shelf:shelf-two") as Group)
+      .getObjectByName("compartment-light-left") as PointLight;
+    expect(new Color(secondLight.color).getHexString()).toBe("f59e0b");
 
     expect(lights[0].position.x).toBeLessThan(0);
     expect(lights[1].position.x).toBeGreaterThan(0);
@@ -376,13 +384,8 @@ it("shows compact unlabeled storage behind exterior glass, hides it behind solid
     expect(model.getObjectsByProperty("name", "status-lamp:REFRIGERANT_LEAK_STATE")).toHaveLength(0);
     expect(model.getObjectsByProperty("name", "status-lamp:DOOR_STATE")).toHaveLength(0);
 
-    for (const [channels, connected, expected] of [
-      [[channel("POWER_SUPPLY_STATE", null, true, "fridge", firstShelf.shelfId)], true, "22c55e"],
-      [[channel("DOOR_STATE", null, true, "fridge", firstShelf.shelfId)], true, "f59e0b"],
-      [[channel("REFRIGERANT_LEAK_STATE", null, true, "fridge", firstShelf.shelfId)], true, "ef4444"],
-      [[channel("TEMPERATURE", 0, null, "fridge", firstShelf.shelfId)], false, "64748b"],
-    ] as const) {
-      await renderModel("GLASS", "exterior", false, true, [...channels], connected);
+    for (const expected of ["22c55e", "f59e0b", "ef4444", "64748b"] as const) {
+      await renderModel("GLASS", "exterior", false, true, undefined, true, `#${expected}`);
       const shelf = rendered.getState().scene.getObjectByName("shelf:shelf-one") as Group;
       for (const name of ["compartment-light-left", "compartment-light-right"]) {
         const light = shelf.getObjectByName(name) as PointLight;

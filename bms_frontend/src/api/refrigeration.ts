@@ -515,6 +515,17 @@ export type AlarmPolicyInput = {
   enabled: boolean;
 };
 export type AlarmPolicy = AlarmPolicyInput & { policyId: string; tenantId: string; siteId: string };
+export type RefrigerationAlarmStatus = {
+  policyId: string;
+  severity: "NORMAL" | "WARNING" | "CRITICAL";
+  availability: "AVAILABLE" | "UNAVAILABLE";
+  pendingSeverity: "NORMAL" | "WARNING" | "CRITICAL" | null;
+  pendingSince: string | null;
+  lastObservedAt: string | null;
+  evaluatedAt: string;
+  openEpisodeId: string | null;
+  openedAt: string | null;
+};
 
 const policyScopes = new Set<AlarmPolicyScope>(["EQUIPMENT", "SHELF", "SENSOR"]);
 const policyConditions = new Set<AlarmPolicyCondition>(["HIGH", "LOW", "BOOLEAN"]);
@@ -569,6 +580,23 @@ export async function loadAlarmPolicies(tenantId: string, siteId: string,
   signal.throwIfAborted();
   if (!Array.isArray(rows) || rows.some((row) => !validAlarmPolicy(row, tenantId, siteId, mode)))
     throw new Error("Invalid alarm policy response.");
+  return rows;
+}
+
+export async function loadRefrigerationAlarmStatus(tenantId: string, siteId: string,
+  mode: RefrigerationOperatingMode, signal: AbortSignal) {
+  const rows = await api<RefrigerationAlarmStatus[]>(
+    `${refrigerationPath(tenantId, siteId)}/alarm-status?operatingMode=${mode}`, options(signal));
+  signal.throwIfAborted();
+  const severity = new Set(["NORMAL", "WARNING", "CRITICAL"]);
+  const date = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value));
+  if (!Array.isArray(rows) || rows.some((row) => !row || !uuid.test(row.policyId)
+    || !severity.has(row.severity) || !["AVAILABLE", "UNAVAILABLE"].includes(row.availability)
+    || (row.pendingSeverity !== null && !severity.has(row.pendingSeverity))
+    || (row.pendingSince !== null && !date(row.pendingSince))
+    || (row.lastObservedAt !== null && !date(row.lastObservedAt)) || !date(row.evaluatedAt)
+    || (row.openEpisodeId !== null && !uuid.test(row.openEpisodeId))
+    || (row.openedAt !== null && !date(row.openedAt)))) throw new Error("Invalid refrigeration alarm status response.");
   return rows;
 }
 
