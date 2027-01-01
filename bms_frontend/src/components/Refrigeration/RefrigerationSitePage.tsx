@@ -32,6 +32,7 @@ import {
 import { RefrigerationSensorManagement } from "./RefrigerationSensorManagement";
 import { RefrigerationEdgeControllers } from "./RefrigerationEdgeControllers";
 import { RefrigerationAlarmPolicies } from "./RefrigerationAlarmPolicies";
+import { RefrigerationDemoRecipients } from "./RefrigerationDemoRecipients";
 import { RefrigerationMonitoring } from "./RefrigerationMonitoring";
 import { useRefrigerationMutation } from "./useRefrigerationMutation";
 
@@ -48,10 +49,10 @@ export default function RefrigerationSitePage() {
   );
 }
 
-type RefrigerationView = "monitoring" | "equipment" | "sensors" | "edges" | "alarms";
+type RefrigerationView = "monitoring" | "equipment" | "sensors" | "edges" | "alarms" | "demo-recipients";
 
 function requestedView(value: string | null): RefrigerationView {
-  return value === "equipment" || value === "sensors" || value === "edges" || value === "alarms" ? value : "monitoring";
+  return value === "equipment" || value === "sensors" || value === "edges" || value === "alarms" || value === "demo-recipients" ? value : "monitoring";
 }
 
 function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteId: string }) {
@@ -128,6 +129,9 @@ function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteI
               aria-pressed={view === "edges"} onClick={() => selectView("edges")}>Edge Controllers</BmsButton>
             <BmsButton type="button" variant={view === "alarms" ? "primary" : "secondary"}
               aria-pressed={view === "alarms"} onClick={() => selectView("alarms")}>Alarm Policies</BmsButton>
+            {keycloak.authenticated && keycloak.hasRealmRole("ROOT_ADMIN") && <BmsButton type="button"
+              variant={view === "demo-recipients" ? "primary" : "secondary"} aria-pressed={view === "demo-recipients"}
+              onClick={() => selectView("demo-recipients")}>DEMO email recipients</BmsButton>}
           </div>
           <BmsCard variant="section" className={operatingMode === "DEMO" ? "border-amber-400/40 bg-amber-500/10 p-4" : "p-4"}>
             <fieldset className="flex flex-wrap items-center gap-3">
@@ -144,7 +148,10 @@ function ScopedRefrigerationSite({ tenantId, siteId }: { tenantId: string; siteI
               registrationIntent={searchParams.get("action") === "register"} consumeRegistrationIntent={consumeRegistrationIntent} />
               : view === "sensors" ? <RefrigerationSensorManagement key={operatingMode} tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode} />
                 : view === "edges" ? <RefrigerationEdgeControllers key={operatingMode} tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode} />
-                  : <RefrigerationAlarmPolicies key={operatingMode} tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode} />}
+                  : view === "alarms" ? <RefrigerationAlarmPolicies key={operatingMode} tenantId={tenantId} siteId={site.siteId} operatingMode={operatingMode} />
+                    : keycloak.authenticated && keycloak.hasRealmRole("ROOT_ADMIN")
+                      ? <RefrigerationDemoRecipients tenantId={tenantId} siteId={site.siteId} />
+                      : <Navigate to="/access-denied" replace />}
         </>
       ) : (
         <BmsCard variant="section" className="p-6 text-slate-300">

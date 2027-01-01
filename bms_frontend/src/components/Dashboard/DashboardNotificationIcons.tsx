@@ -117,29 +117,14 @@ function formatCount(
 
 // ============= Notification State Helper =============
 
-function removeNotificationFromSummary(
-  current: DashboardNotificationSummaryDto,
-  notificationId: string
-): DashboardNotificationSummaryDto {
-  const alarms =
-    current.alarms.filter(
-      (item) =>
-        item.id !== notificationId
-    );
-
-  const messages =
-    current.messages.filter(
-      (item) =>
-        item.id !== notificationId
-    );
-
-  return {
-    ...current,
-    alarms,
-    messages,
-    alarmCount: alarms.length,
-    messageCount: messages.length,
-  };
+export function safeNotificationPath(link: string): string | null {
+  if (!link.startsWith("/") || link.startsWith("//") || link.includes("\\") || /[\u0000-\u001f]/.test(link)) return null;
+  try {
+    const url = new URL(link, window.location.origin);
+    return url.origin === window.location.origin ? `${url.pathname}${url.search}${url.hash}` : null;
+  } catch {
+    return null;
+  }
 }
 
 
@@ -182,23 +167,22 @@ export default function DashboardNotificationIcons() {
     useState<string | null>(
       null
     );
+  const pending = useRef(false);
+  const requestSequence = useRef(0);
+  const [actionError, setActionError] = useState<string | null>(null);
 
 
   // ============= Load Notifications =============
 
   async function loadNotifications() {
+    const sequence = ++requestSequence.current;
     try {
       setLoading(true);
 
       const response =
         await BmsApi.getDashboardNotifications();
 
-      console.log(
-        "Dashboard notifications response:",
-        response
-      );
-
-      setData(response);
+      if (sequence === requestSequence.current) setData(response);
     } catch (error) {
       console.error(
         "Failed to load dashboard notifications:",
@@ -216,18 +200,14 @@ export default function DashboardNotificationIcons() {
     let cancelled = false;
 
     async function run() {
+      const sequence = ++requestSequence.current;
       try {
         setLoading(true);
 
         const response =
           await BmsApi.getDashboardNotifications();
 
-        console.log(
-          "Dashboard notifications response:",
-          response
-        );
-
-        if (!cancelled) {
+        if (!cancelled && sequence === requestSequence.current) {
           setData(response);
         }
       } catch (error) {
@@ -317,11 +297,13 @@ export default function DashboardNotificationIcons() {
   async function markAsReadAndOpen(
     item: DashboardNotificationItemDto
   ) {
-    if (openingNotificationId) {
-      return;
-    }
+    if (pending.current) return;
+    const path = safeNotificationPath(item.link);
+    if (!path) { setActionError("This notification has an invalid destination."); return; }
 
     try {
+      pending.current = true;
+      setActionError(null);
       setOpeningNotificationId(
         item.id
       );
@@ -330,33 +312,40 @@ export default function DashboardNotificationIcons() {
         item.id
       );
 
-      setData((current) => {
-        if (!current) {
-          return current;
-        }
-
-        return removeNotificationFromSummary(
-          current,
-          item.id
-        );
-      });
+      await loadNotifications();
 
       setActiveMenu(null);
 
-      navigate(item.link);
+      navigate(path);
     } catch (error) {
       console.error(
         "Failed to mark dashboard notification as read:",
         error
       );
 
-      setActiveMenu(null);
-
-      navigate(item.link);
+      setActionError("Could not mark this notification as read. Please try again.");
     } finally {
+      pending.current = false;
       setOpeningNotificationId(
         null
       );
+    }
+  }
+
+  async function dismiss(item: DashboardNotificationItemDto) {
+    if (pending.current) return;
+    pending.current = true;
+    setOpeningNotificationId(item.id);
+    setActionError(null);
+    try {
+      await BmsApi.dismissDashboardNotification(item.id);
+      await loadNotifications();
+    } catch (error) {
+      console.error("Failed to dismiss dashboard notification:", error);
+      setActionError("Could not dismiss this notification. Please try again.");
+    } finally {
+      pending.current = false;
+      setOpeningNotificationId(null);
     }
   }
 
@@ -583,6 +572,7 @@ export default function DashboardNotificationIcons() {
               p-3
             "
           >
+            {actionError && <p role="alert" className="mb-2 text-sm text-rose-300">{actionError}</p>}
             {items.length === 0 ? (
               <BmsCard
                 variant="glass"
@@ -617,6 +607,7 @@ export default function DashboardNotificationIcons() {
                           item
                         )
                       }
+                      onDismiss={() => void dismiss(item)}
                     />
                   )
                 )}
@@ -636,10 +627,12 @@ function NotificationItem({
   item,
   disabled,
   onOpen,
+  onDismiss,
 }: {
   item: DashboardNotificationItemDto;
   disabled: boolean;
   onOpen: () => void;
+  onDismiss: () => void;
 }) {
   const critical =
     item.severity === "CRITICAL";
@@ -648,6 +641,7 @@ function NotificationItem({
     item.severity === "WARNING";
 
   return (
+    <div className="relative">
     <button
       type="button"
       onClick={onOpen}
@@ -657,6 +651,7 @@ function NotificationItem({
         "rounded-2xl",
         "border",
         "p-3",
+        "pr-10",
         "text-left",
         "transition",
         "duration-200",
@@ -788,5 +783,11 @@ function NotificationItem({
         </div>
       </div>
     </button>
+    <button type="button" aria-label={`Dismiss ${item.title}`} title="Dismiss notification"
+      disabled={disabled} onClick={onDismiss}
+      className="absolute right-3 top-3 rounded p-1 text-slate-300 hover:text-white disabled:opacity-50">
+      <X className="h-4 w-4" />
+    </button>
+    </div>
   );
 }

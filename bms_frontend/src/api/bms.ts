@@ -1235,6 +1235,7 @@ export const BmsApi = {
         ): Promise<void> =>
         await api<void>(`/api/dashboard/notifications/${notificationId}/read`, {
             method: "PUT",
+            expectedStatus: 204,
             handle403Redirect: false,
         }),
 
@@ -1243,6 +1244,7 @@ export const BmsApi = {
         ): Promise<void> =>
         await api<void>(`/api/dashboard/notifications/${notificationId}/dismiss`, {
             method: "PUT",
+            expectedStatus: 204,
             handle403Redirect: false,
     }),
 

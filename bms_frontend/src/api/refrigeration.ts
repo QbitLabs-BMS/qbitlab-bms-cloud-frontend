@@ -1,5 +1,25 @@
 import { api } from "./http";
 
+export type DemoNotificationRecipient = {
+  userId: string;
+  authorisedAt: string;
+  authorisedBy: string;
+};
+
+function demoRecipientsPath(tenantId: string, siteId: string) {
+  return `/api/tenants/${encodeURIComponent(tenantId)}/sites/${encodeURIComponent(siteId)}/refrigeration/demo-notification-recipients`;
+}
+
+export function loadDemoNotificationRecipients(tenantId: string, siteId: string, signal?: AbortSignal) {
+  return api<DemoNotificationRecipient[]>(demoRecipientsPath(tenantId, siteId), { signal, handle403Redirect: false });
+}
+
+export function setDemoNotificationRecipient(tenantId: string, siteId: string, userId: string, enabled: boolean) {
+  return api<void>(`${demoRecipientsPath(tenantId, siteId)}/${encodeURIComponent(userId)}`, {
+    method: "PUT", body: JSON.stringify({ enabled }), expectedStatus: 204, handle403Redirect: false,
+  });
+}
+
 export type RefrigerationLifecycle = "ACTIVE" | "INACTIVE" | "DECOMMISSIONED";
 export type RefrigerationCategory = "FREEZER" | "REFRIGERATOR" | "COLD_ROOM";
 export type RefrigerationLifecycleAction = "activate" | "deactivate" | "decommission";
